@@ -77,7 +77,7 @@ func (p *Policy) Describe() []string {
 			}
 			if len(ex.Repos) > 0 {
 				add("Excluded repositories: %s. A session's repository is recognized from the .git/config above the directory it works in or started in: the URLs of the remote named origin, or of every remote when none is named origin. Git is not run.", strings.Join(quoteAll(ex.Repos), ", "))
-				add("Not recognized as an excluded repository: one whose .git directory or config file is not owned by the account the session runs as; a remote that exists only through a url.insteadOf rewrite, an include file or the global git configuration; a repository found only through GIT_DIR. For a session seen without its hook (from the agent's session log or from its processes) the root service has to read the repository itself, and it does not recognize one reached through a symbolic link, one under a directory the service cannot see (with the packaged systemd unit: /tmp), one in another container or mount namespace, one on a file system that does not answer within two seconds, or any repository when host_root is set.")
+				add("Not recognized as an excluded repository: one whose top directory (the directory that holds .git) is not the account's, which git refuses as well; one whose .git directory or config file is not owned by the account the session runs as (on Windows a file owned by Administrators or SYSTEM counts as the account's); in the hook, a .git, or a directory a .git file names, that is a symbolic link the account did not make; a remote past the first 512 KiB or 20,000 lines of .git/config; a remote that exists only through a url.insteadOf rewrite, an include file or the global git configuration; a repository found only through GIT_DIR. For a session seen without its hook (from the agent's session log or from its processes) the root service has to read the repository itself, and it does not recognize one reached through a symbolic link, one under a directory the service cannot see (with the packaged systemd unit: /tmp), one in another container or mount namespace, one on a file system that does not answer within two seconds, one whose config file the account changes faster than the service reads (8 MiB at once, then 1 MiB a second), on Windows one on another host (\\\\host\\share) or one whose .git or commondir file names a directory there (the service does not open such a path), or any repository when host_root is set.")
 			}
 			if len(ex.Paths)+len(ex.Repos) > 0 {
 				add("A session excluded for where it works stays excluded when it changes directory, and no guard decision is made for it. So that this holds from one hook call to the next, a note is kept on this machine for each excluded session: a file in the account's spool whose name is a hash and whose content is a time; it is deleted after the spool retention time.")
@@ -87,6 +87,15 @@ func (p *Policy) Describe() []string {
 				add("Excluded accounts: %s.", strings.Join(quoteAll(ex.Users), ", "))
 			}
 			add("The service (daemon mode) remembers the sessions it excluded across its restarts, for %d days after a session's last record, in <data_dir>/checkpoints/%s: a keyed digest and the hour each session was last seen, with no session id, path, repository or account in it. Removing that file makes the service forget every session it remembers.", excludedKeepDays, excludedFile)
+			add("Withdrawing an exclusion: at its next start the service forgets the sessions it remembers only for exclusions that are no longer configured and monitors them again; a session another configured exclusion also matched stays excluded. Sessions remembered by an earlier version of this program, which did not note the exclusion that matched, stay until %d days after their last record, or until that file is removed.", excludedKeepDays)
+			if len(ex.Paths)+len(ex.Repos) > 0 {
+				// The hook reads its notes while any directory or repository
+				// exclusion is configured, whichever exclusion wrote them
+				// (hookcmd/exclude.go), and the service drops a noted
+				// session's telemetry whatever exclusions are configured
+				// (daemon/exclnotes.go, engine/exclnote.go).
+				add("The hook's notes outlive a withdrawn exclusion: while any working-directory or repository exclusion is configured, the hook keeps excluding a session it has a note for and renews the note while the session runs. With none configured the hook ignores the notes, but the service (unless host_root is set) still drops the OpenTelemetry records of a session that has one. A note is deleted after the spool retention time once it is no longer renewed.")
+			}
 		}
 	}
 	add("Detection evidence is limited to a fixed list of non-content fields (redacted command, paths, hosts, classes, counts, names and ids)%s.", map[bool]string{true: "; in this profile prompt text and tool output may be evidence, redacted and capped", false: "; prompt text and tool output are never evidence in this profile"}[s.profile == ProfileFull])

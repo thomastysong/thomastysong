@@ -155,7 +155,15 @@ func TestLiveProcessConnector(t *testing.T) {
 	}
 	cn.close()
 	m, c := startMonitor(t, Options{ExecEvents: true, NoOsquery: true, Idle: 500 * time.Millisecond}, func(m *Monitor) {
-		// The rate cap has its own test; here every exec is counted.
+		// The per-agent rate cap has its own test (TestFixtureRateCap);
+		// here it is lifted so that every exec of the agent can be
+		// reported. Lifting it lifts the cap of each marker variable too,
+		// and the host-wide cap stays: it is shared with every process on
+		// the build host that carries an agent's marker variable, and where
+		// the tests run under a coding agent that is every process of every
+		// build on the host. Under such load some of this agent's execs go
+		// over it. They are not lost silently: the monitor charges each one
+		// to the agent and reports the count (labels.exec_dropped).
 		m.rate, m.burst = 1e6, 1e6
 		m.canaryFirst = 100 * time.Millisecond
 	})
@@ -173,32 +181,13 @@ done`)
 	}
 	defer killGroup(cmd)
 	root := cmd.Process.Pid
+	var agent *liveAgent
+	waitFor(t, 5*time.Second, "the agent root", func() bool {
+		agent = findLiveAgent(m, root)
+		return agent != nil
+	})
 	if err := cmd.Wait(); err != nil {
 		t.Fatal(err)
-	}
-	time.Sleep(300 * time.Millisecond)
-	re := regexp.MustCompile(`hawkbell-live-(\d+);`)
-	seen := map[string]bool{}
-	sleeps := 0
-	for _, e := range c.all() {
-		if e.Type != event.TypeProcessExec || e.Agent == nil || e.Agent.PID != root {
-			continue
-		}
-		if e.Labels["exec_source"] != SourceCNProc {
-			continue
-		}
-		joined := strings.Join(e.Process.Args, " ")
-		if mt := re.FindStringSubmatch(joined); mt != nil {
-			seen[mt[1]] = true
-		}
-		if e.Process.Name == "sleep" {
-			sleeps++
-		}
-	}
-	st := m.Stats()
-	t.Logf("attributed %d of %d short-lived children (%d sleep execs); stats %+v", len(seen), n, sleeps, st)
-	if len(seen) < n*95/100 {
-		t.Fatalf("only %d of %d short-lived children attributed", len(seen), n)
 	}
 	if c.find(func(e *event.Event) bool { return e.Type == event.TypeAgentProcessStart && e.Process.PID == root }) == nil {
 		t.Error("no start event for the agent")
@@ -207,12 +196,96 @@ done`)
 		e := c.find(func(e *event.Event) bool { return e.Type == event.TypeAgentProcessStop && e.Process.PID == root })
 		return e != nil && e.Outcome != nil && e.Outcome.Status == "ok"
 	})
+	// The agent ran 2n execs: n children (sh) and n sleeps. Each is either
+	// reported through cn_proc, attributed to the agent, or counted as
+	// dropped against it. Waiting for all 2n (bounded) keeps a slow
+	// delivery from reading as a loss.
+	re := regexp.MustCompile(`hawkbell-live-(\d+);`)
+	var seen map[string]bool
+	var sleeps, dropped int
+	count := func() int {
+		seen, sleeps, dropped = map[string]bool{}, 0, 0
+		for _, e := range c.all() {
+			if e.Type != event.TypeProcessExec || e.Agent == nil || e.Agent.PID != root {
+				continue
+			}
+			if d, err := strconv.Atoi(e.Labels["exec_dropped"]); err == nil {
+				dropped += d
+			}
+			if e.Labels["exec_source"] != SourceCNProc {
+				continue
+			}
+			joined := strings.Join(e.Process.Args, " ")
+			if mt := re.FindStringSubmatch(joined); mt != nil {
+				seen[mt[1]] = true
+			}
+			if e.Process.Name == "sleep" {
+				sleeps++
+			}
+		}
+		// Read after the events: a count that moves from the agent to an
+		// event's label in between is then never counted twice.
+		dropped += agent.pendingDrops()
+		return len(seen) + sleeps + dropped
+	}
+	for deadline := time.Now().Add(5 * time.Second); count() < 2*n && time.Now().Before(deadline); {
+		time.Sleep(50 * time.Millisecond)
+	}
+	st := m.Stats()
+	t.Logf("attributed %d of %d short-lived children (%d sleep execs), %d execs of the agent counted as dropped; stats %+v", len(seen), n, sleeps, dropped, st)
+	if dropped > 0 {
+		t.Logf("the dropped execs were over the host-wide cap of %d per second, which this agent shares with every marked process on the host", globalExecRate)
+	}
+	if len(seen) == 0 {
+		t.Fatal("no child of the agent was reported")
+	}
+	// At most 5% of the children may be missing for any other reason; each
+	// child missing beyond that has to be matched by an exec the monitor
+	// counted as dropped against this agent.
+	if missing := n - len(seen); missing > n*5/100+dropped {
+		t.Fatalf("only %d of %d short-lived children attributed, and %d execs of the agent counted as dropped", len(seen), n, dropped)
+	}
+	if lost := 2*n - len(seen) - sleeps - dropped; lost > 2*n*5/100 {
+		t.Fatalf("%d of the agent's %d execs were neither reported nor counted as dropped", lost, 2*n)
+	}
 	waitFor(t, 10*time.Second, "a passed exec self-test", m.ExecHealthy)
 	for _, e := range c.all() {
-		if e.Process != nil && strings.Contains(strings.Join(e.Process.Args, " "), canaryPrefix) {
+		// This monitor's own self-test, which is its child. Another
+		// monitor on the host (a test binary of this package running in
+		// parallel, a daemon) runs its own, and that is a process like any
+		// other: under an agent it is reported.
+		if e.Process != nil && e.Process.PPID == m.canaryParent && strings.Contains(strings.Join(e.Process.Args, " "), canaryPrefix) {
 			t.Fatal("the self-test process was emitted")
 		}
 	}
+}
+
+// liveAgent is an agent root of a running monitor, still readable after
+// the agent ended.
+type liveAgent struct {
+	m *Monitor
+	r *root
+}
+
+// findLiveAgent returns the live agent root with process id pid, or nil.
+func findLiveAgent(m *Monitor, pid int) *liveAgent {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, r := range m.roots {
+		if r.alive && r.ap.PID == pid {
+			return &liveAgent{m: m, r: r}
+		}
+	}
+	return nil
+}
+
+// pendingDrops is the number of the agent's execs dropped over a rate cap
+// that no event has reported yet: the count goes out with the agent's next
+// process.exec event, and after its last one there is none.
+func (a *liveAgent) pendingDrops() int {
+	a.m.mu.Lock()
+	defer a.m.mu.Unlock()
+	return int(a.r.bucket.dropped)
 }
 
 // TestLiveHostRootReaderAgreesWithPlatform reads the real /proc in

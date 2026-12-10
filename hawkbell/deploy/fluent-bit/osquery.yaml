@@ -9,6 +9,14 @@
 # Fluent Bit ships no osquery parser. osquery's numeric unixTime is not
 # honoured as a time key (it is a JSON number), so event time comes from
 # calendarTime; verified against Fluent Bit 5.2.0.
+#
+# Include from a config whose service section sets storage.path (the tail
+# input and the rewrite_tag filter buffer on the filesystem); Fluent Bit
+# refuses to start otherwise. rewrite_tag moves the routed results through
+# a buffer of its own, in memory by default: 300 results read while the
+# destination was down were all lost at a restart (SIGKILL), and all 300
+# arrived with emitter_storage.type filesystem (deploy/fluent-bit/
+# VERIFIED.md, "File-system emitters").
 parsers:
   - name: osquery_result
     format: json
@@ -41,3 +49,7 @@ pipeline:
     - name: rewrite_tag
       match: osquery.results
       rule: '$name ^pack/[^/]+/hawkbell osquery.hawkbell false'
+      # The routed results pass through this filter's own buffer: on the
+      # file system, so that a restart does not lose them (see the header).
+      emitter_name: osquery_hawkbell_reports
+      emitter_storage.type: filesystem

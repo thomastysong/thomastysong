@@ -447,7 +447,12 @@ MB in Docker, 10.4 MB in containerd) and loaded into the node with
   "denied (file not owned by the expected user):
   /etc/codex/requirements.toml", for the root-owned file that `hawkbell
   hooks install --scope managed` writes; that was noted and not followed
-  up.
+  up. Root-caused and fixed afterwards (2026-12-10, not re-run under a
+  kubelet): the scan's check for Codex's own OpenTelemetry export read the
+  machine-wide `/etc/codex` files as if they were the user's; it now
+  reads them as root's, like the rest of the scan, and `scan --host-root`
+  over a fixture root with a Codex installation and that file reports
+  `complete: true` with no denial.
 - In-image hook mode in a pod with no volume and no `command:`: hook exit
   0 with nothing on stdout or stderr, HB-EXEC-001 (high) on the pod's
   stdout, `integrity: user`, user dev/1000.

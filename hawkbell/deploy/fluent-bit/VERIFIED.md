@@ -772,7 +772,8 @@ then 300 more read while the destination was down, in the kubelet's layout
   the file system. The outbox inputs (`hawkbell-inputs.yaml`) use
   `rewrite_tag` only for lines their parser could not read, so only those
   lines pass through such a buffer there; that was left as it is and not
-  measured.
+  measured. (Changed afterwards in that fragment and in three others, and
+  measured: see "File-system emitters" below.)
 - With `db.compare_filename: true` and the kubelet's symbolic links, the
   file was read again from its head at every restart. Without the setting
   the tail database identifies a file by its inode alone: if a log file
@@ -889,3 +890,59 @@ Not run:
   or is restarted.
 - Delivery into Splunk, Sentinel, SecOps, S3, Kafka, Loki or a real OTLP
   collector: unchanged, not run.
+
+## Added 2026-12-10: File-system emitters
+
+Every `rewrite_tag` filter the project ships now names its emitter and
+buffers it on the file system (`emitter_name`, `emitter_storage.type:
+filesystem`), as the Kubernetes fragment already did. Four fragments had
+the default memory emitter:
+
+| Fragment | What passes through the emitter | `emitter_name` |
+|---|---|---|
+| `hawkbell-inputs.yaml` | outbox lines the parser could not read (`hawkbell.parse_error`) | `hawkbell_parse_error` |
+| `numbat.yaml` | every numbat record (`numbat.<record_type>`) | `numbat_record_type` |
+| `osquery.yaml` | every routed report result (`osquery.hawkbell`) | `osquery_hawkbell_reports` |
+| `no-binary/otel.yaml` | every finding of the lite rules (`hawkbell.detection`) | `hawkbell_otel_detection` |
+
+Each needs `service.storage.path`, which its input's own file-system
+buffering already required. `packaging/fluentbit_emitters_test.go` holds
+every `rewrite_tag` under `deploy/fluent-bit` to this: a unique
+`emitter_name`, `emitter_storage.type: filesystem`, and an input of the
+same fragment that buffers on the file system.
+
+Restart case, image `fluent/fluent-bit:5.2.0`, host networking, each
+fragment run unmodified with a minimal service section (`storage.path`,
+`flush: 1`, `scheduler.base: 1`, `scheduler.cap: 2`) and one `http`
+output (`retry_limit: no_limits`) to a local sink matching the fragment's
+routed tag. 200 records written (for `otel.yaml`: posted as OTLP/HTTP JSON
+logs shaped like Claude Code's `tool_result`, each a download piped into a
+shell, so each becomes an HB-LITE-001 finding) and delivered; sink
+stopped; 300 more written, read (the tail database's offset reached the
+end of the file; for `otel.yaml` each post answered) and 3 s of failed
+flushes; Fluent Bit stopped; sink started; Fluent Bit started on the same
+state directory; delivery counted until all 300 had arrived and 3 s more,
+or for 60 s when they did not.
+
+| Fragment | Stop | Memory emitter (as before) | File-system emitter (now) |
+|---|---|---|---|
+| `numbat.yaml` | SIGKILL | 0 of 300 | 300 of 300 (300 received) |
+| `numbat.yaml` | `docker stop` (graceful) | 0 of 300 | 300 of 300 (300 received) |
+| `hawkbell-inputs.yaml` (unparsable lines) | SIGKILL | 0 of 300 | 300 of 300 (300 received) |
+| `osquery.yaml` | SIGKILL | 0 of 300 | 300 of 300 (300 received) |
+| `no-binary/otel.yaml` | SIGKILL | 0 of 300 | 300 of 300 (300 received) |
+
+In every run the first 200 arrived before the stop. Fluent Bit's log
+introduces each emitter as `storage_strategy='memory' (memory only)`
+before and `storage_strategy='filesystem' (memory + filesystem)` now,
+under its new name (for example `[input:emitter:numbat_record_type]`).
+The chunks are kept in the storage directory of the emitter instance
+(`emitter.2` and similar, not the `emitter_name`). `fluent-bit --dry-run`
+passed for `hawkbell.yaml` (standalone, with `hawkbell-inputs.yaml`) and
+for each of the four fragments included from a service section with
+`storage.path`.
+
+Not run: a restart with the parse_error lines mixed into a stream of
+parsed records; `hawkbell.yaml` with Splunk and S3; the emitter's own
+buffer limits (`emitter_mem_buf_limit`) under a long outage; the
+Kubernetes fragment again (unchanged).

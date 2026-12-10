@@ -468,13 +468,33 @@ func (s *scanner) nativeOTel(p *catalog.Product, uc *userCtx) string {
 	if p.Hooks.Dialect == catalog.DialectCodex {
 		// Codex keeps [otel] in config.toml next to hooks.json.
 		for _, m := range p.MCP {
+			// The machine-wide files (/etc/codex/config.toml,
+			// requirements.toml, managed_config.toml) are root's, not the
+			// user's: read them as the managed hook files above and the MCP
+			// scan do, with the machine's environment and no owner check
+			// (their ownership is reported as posture). A user-scope file
+			// must still belong to the user.
+			machine := m.Scope == string(event.ScopeManaged) || m.Scope == string(event.ScopeSystem)
 			for _, f := range m.Paths.For(s.goos) {
-				e, ok := s.expand(f, uc)
+				var e string
+				var ok bool
+				if machine {
+					e, ok = s.expand(f, nil)
+				} else {
+					e, ok = s.expand(f, uc)
+				}
 				if !ok || !strings.HasSuffix(e, ".toml") {
 					continue
 				}
-				l := s.locFor(e, uc, "")
-				if d := s.doc(l, ownerFor(l, uc), "toml"); d.err == nil && d.doc != nil && check(d.doc) {
+				var l loc
+				owner := ""
+				if machine {
+					l = systemLoc(e)
+				} else {
+					l = s.locFor(e, uc, "")
+					owner = ownerFor(l, uc)
+				}
+				if d := s.doc(l, owner, "toml"); d.err == nil && d.doc != nil && check(d.doc) {
 					return otelEnabled
 				}
 			}

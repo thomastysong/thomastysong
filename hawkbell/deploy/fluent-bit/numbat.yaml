@@ -12,7 +12,13 @@
 # not in the default.
 #
 # Include from a config whose service section sets storage.path (the tail
-# input buffers on the filesystem); Fluent Bit refuses to start otherwise.
+# input and the rewrite_tag filter buffer on the filesystem); Fluent Bit
+# refuses to start otherwise. rewrite_tag moves every record to its
+# numbat.<record_type> tag through a buffer of its own, in memory by
+# default: 300 records read while the destination was down were all lost
+# at a restart (SIGKILL or a graceful stop), and all 300 arrived with
+# emitter_storage.type filesystem (deploy/fluent-bit/VERIFIED.md,
+# "File-system emitters").
 parsers:
   - name: numbat_ndjson
     format: json
@@ -36,3 +42,7 @@ pipeline:
     - name: rewrite_tag
       match: numbat.raw
       rule: '$record_type ^(event|finding|enforcement|indicator|scan_summary|diagnostic)$ numbat.$record_type false'
+      # Every record passes through this filter's own buffer: on the file
+      # system, so that a restart does not lose it (see the header).
+      emitter_name: numbat_record_type
+      emitter_storage.type: filesystem

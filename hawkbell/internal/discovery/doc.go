@@ -28,7 +28,10 @@
 //     the managed file or the user file, does it name another agent, is the
 //     managed file writable by non-administrators, is a hooks kill switch
 //     set); transcript found | none | relocated; native OTel enabled |
-//     disabled | unsupported. A hook entry is hawkbell's only when every
+//     disabled | unsupported (for Codex also from the machine-wide
+//     config.toml, requirements.toml and managed_config.toml, read like
+//     every managed file: no owner check, their ownership is posture). A
+//     hook entry is hawkbell's only when every
 //     command of the handler runs a hawkbell binary (hawkbell, hawkbell.exe) with
 //     exactly "hook --agent <id>", in the exec form or one of the shell
 //     shapes hookinstall writes; the words alone prove nothing. The two

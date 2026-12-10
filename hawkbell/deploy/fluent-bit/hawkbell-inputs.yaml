@@ -36,6 +36,11 @@
 #  * skip_long_lines and a 1 MiB buffer: one long line otherwise stops the
 #    whole file. hawkbell caps a record at output.max_line_bytes (16 KiB by
 #    default, 64 KiB at most), far below the buffer.
+#  * emitter_storage.type filesystem on the parse_error filter: rewrite_tag
+#    re-emits what it matches through a buffer of its own, in memory by
+#    default. 300 unparsable lines read while the destination was down
+#    were all lost at a restart (SIGKILL); with this setting all 300
+#    arrived (deploy/fluent-bit/VERIFIED.md, "File-system emitters").
 
 parsers:
   - name: hawkbell_ndjson
@@ -101,3 +106,7 @@ pipeline:
     - name: rewrite_tag
       match: 'hawkbell.*'
       rule: '$log ^.*$ hawkbell.parse_error false'
+      # On the file system, so that a restart does not lose these lines
+      # (see the header).
+      emitter_name: hawkbell_parse_error
+      emitter_storage.type: filesystem

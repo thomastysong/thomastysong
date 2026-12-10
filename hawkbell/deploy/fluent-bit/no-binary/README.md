@@ -30,7 +30,11 @@ cited, from the design review in `docs/ASSUMPTIONS.md` or hawkbell's code):
 - No session state, no correlation, no coverage proof, no inventory.
 - Records sent while Fluent Bit is down: what the agent's exporter then
   does (retry, buffer or drop) is UNVERIFIED; it was not tested. Once
-  received, the input buffers on disk (`storage.type: filesystem`).
+  received, records are buffered on disk: by the input (`storage.type:
+  filesystem`) and, for findings, by the filter that tags them
+  (`emitter_storage.type: filesystem`; in memory, 300 of 300 findings
+  received while the destination was down were lost at a restart). Both
+  need `service.storage.path`.
 - The receiver is unauthenticated loopback: anything on the host can post
   events. Treat this stream as advisory.
 

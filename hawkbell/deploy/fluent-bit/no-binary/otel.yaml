@@ -19,3 +19,11 @@ pipeline:
     - name: rewrite_tag
       match: hawkbell.otel
       rule: '$kind ^detection$ hawkbell.detection false'
+      # The findings pass through this filter's own buffer, in memory by
+      # default: 300 findings received while the destination was down were
+      # all lost at a restart (SIGKILL), and all 300 arrived with the
+      # buffer on the file system (deploy/fluent-bit/VERIFIED.md,
+      # "File-system emitters"). It needs service.storage.path, which the
+      # input's own file-system buffering already requires.
+      emitter_name: hawkbell_otel_detection
+      emitter_storage.type: filesystem

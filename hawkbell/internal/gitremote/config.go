@@ -10,12 +10,27 @@ import "strings"
 // else of the file. It never fails: text that is not a config yields no
 // remote.
 func parseRemotes(b []byte) []string {
+	remotes, _ := parseConfig(b)
+	return remotes
+}
+
+// utf8BOM is the byte order mark git skips at the start of a config file.
+const utf8BOM = "\xef\xbb\xbf"
+
+// parseConfig is parseRemotes that also reports whether it stopped at
+// maxLines with text left: a remote further down was not seen.
+func parseConfig(b []byte) (remotes []string, cut bool) {
 	var origin, others []string
 	section, sub := "", ""
-	rest := string(b)
+	// Only at the very start, as git does; anywhere else it is text.
+	rest := strings.TrimPrefix(string(b), utf8BOM)
 	lines := 0
 	next := func() (string, bool) {
-		if rest == "" || lines >= maxLines {
+		if rest == "" {
+			return "", false
+		}
+		if lines >= maxLines {
+			cut = true
 			return "", false
 		}
 		lines++
@@ -70,9 +85,9 @@ func parseRemotes(b []byte) []string {
 		}
 	}
 	if len(origin) > 0 {
-		return origin
+		return origin, cut
 	}
-	return others
+	return others, cut
 }
 
 // hasControl reports a byte no URL is written with.

@@ -15,11 +15,13 @@ import (
 // maxBusyAll in all); beyond that the answer is "no repository" at once, so
 // a stuck file system costs a few goroutines, never the caller, and one
 // account's stuck file system does not keep the lookups of the others from
-// running.
+// running. Parsed config files are kept by file (see configs), so many
+// directories of one repository cost one parse.
 type Cache struct {
 	ttl, wait time.Duration
 	now       func() time.Time
 	lookup    func(string, Options) (Repo, bool)
+	configs   *configs
 
 	mu       sync.Mutex
 	m        map[cacheKey]cacheEntry
@@ -49,7 +51,9 @@ const (
 // NewCache returns a cache that keeps an answer for ttl and waits at most
 // wait for a new one.
 func NewCache(ttl, wait time.Duration) *Cache {
-	return &Cache{ttl: ttl, wait: wait, now: time.Now, lookup: Lookup, m: map[cacheKey]cacheEntry{}, busy: map[string]int{}}
+	c := &Cache{ttl: ttl, wait: wait, now: time.Now, lookup: Lookup, m: map[cacheKey]cacheEntry{}, busy: map[string]int{}}
+	c.configs = newConfigs(func() time.Time { return c.now() })
+	return c
 }
 
 // Lookup is the package's Lookup through the cache.
@@ -69,6 +73,7 @@ func (c *Cache) Lookup(dir string, o Options) (Repo, bool) {
 	c.busy[o.Owner]++
 	c.busyAll++
 	c.mu.Unlock()
+	o.configs = c.configs
 
 	done := make(chan cacheEntry, 1)
 	go func() {
@@ -82,7 +87,11 @@ func (c *Cache) Lookup(dir string, o Options) (Repo, bool) {
 				delete(c.busy, o.Owner)
 			}
 			c.busyAll--
-			c.store(key, e)
+			if !e.repo.unanswered {
+				// A config left unread for the budget is read again
+				// when asked again.
+				c.store(key, e)
+			}
 			c.mu.Unlock()
 			done <- e
 		}()
@@ -106,10 +115,12 @@ func (c *Cache) Lookup(dir string, o Options) (Repo, bool) {
 	}
 }
 
-// store keeps an entry; c.mu is held.
+// store keeps an entry; c.mu is held. A full cache loses one entry, not
+// all: directories named by one account must not cost every other its
+// answers.
 func (c *Cache) store(key cacheKey, e cacheEntry) {
-	if len(c.m) >= maxEntries {
-		clear(c.m)
+	if _, ok := c.m[key]; !ok && len(c.m) >= maxEntries {
+		dropOne(c.m)
 	}
 	c.m[key] = e
 }
@@ -122,9 +133,18 @@ func (c *Cache) Timeouts() uint64 {
 }
 
 // Refused counts the lookups that were not started because too many were
-// in flight.
+// in flight, and those that left a config unread because the account had
+// read its share (see configs).
 func (c *Cache) Refused() uint64 {
+	_, throttled, _ := c.configs.counts()
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.refused
+	return c.refused + throttled
+}
+
+// OtherHost counts the lookups refused because a directory, or a ".git" or
+// "commondir" file, named a path on another host (see LocalPath).
+func (c *Cache) OtherHost() uint64 {
+	_, _, remote := c.configs.counts()
+	return remote
 }

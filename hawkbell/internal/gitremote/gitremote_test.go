@@ -195,6 +195,8 @@ func FuzzParseRemotes(f *testing.F) {
 		"[remote \"origin\"] url = \"a\\\n b\" # c\n",
 		"[remote.origin]\nurl=x\\",
 		"[\"\\",
+		utf8BOM + originConfig("https://example.com/a/b.git"),
+		strings.Repeat("[core]\n", maxLines) + originConfig("https://example.com/late"),
 	} {
 		f.Add([]byte(s))
 	}

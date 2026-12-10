@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -480,8 +481,10 @@ func TestTopLevelStringList(t *testing.T) {
 
 func TestLeadingDir(t *testing.T) {
 	sep := string(filepath.Separator)
-	home := filepath.Join(sep+"data", "homes", "bob")
-	for _, c := range []struct {
+	// An absolute home on every system: on Windows a path without a drive
+	// is not absolute, and a home that is not absolute is no home.
+	home := filepath.Join(filepath.VolumeName(os.TempDir())+sep+"data", "homes", "bob")
+	cases := []struct {
 		glob             string
 		lead, rest       string
 		tilde, anchoredD bool
@@ -499,7 +502,15 @@ func TestLeadingDir(t *testing.T) {
 		{"/work/../etc", "", "", false, false},
 		{"", "", "", false, false},
 		{"~other/x", "", "", false, false},
-	} {
+	}
+	if runtime.GOOS == "windows" {
+		cases = append(cases, struct {
+			glob             string
+			lead, rest       string
+			tilde, anchoredD bool
+		}{"C:/x/**", `C:\x`, "**", false, true})
+	}
+	for _, c := range cases {
 		lead, rest, tilde, ok := leadingDir(c.glob, home)
 		if ok != c.anchoredD || lead != c.lead || rest != c.rest || tilde != c.tilde {
 			t.Errorf("%q: got lead %q rest %q tilde %v ok %v, want %q %q %v %v", c.glob, lead, rest, tilde, ok, c.lead, c.rest, c.tilde, c.anchoredD)

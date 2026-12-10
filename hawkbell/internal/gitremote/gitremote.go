@@ -8,22 +8,35 @@
 // under the account's control, so it is treated as hostile input:
 //
 //   - only a ".git" entry, a git directory and files owned by the account
-//     are used (Options.Owner). A repository another local account planted
-//     in a shared parent directory such as /tmp is ignored, as git itself
-//     does (safe.directory), and root never reads a file on the account's
-//     say-so that the account could not have read itself;
+//     are used (Options.Owner), and only in a directory the account owns:
+//     the directory that holds ".git" must be the account's, as git itself
+//     requires (safe.directory). So a repository another local account
+//     planted in a shared parent directory such as /tmp is ignored, and so
+//     is a link it planted there to the account's own repository, symbolic
+//     or hard. With Follow a ".git" that is a symbolic link is used only
+//     when the link itself is the account's. Root never reads a file on the
+//     account's say-so that the account could not have read itself;
 //   - without Options.Follow (the daemon) no symbolic link is opened: not
 //     ".git", not the directory a ".git" file or a "commondir" file names,
 //     not the files read. Links in the directories above them are resolved
 //     by the kernel, and the ownership check on the opened file decides;
-//   - files are opened without blocking and must be regular (a FIFO or a
-//     device named "config" is refused), a ".git" or "commondir" file is at
-//     most 4 KiB, of a config file the first 512 KiB are read, and the walk
-//     up visits at most 64 directories;
+//   - files are opened without blocking and must be regular, checked on
+//     the open file: a FIFO or a device named "config" is refused, also one
+//     swapped in for the file after its name was looked at. A ".git" or
+//     "commondir" file is at most 4 KiB; of a config file the first 512 KiB
+//     and 20,000 lines are read, a remote further down is not seen, and
+//     Repo.Truncated says that the file was cut. The walk up visits at most
+//     64 directories;
 //   - nothing found is executed, included or followed further: "include"
 //     and "includeIf" sections are not read, "url.<base>.insteadOf"
 //     rewriting is not applied, and neither the account's nor the system's
 //     git configuration is consulted.
+//
+// The owner of the directory that holds ".git" is read by its name before
+// that ".git" is used. Where the other account can rename that directory
+// itself (the account works in a directory placed in one the other account
+// owns), a rename in between is not caught; git's own check has the same
+// gap.
 //
 // What comes back is used for a yes/no answer and is not put on any record
 // that is shipped.
@@ -35,10 +48,18 @@
 // repository found only through GIT_DIR or GIT_WORK_TREE, and a bare
 // repository used as the working directory.
 //
-// On Windows ownership is compared by SID, and with Follow a file owned by
-// the Administrators group or by SYSTEM is accepted as well, because that
-// is the owner Windows gives files an elevated process creates. UNVERIFIED:
-// the Windows path was compiled, not run.
+// On Windows ownership is compared by SID, and a file or directory owned
+// by the Administrators group or by SYSTEM is accepted as well, by the hook
+// and the daemon alike, because that is the owner Windows gives what an
+// elevated process creates (git accepts it for an administrator). The owner
+// of an opened file is read from its handle, the owner of a directory by
+// its name. Without Follow (the daemon, which runs as LocalSystem) a path
+// that names another host or the device namespace (\\host\share,
+// //host/share, \\?\..., \\.\...) is refused before any file call, whether
+// it comes from a record or from a ".git" or "commondir" file: opening it
+// would make the machine authenticate to that host (see LocalPath). A
+// directory symbolic link on a local drive that leads to such a host is
+// not detected. UNVERIFIED: the Windows path was compiled, not run.
 package gitremote
 
 import (
@@ -72,6 +93,10 @@ type Options struct {
 	// it when the process runs as the account itself (the hook). Leave it
 	// unset when a privileged process looks on the account's say-so.
 	Follow bool
+
+	// configs keeps parsed config files and the read budgets between
+	// lookups; set by Cache, nil for a single Lookup.
+	configs *configs
 }
 
 // Repo is what Lookup found.
@@ -82,6 +107,13 @@ type Repo struct {
 	// spells them, or, when no remote is named origin, of every remote.
 	// May be empty. Callers must not modify it.
 	Remotes []string
+	// Truncated is set when the config file is longer than what is read
+	// (512 KiB, 20,000 lines): a remote further down was not seen.
+	Truncated bool
+
+	// unanswered: the config was not read because the account's read
+	// budget was spent (Cache); not an answer to keep.
+	unanswered bool
 }
 
 // Lookup returns the repository dir belongs to: the nearest directory, dir
@@ -98,6 +130,9 @@ func Lookup(dir string, o Options) (repo Repo, ok bool) {
 	if dir == "" || len(dir) > maxDir || strings.IndexByte(dir, 0) >= 0 || !filepath.IsAbs(dir) {
 		return Repo{}, false
 	}
+	if !o.Follow && !o.local(dir) {
+		return Repo{}, false
+	}
 	dir = filepath.Clean(dir)
 	if o.Follow {
 		// git works from the physical directory; the parents of a link
@@ -107,9 +142,19 @@ func Lookup(dir string, o Options) (repo Repo, ok bool) {
 		}
 	}
 	for i := 0; i < maxLevels; i++ {
-		if gd, found := o.gitDir(dir); found {
-			if remotes, read := o.remotes(gd); read {
-				return Repo{Root: dir, Remotes: remotes}, true
+		// A ".git" is used only in a directory of the account, as git
+		// does: in a shared directory another account can plant a link
+		// to the account's own repository, which is the account's in
+		// every file it leads to.
+		if gd, found := o.gitDir(dir); found && o.topOwned(dir) {
+			cfg, res := o.remotes(gd)
+			switch res {
+			case readOK:
+				return Repo{Root: dir, Remotes: cfg.remotes, Truncated: cfg.cut}, true
+			case readLater:
+				// The nearest repository decides; one further up must
+				// not answer for it.
+				return Repo{unanswered: true}, false
 			}
 		}
 		// Anything that is not a usable repository here (no entry, an
@@ -139,7 +184,7 @@ func (o Options) gitDir(dir string) (string, bool) {
 		}
 		return dotgit, true
 	case fi.Mode().IsRegular():
-		b, ok := o.read(dotgit, maxPointer, false)
+		b, ok := o.read(dotgit, maxPointer)
 		if !ok {
 			return "", false
 		}
@@ -152,25 +197,80 @@ func (o Options) gitDir(dir string) (string, bool) {
 	return "", false
 }
 
+// topOwned reports whether dir, which holds a ".git", is the account's.
+func (o Options) topOwned(dir string) bool {
+	if o.Owner == "" {
+		return true
+	}
+	// The directory the names below it are looked up in, so a link in
+	// the path is followed here.
+	fi, err := stat(dir)
+	return err == nil && fi.IsDir() && o.owned(fi, dir)
+}
+
+// How reading a config went.
+type readResult int
+
+const (
+	readOK    readResult = iota
+	readNone             // no config that may be used
+	readLater            // not read: the account's read budget is spent
+)
+
 // remotes reads the config of a git directory. A linked worktree's git
 // directory holds no config of its own; its "commondir" file names the
 // main repository's.
-func (o Options) remotes(gitDir string) ([]string, bool) {
+func (o Options) remotes(gitDir string) (parsedConfig, readResult) {
 	common := gitDir
-	if b, ok := o.read(filepath.Join(gitDir, "commondir"), maxPointer, false); ok {
+	if b, ok := o.read(filepath.Join(gitDir, "commondir"), maxPointer); ok {
 		target, ok := pointerTarget(firstLine(b), "")
 		if !ok {
-			return nil, false
+			return parsedConfig{}, readNone
 		}
 		if common, ok = o.dirAt(gitDir, target); !ok {
-			return nil, false
+			return parsedConfig{}, readNone
 		}
 	}
-	b, ok := o.read(filepath.Join(common, "config"), maxConfig, true)
+	return o.config(filepath.Join(common, "config"))
+}
+
+// config reads and parses a config file. Through a Cache a file that is
+// unchanged since it was last parsed is not read again: N directories, or
+// N hard links, of one repository cost one parse. It is opened and checked
+// every time all the same, so that a file swapped in or given away is never
+// answered for from memory.
+func (o Options) config(path string) (parsedConfig, readResult) {
+	f, fi, ok := o.open(path)
 	if !ok {
-		return nil, false
+		return parsedConfig{}, readNone
 	}
-	return parseRemotes(b), true
+	defer f.Close()
+	id, known := configID{}, false
+	if o.configs != nil {
+		id, known = identify(f, fi)
+		if known {
+			if cfg, hit := o.configs.get(id); hit {
+				return cfg, readOK
+			}
+		}
+		if !o.configs.spend(o.Owner, min(fi.Size(), maxConfig)) {
+			return parsedConfig{}, readLater
+		}
+	}
+	b, ok := readAtMost(f, maxConfig, true)
+	if !ok {
+		return parsedConfig{}, readNone
+	}
+	var cfg parsedConfig
+	cfg.remotes, cfg.cut = parseConfig(b)
+	cfg.cut = cfg.cut || fi.Size() > maxConfig
+	if o.configs != nil {
+		o.configs.parsed()
+		if known {
+			o.configs.put(id, cfg)
+		}
+	}
+	return cfg, readOK
 }
 
 // dirAt resolves target against base and returns it when it is a directory
@@ -178,6 +278,10 @@ func (o Options) remotes(gitDir string) ([]string, bool) {
 func (o Options) dirAt(base, target string) (string, bool) {
 	if !filepath.IsAbs(target) {
 		target = filepath.Join(base, target)
+	}
+	// Before Clean, which folds a leading "//" on some systems.
+	if !o.Follow && !o.local(target) {
+		return "", false
 	}
 	target = filepath.Clean(target)
 	if len(target) > maxDir {
@@ -190,50 +294,84 @@ func (o Options) dirAt(base, target string) (string, bool) {
 	return target, true
 }
 
-// stat describes path. With Follow a link is followed; without it a link
-// is "not there".
+// local reports whether path may be looked at by a privileged caller,
+// counting a refusal.
+func (o Options) local(path string) bool {
+	if LocalPath(path) {
+		return true
+	}
+	if o.configs != nil {
+		o.configs.otherHost()
+	}
+	return false
+}
+
+// stat describes path. With Follow a link is followed when the account
+// made it; without Follow a link is "not there".
 func (o Options) stat(path string) (os.FileInfo, bool) {
-	fi, err := os.Lstat(path)
+	fi, err := lstat(path)
 	if err != nil {
 		return nil, false
 	}
 	if fi.Mode()&os.ModeSymlink != 0 {
-		if !o.Follow {
+		// A link of another account is not followed: in a directory
+		// others can write to it can lead anywhere, the account's own
+		// repository included.
+		if !o.Follow || !o.owned(fi, path) {
 			return nil, false
 		}
-		if fi, err = os.Stat(path); err != nil {
+		if fi, err = stat(path); err != nil {
 			return nil, false
 		}
 	}
 	return fi, true
 }
 
-// read returns at most max bytes of a regular file that may be used. A
-// longer file is refused, or with prefix cut to its first max bytes.
-func (o Options) read(path string, max int, prefix bool) ([]byte, bool) {
+// read returns a regular file of at most max bytes that may be used; a
+// longer one is refused.
+func (o Options) read(path string, max int) ([]byte, bool) {
+	f, _, ok := o.open(path)
+	if !ok {
+		return nil, false
+	}
+	defer f.Close()
+	return readAtMost(f, max, false)
+}
+
+// open opens a regular file that may be used.
+func (o Options) open(path string) (*os.File, os.FileInfo, bool) {
 	var f *os.File
 	var err error
 	if o.Follow {
-		// The account's own process: links are followed, but a FIFO or a
-		// device behind the name must not be opened (it could block).
-		fi, serr := os.Stat(path)
+		// The account's own process: links are followed. The name is
+		// looked at first so that a FIFO or a device is not opened at
+		// all, and the open does not block either, so that one swapped
+		// in after the look cannot hold the caller.
+		fi, serr := stat(path)
 		if serr != nil || !fi.Mode().IsRegular() {
-			return nil, false
+			return nil, nil, false
 		}
-		f, err = os.Open(path)
+		f, err = openFollow(path)
 	} else {
 		f, err = platform.OpenNoFollow(path)
 	}
 	if err != nil {
-		return nil, false
+		return nil, nil, false
 	}
-	defer f.Close()
 	// Checked on the open file, so a name swapped after the check above
-	// cannot stand in for it.
+	// cannot stand in for it. Its owner is read from the open file as
+	// well (on Windows from its handle).
 	fi, err := f.Stat()
-	if err != nil || !fi.Mode().IsRegular() || !o.owned(fi, path) {
-		return nil, false
+	if err != nil || !fi.Mode().IsRegular() || !o.accepts(ownerOf(f, fi, path)) {
+		f.Close()
+		return nil, nil, false
 	}
+	return f, fi, true
+}
+
+// readAtMost reads f to its end, at most max bytes. A longer file is
+// refused, or with prefix cut to its first max bytes.
+func readAtMost(f *os.File, max int, prefix bool) ([]byte, bool) {
 	b, err := io.ReadAll(io.LimitReader(f, int64(max)+1))
 	if err != nil {
 		return nil, false
@@ -247,6 +385,14 @@ func (o Options) read(path string, max int, prefix bool) ([]byte, bool) {
 	return b, true
 }
 
+// What is read about files. Variables so that tests can watch which names
+// are looked at and give a file another owner without privilege.
+var (
+	lstat   = os.Lstat
+	stat    = os.Stat
+	ownerOf = fileOwner
+)
+
 // Well-known SIDs of the owners Windows gives files an elevated process
 // creates: BUILTIN\Administrators and LocalSystem.
 const (
@@ -254,25 +400,34 @@ const (
 	sidSystem         = "S-1-5-18"
 )
 
-// owned reports whether what fi describes belongs to the account.
+// owned reports whether what fi describes, read from path by name, belongs
+// to the account.
 func (o Options) owned(fi os.FileInfo, path string) bool {
+	return o.accepts(ownerOf(nil, fi, path))
+}
+
+// accepts reports whether a file of owner may be used for the account.
+func (o Options) accepts(owner string, known bool) bool {
 	if o.Owner == "" {
 		return true
 	}
-	owner, ok := platform.OwnerUID(fi)
-	if !ok {
-		owner, ok = platform.PathOwner(path)
-	}
-	if !ok {
+	if !known {
 		// Ownership cannot be read on this platform. The account's own
 		// process is limited by its own access rights; a privileged one
 		// has nothing to go by and does not read.
 		return o.Follow
 	}
-	if owner == o.Owner {
-		return true
-	}
-	return o.Follow && runtime.GOOS == "windows" && (owner == sidAdministrators || owner == sidSystem)
+	return acceptedOwner(owner, o.Owner, runtime.GOOS)
+}
+
+// acceptedOwner reports whether a file owned by owner counts as the
+// account want's. On Windows that includes the Administrators group and
+// SYSTEM, the owner of what an elevated process creates: a checkout made
+// from an elevated prompt is the account's for the hook and the daemon
+// alike. Such a file could only have been written with administrative
+// rights, and what it says decides only about the account's own records.
+func acceptedOwner(owner, want, goos string) bool {
+	return owner == want || goos == "windows" && (owner == sidAdministrators || owner == sidSystem)
 }
 
 func firstLine(b []byte) string {

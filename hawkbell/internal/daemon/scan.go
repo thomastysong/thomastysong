@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/thomastysong/thomastysong/hawkbell/internal/config"
@@ -32,6 +33,7 @@ type scanner struct {
 
 	repoMu     sync.Mutex
 	repoAgents map[string]repoMark // uid + agent pid -> the excluded repository that agent process started in
+	otherHost  atomic.Uint64       // record directories not looked up: they name another host
 
 	mu       sync.Mutex
 	recent   map[string]time.Time // uid + cwd -> when queued
@@ -209,7 +211,14 @@ func (s *scanner) queueProject(probe *event.Event, pid int) {
 // host_root mode (a record's path names a directory of the host, not of the
 // sensor); a process in another mount namespace; a directory the sensor's
 // own view hides (with the packaged unit: the accounts' /tmp); a repository
-// on a file system that does not answer within repoAnswerWait.
+// on a file system that does not answer within repoAnswerWait, or whose
+// config the account changes faster than its read budget allows (both
+// counted in exclude.repo_unanswered); on Windows a directory, or a
+// ".git" or "commondir" file's target, on another host (a UNC path: the
+// service runs as LocalSystem, and looking at it would make the machine
+// authenticate to that host; counted in exclude.repo_refused). A remote
+// past the part of a config that is read is not seen (counted in
+// exclude.repo_truncated when nothing else in it is excluded).
 //
 // An agent process that started in an excluded repository is remembered by
 // pid until its stop record, and every process record attributed to it is
@@ -236,6 +245,9 @@ func (s *scanner) markExcludedRepos(evs []*event.Event) {
 	}
 	if n := s.repos.Timeouts() + s.repos.Refused(); n > 0 {
 		s.d.board.set("exclude.repo_unanswered", n)
+	}
+	if n := s.otherHost.Load() + s.repos.OtherHost(); n > 0 {
+		s.d.board.set("exclude.repo_refused", n)
 	}
 }
 
@@ -312,6 +324,10 @@ func (s *scanner) excludedRepoOf(ev *event.Event, uid string, fromProcess bool) 
 		if !filepath.IsAbs(dir) || len(dir) > 4096 {
 			continue
 		}
+		if !localPath(dir) {
+			s.otherHost.Add(1)
+			continue
+		}
 		if fromProcess && !s.sameView(ev, dir) {
 			s.d.board.add("exclude.repo_foreign_ns", 1)
 			continue
@@ -333,8 +349,15 @@ func (s *scanner) excludedRepoAt(dir, uid string) (repoMark, bool) {
 	if remote := s.d.policy.ExcludedRemote(repo.Remotes); remote != "" {
 		return repoMark{root: repo.Root, remote: remote}, true
 	}
+	if repo.Truncated {
+		s.d.board.add("exclude.repo_truncated", 1)
+	}
 	return repoMark{}, false
 }
+
+// localPath is gitremote.LocalPath; a variable so that tests can apply
+// the Windows rule on any system.
+var localPath = gitremote.LocalPath
 
 // sameView reports whether dir, a directory a process record names, is that
 // directory in the sensor's own view: for the process itself or, when it is
@@ -736,8 +759,13 @@ func combineHookStates(states []hookinstall.State) map[string]string {
 
 // ownProjectDir reports whether dir is a real directory (not a link) owned
 // by the account. Where ownership cannot be read (Windows without a SID
-// match) discovery's own per-file owner check still applies.
+// match) discovery's own per-file owner check still applies. A path of
+// another host is not looked at: on Windows, as LocalSystem, that would
+// make the machine authenticate to a host the record's author picked.
 func ownProjectDir(dir, uid string) bool {
+	if !localPath(dir) {
+		return false
+	}
 	fi, err := os.Lstat(dir)
 	if err != nil || !fi.IsDir() || fi.Mode()&os.ModeSymlink != 0 {
 		return false

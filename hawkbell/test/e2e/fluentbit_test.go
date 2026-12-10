@@ -107,19 +107,27 @@ func (r *receiver) start(t *testing.T, port int) {
 	r.ln = ln
 	r.srv = &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		r.mu.Lock()
-		defer r.mu.Unlock()
 		r.posts++
-		if r.status != 200 {
-			w.WriteHeader(r.status)
+		status := r.status
+		r.mu.Unlock()
+		if status != 200 {
+			w.WriteHeader(status)
 			return
 		}
+		// Read and parse the body without the lock (a slow sender must not
+		// block the test's waits); take it only to update the maps.
+		var recs []map[string]any
 		sc := bufio.NewScanner(req.Body)
 		sc.Buffer(make([]byte, 4<<20), 16<<20)
 		for sc.Scan() {
 			var m map[string]any
-			if json.Unmarshal(sc.Bytes(), &m) != nil {
-				continue
+			if json.Unmarshal(sc.Bytes(), &m) == nil {
+				recs = append(recs, m)
 			}
+		}
+		tag := req.Header.Get("X-Tag")
+		r.mu.Lock()
+		for _, m := range recs {
 			id, _ := m["id"].(string)
 			if id == "" {
 				if l, ok := m["log"].(string); ok {
@@ -127,12 +135,13 @@ func (r *receiver) start(t *testing.T, port int) {
 				}
 			}
 			r.ids[id]++
-			r.tags[id] = req.Header.Get("X-Tag")
+			r.tags[id] = tag
 			if d, ok := m["date"].(float64); ok {
 				r.dates[id] = d
 			}
 			r.extra[id] = m
 		}
+		r.mu.Unlock()
 		w.WriteHeader(200)
 	})}
 	go r.srv.Serve(ln)

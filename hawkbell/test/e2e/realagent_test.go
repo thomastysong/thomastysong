@@ -17,7 +17,9 @@
 // Needs Linux, root (a private mount and PID namespace), unshare, nsenter,
 // overlayfs, and Claude Code and node (HAWKBELL_E2E_CLAUDE / HAWKBELL_E2E_NODE or
 // on PATH or under /opt/node22/bin); skips otherwise. The namespace keeps
-// the run apart from the host: /etc is an overlay with a tmpfs on
+// the run apart from the host: it has a network namespace of its own with
+// only a loopback interface, where the test serves the API stand-in and the
+// install.sh server, so the agent reaches nothing else; /etc is an overlay with a tmpfs on
 // /etc/hawkbell, so the hook finds this run's /etc/hawkbell/hawkbell.yaml exactly as
 // installed (no --config) and a host's own hawkbell.yaml or kill switch cannot
 // leak in; /root and /home are empty tmpfs mounts so the root daemon reads
@@ -35,7 +37,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -192,12 +193,13 @@ func (s *raStub) toolResults() []raToolResult {
 	return append([]raToolResult(nil), s.results...)
 }
 
-// raServe serves h on a loopback port until the test ends.
-func raServe(t *testing.T, h http.Handler) string {
+// raServeNS serves h on a loopback port of the namespace's own network,
+// the only network a process in the namespace has.
+func raServeNS(t *testing.T, ns *raNS, h http.Handler) string {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	ln, err := nsListen(ns.pid)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("listening inside the namespace: %v", err)
 	}
 	srv := &http.Server{Handler: h}
 	go srv.Serve(ln)
@@ -205,7 +207,8 @@ func raServe(t *testing.T, h http.Handler) string {
 	return ln.Addr().String()
 }
 
-// raNS is a private mount and PID namespace (see the package comment).
+// raNS is a private mount, PID and network namespace (see the package
+// comment).
 type raNS struct {
 	t       *testing.T
 	pid     string
@@ -233,7 +236,7 @@ touch %[3]s
 exec sleep infinity
 `, nsDir, cfg, ready)
 	cliWrite(t, filepath.Join(nsDir, "init.sh"), script, 0o755)
-	cmd := exec.Command("unshare", "-m", "-p", "-f", "--mount-proc", "--propagation", "private", "/bin/sh", filepath.Join(nsDir, "init.sh"))
+	cmd := exec.Command("unshare", "-m", "-p", "-n", "-f", "--mount-proc", "--propagation", "private", "/bin/sh", filepath.Join(nsDir, "init.sh"))
 	cmd.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin"}
 	var out bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &out
@@ -246,13 +249,17 @@ exec sleep infinity
 	for time.Now().Before(deadline) {
 		if _, err := os.Stat(ready); err == nil {
 			if ns.pid = raChildOf(cmd.Process.Pid); ns.pid != "" {
+				if err := nsLoopbackUp(ns.pid); err != nil {
+					ns.kill()
+					t.Skipf("no loopback in the namespace's network: %v", err)
+				}
 				return ns
 			}
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
 	ns.kill()
-	t.Skipf("no private mount and PID namespace here (overlayfs or unshare refused):\n%s", out.String())
+	t.Skipf("no private mount, PID and network namespace here (overlayfs or unshare refused):\n%s", out.String())
 	return nil
 }
 
@@ -295,7 +302,7 @@ func (ns *raNS) kill() {
 
 // cmd builds a command that runs inside the namespace with exactly env.
 func (ns *raNS) cmd(ctx context.Context, dir string, env []string, argv ...string) *exec.Cmd {
-	args := []string{"-t", ns.pid, "-m", "-p"}
+	args := []string{"-t", ns.pid, "-m", "-p", "-n"}
 	if dir != "" {
 		args = append(args, "--wd="+dir)
 	}
@@ -379,10 +386,13 @@ sources:
 	}
 	cliWrite(t, cfgObserve, cfg("off"), 0o644)
 
+	// The namespace first: the local servers listen on its loopback.
+	ns := raStartNS(t, tmp, cfgObserve)
+
 	// Local servers: install.sh (counts fetches per path) and the API stub.
 	var webMu sync.Mutex
 	fetched := map[string]int{}
-	web := raServe(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	web := raServeNS(t, ns, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		webMu.Lock()
 		fetched[r.URL.Path]++
 		webMu.Unlock()
@@ -395,7 +405,7 @@ sources:
 	}
 	stubObserve := &raStub{cmd: fmt.Sprintf("curl -fsS http://%s/observe/install.sh | sh", web)}
 	stubGuard := &raStub{cmd: fmt.Sprintf("curl -fsS http://%s/guard/install.sh | sh", web)}
-	apiObserve, apiGuard := raServe(t, stubObserve), raServe(t, stubGuard)
+	apiObserve, apiGuard := raServeNS(t, ns, stubObserve), raServeNS(t, ns, stubGuard)
 
 	hostEnv := []string{"PATH=/usr/bin:/bin", "HOME=" + home}
 	hawkbell := func(env []string, args ...string) (string, string, int) {
@@ -440,8 +450,7 @@ sources:
 		t.Fatalf("settings.json after install: %v\n%s", err, installed)
 	}
 
-	// 2. The namespace and the daemon (its own config path, as packaged).
-	ns := raStartNS(t, tmp, cfgObserve)
+	// 2. The daemon in the namespace (its own config path, as packaged).
 	nsEnv := []string{"PATH=/usr/bin:/bin", "HOME=" + home, "LANG=C.UTF-8"}
 	var dlog bytes.Buffer
 	daemon := ns.cmd(context.Background(), "", nsEnv, bin, "run", "--config", "/etc/hawkbell/hawkbell.yaml", "--log-level", "debug")

@@ -42,22 +42,32 @@ type spoolRunner struct {
 // (a planted link, a file owned by someone else) is counted again.
 const standingEvery = time.Hour
 
+// spoolPollBytes bounds what one poll of a reader takes, in line bytes. A
+// poll's records stay in memory until the pipeline has taken them all, and
+// the pipeline takes records that can wait only while what it holds of
+// them is under its own budget (16 MiB); without this bound a poll held up
+// to 200 lines of up to 1 MiB for every account. The rest of a backlog
+// waits in the spool for the next poll (spool.byte_limited).
+const spoolPollBytes = 8 << 20
+
 func newSpoolRunner(d *daemon) *spoolRunner {
 	r := &spoolRunner{d: d, standing: map[string]time.Time{}}
 	r.sys = spool.NewReader(spool.ReaderOptions{
-		Roots:       r.systemRoots,
-		Checkpoint:  filepath.Join(d.layout.check, "spool.json"),
-		Retain:      d.cfg.Retention.Spool.D(),
-		Now:         d.env.now,
-		DeferCommit: true,
+		Roots:        r.systemRoots,
+		Checkpoint:   filepath.Join(d.layout.check, "spool.json"),
+		Retain:       d.cfg.Retention.Spool.D(),
+		Now:          d.env.now,
+		DeferCommit:  true,
+		MaxPollBytes: spoolPollBytes,
 	})
 	r.usr = spool.NewReader(spool.ReaderOptions{
 		Roots:      r.userRoots,
 		Checkpoint: filepath.Join(d.layout.check, "spool-user.json"),
 		// Effectively never: see the type comment.
-		Retain:      100 * 365 * 24 * time.Hour,
-		Now:         d.env.now,
-		DeferCommit: true,
+		Retain:       100 * 365 * 24 * time.Hour,
+		Now:          d.env.now,
+		DeferCommit:  true,
+		MaxPollBytes: spoolPollBytes,
 	})
 	return r
 }
@@ -282,7 +292,7 @@ func hookReasonKey(reason string) string {
 // safeKind keeps counter names inside the reader's closed vocabulary.
 func safeKind(k string) string {
 	switch k {
-	case "forged_kind", "forged_source", "oversize_line", "rate_limited", "malformed", "truncated":
+	case "forged_kind", "forged_source", "oversize_line", "rate_limited", "byte_limited", "malformed", "truncated":
 		return k
 	}
 	return "other"

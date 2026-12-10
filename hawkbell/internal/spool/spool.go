@@ -29,7 +29,9 @@
 //     on the open descriptor to be regular files owned by the expected uid,
 //     so a planted link or FIFO can neither exfiltrate a root-only file nor
 //     stall the reader;
-//   - a per-uid token bucket bounds what one user can push per poll.
+//   - a per-uid token bucket bounds what one user can push per poll, and
+//     ReaderOptions.MaxPollBytes what one poll reads (the daemon sets 8 MiB);
+//     a poll stopped by either leaves the rest behind its checkpoint.
 //
 // Each line is one write(2) on a file opened with O_APPEND, made under an
 // exclusive lock that also guards the per-stream sequence counter, so
@@ -41,7 +43,8 @@
 // (<stream>-unlocked-<YYYYMMDD>.ndjson). The reader reads those files like
 // the others and merges their lines with the rest of a poll by time, so a
 // line is not delivered after records written later only because it went
-// to the other file.
+// to the other file; a poll that stops early still reads them up to the
+// newest record it read.
 //
 // Retention: the daemon's reader deletes a fully read record file from a
 // system spool once its last write is older than retention.spool. The hook

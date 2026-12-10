@@ -177,8 +177,17 @@
 //   - Memory: in a control group with a memory limit (cgroup v2 memory.max
 //     or v1 memory.limit_in_bytes, the lowest along the group's path) the
 //     Go runtime is given a soft limit of 80% of it (debug.SetMemoryLimit),
-//     unless GOMEMLIMIT is set, so the garbage collector works harder near
-//     the limit instead of the kernel killing the daemon.
+//     or of 90% of cgroup v2 memory.high (systemd MemoryHigh=, where the
+//     kernel starts to throttle the group) when that is lower, unless
+//     GOMEMLIMIT is set, so the garbage collector works harder near the
+//     limit instead of the kernel throttling or killing the daemon. The
+//     shipped unit (MemoryHigh=256M, MemoryMax=512M) gives about 230 MiB;
+//     the start-up log line names the limit it follows (follows). cgroup v1
+//     has no memory.high, and its memory.soft_limit_in_bytes is not read.
+//     A poll of the hook spools reads at most 8 MiB of lines and the line
+//     that reaches it, with the unlocked lines up to the newest record it
+//     read; the rest waits in the spool (spool.byte_limited), and the next
+//     poll starts with the next account's spool.
 //
 // # Privilege
 //

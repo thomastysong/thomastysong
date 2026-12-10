@@ -18,11 +18,37 @@ func cgroupMemoryLimit() int64 {
 	return memoryLimitFrom("/sys/fs/cgroup", string(b))
 }
 
+// cgroupMemoryHigh returns the smallest cgroup v2 memory.high set on the
+// daemon's control group or any of its ancestors, in bytes (0: none found).
+func cgroupMemoryHigh() int64 {
+	b, err := readKernelFile("/proc/self/cgroup")
+	if err != nil {
+		return 0
+	}
+	return memoryHighFrom("/sys/fs/cgroup", string(b))
+}
+
 // memoryLimitFrom reads the limits below root (the cgroup file system's
 // mount point) for the membership listed in procCgroup (the contents of
 // /proc/self/cgroup): cgroup v2 (memory.max under root) and v1 (the memory
 // controller's memory.limit_in_bytes under root/memory).
 func memoryLimitFrom(root, procCgroup string) int64 {
+	return smallestAlong(root, procCgroup, "memory.max", "memory.limit_in_bytes")
+}
+
+// memoryHighFrom reads cgroup v2 memory.high like memoryLimitFrom reads
+// memory.max. cgroup v1 has no such throttle: its memory.soft_limit_in_bytes
+// only decides which groups the kernel reclaims first when the whole
+// machine is short of memory, and systemd does not set it from MemoryHigh=,
+// so it is not read.
+func memoryHighFrom(root, procCgroup string) int64 {
+	return smallestAlong(root, procCgroup, "memory.high", "")
+}
+
+// smallestAlong returns the smallest number in the file v2file (cgroup v2)
+// or v1file (the v1 memory controller; "": none) of each control group
+// listed in procCgroup and of its ancestors up to root (0: none).
+func smallestAlong(root, procCgroup, v2file, v1file string) int64 {
 	best := int64(0)
 	take := func(v int64) {
 		if v > 0 && (best == 0 || v < best) {
@@ -38,9 +64,9 @@ func memoryLimitFrom(root, procCgroup string) int64 {
 		var dir, file string
 		switch {
 		case parts[0] == "0" && parts[1] == "":
-			dir, file = root, "memory.max"
-		case hasController(parts[1], "memory"):
-			dir, file = path.Join(root, "memory"), "memory.limit_in_bytes"
+			dir, file = root, v2file
+		case v1file != "" && hasController(parts[1], "memory"):
+			dir, file = path.Join(root, "memory"), v1file
 		default:
 			continue
 		}

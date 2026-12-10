@@ -38,11 +38,21 @@ type ReaderOptions struct {
 	// between then reads them again at its next start instead of losing
 	// them.
 	DeferCommit bool
+	// MaxPollBytes bounds what one Poll reads, in line bytes (0: no
+	// bound). The caller holds a Poll's records until it has handed them
+	// on; without the bound that is up to PerUIDPerSecond lines of MaxLine
+	// bytes for every root. Once the lines read reach it, the rest stays
+	// behind the checkpoint for the next Poll (Problem byte_limited), as
+	// lines past the per-uid rate do; the line that reaches it is still
+	// returned. The next Poll starts with the root after the one it
+	// stopped in, so a root with a large backlog cannot keep the others
+	// waiting.
+	MaxPollBytes int64
 }
 
 // Problem is something the reader refused or noticed.
 type Problem struct {
-	Kind   string // forged_kind | forged_source | hook_error | owner_mismatch | symlink_refused | not_regular | oversize_line | rate_limited | malformed | truncated
+	Kind   string // forged_kind | forged_source | hook_error | owner_mismatch | symlink_refused | not_regular | oversize_line | rate_limited | byte_limited | malformed | truncated
 	Path   string
 	Detail string
 }
@@ -56,6 +66,7 @@ type Reader struct {
 	buckets map[string]*bucket
 	loaded  bool
 	saved   []byte // what the checkpoint file holds (DeferCommit)
+	next    string // Dir of the root the next Poll starts with (MaxPollBytes)
 }
 
 type ckpt struct {
@@ -85,7 +96,8 @@ func NewReader(o ReaderOptions) *Reader {
 	return &Reader{o: o, ck: map[string]ckpt{}, buckets: map[string]*bucket{}}
 }
 
-// Poll reads every complete new line from every root.
+// Poll reads the complete new lines of every root, within the per-uid rate
+// and MaxPollBytes.
 func (r *Reader) Poll(ctx context.Context) ([]*event.Event, []Problem, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -99,17 +111,46 @@ func (r *Reader) Poll(ctx context.Context) ([]*event.Event, []Problem, error) {
 		return nil, nil, nil
 	}
 	seen := map[string]bool{}
-	for _, root := range r.o.Roots() {
+	listed := map[string]bool{}
+	roots := r.o.Roots()
+	start := 0
+	for i, root := range roots {
+		if root.Dir == r.next {
+			start = i
+			break
+		}
+	}
+	r.next = ""
+	var left *int64
+	if r.o.MaxPollBytes > 0 {
+		n := r.o.MaxPollBytes
+		left = &n
+	}
+	for k := range roots {
 		if ctx.Err() != nil {
 			break
 		}
-		evs, ps := r.pollRoot(root, seen)
+		root := roots[(start+k)%len(roots)]
+		evs, ps := r.pollRoot(root, seen, listed, left)
 		out = append(out, evs...)
 		probs = append(probs, ps...)
+		if left != nil && *left <= 0 {
+			probs = append(probs, Problem{Kind: "byte_limited", Path: root.Dir, Detail: "per-poll byte limit reached; backlog left for the next poll"})
+			r.next = roots[(start+k+1)%len(roots)].Dir
+			break
+		}
 	}
-	// Forget checkpoints of files that are gone.
+	// Forget checkpoints of files that are gone: missing from their
+	// directory's listing, or in a directory that is no longer a root. A
+	// root this poll did not list (it stopped first, or the directory
+	// could not be read) keeps its checkpoints, or its files would be read
+	// again from their first line.
+	current := map[string]bool{}
+	for _, root := range roots {
+		current[filepath.Clean(root.Dir)] = true
+	}
 	for p := range r.ck {
-		if !seen[p] {
+		if dir := filepath.Dir(p); !seen[p] && (listed[dir] || !current[dir]) {
 			delete(r.ck, p)
 		}
 	}
@@ -144,18 +185,29 @@ func (r *Reader) Commit() error {
 
 // pollRoot reads one root's new lines, file by file in name order. Lines
 // written without the spool's lock (Writer.AppendBy) are in files of their
-// own, which sort after the stream's other files; they are merged back by
-// record time, so a call recorded that way is not handed to the rules
-// after the calls that followed it in the same poll.
-func (r *Reader) pollRoot(root Root, seen map[string]bool) ([]*event.Event, []Problem) {
+// own, read after the stream's other files; they are merged back by record
+// time, so a call recorded that way is not handed to the rules after the
+// calls that followed it in the same poll. left is what the poll may still
+// read, in line bytes (nil: no bound).
+//
+// When the rate or the byte bound stops the other files first, the
+// unlocked lines up to the newest record read from them are still read,
+// and the rest of each unlocked file waits with the rest of the others, so
+// a poll that stops early hands over no record before an earlier one that
+// was written without the lock. Those lines may take the rate and the
+// bound below zero by one poll's worth at most; what the rate overdraws is
+// taken from the next polls.
+func (r *Reader) pollRoot(root Root, seen, listed map[string]bool, left *int64) ([]*event.Event, []Problem) {
 	var out, unlocked []*event.Event
 	var probs []Problem
 	ents, err := os.ReadDir(root.Dir)
 	if err != nil {
 		return nil, nil
 	}
+	listed[filepath.Clean(root.Dir)] = true
 	sort.Slice(ents, func(i, j int) bool { return ents[i].Name() < ents[j].Name() })
-	b := r.bucket(root.UID)
+	// Every file listed is still there, read in this poll or not.
+	var others, unl []string
 	for _, de := range ents {
 		name := de.Name()
 		if !strings.HasSuffix(name, ".ndjson") || strings.HasPrefix(name, ".") {
@@ -167,22 +219,71 @@ func (r *Reader) pollRoot(root Root, seen map[string]bool) ([]*event.Event, []Pr
 			probs = append(probs, Problem{Kind: "symlink_refused", Path: path})
 			continue
 		}
-		evs, ps, done := r.readFile(path, root, b)
 		if strings.Contains(name, unlockedInfix) {
-			unlocked = append(unlocked, evs...)
+			unl = append(unl, path)
 		} else {
-			out = append(out, evs...)
-		}
-		probs = append(probs, ps...)
-		if done {
-			r.maybeRetire(path)
-		}
-		if b.tokens < 1 {
-			probs = append(probs, Problem{Kind: "rate_limited", Path: root.Dir, Detail: "per-uid limit reached; backlog left for the next poll"})
-			break
+			others = append(others, path)
 		}
 	}
+	b := r.bucket(root.UID)
+	lim := readLimit{bytes: left}
+	// read reads the files in order until the limits are spent, and
+	// reports whether they were.
+	read := func(paths []string, into *[]*event.Event) bool {
+		for _, path := range paths {
+			evs, ps, done := r.readFile(path, root, b, lim)
+			*into = append(*into, evs...)
+			probs = append(probs, ps...)
+			if done {
+				r.maybeRetire(path)
+			}
+			if r.spent(b, lim) {
+				return true
+			}
+		}
+		return false
+	}
+	stopped := read(others, &out)
+	if stopped {
+		lim.overdraw = true
+		for _, e := range out {
+			if e.TS.After(lim.until) {
+				lim.until = e.TS.Time
+			}
+		}
+		if len(out) == 0 {
+			// Nothing read to merge with: the unlocked lines wait too.
+			unl = nil
+		}
+	}
+	if !read(unl, &unlocked) && !stopped {
+		return mergeByTime(out, unlocked), probs
+	}
+	if b.tokens < 1 {
+		probs = append(probs, Problem{Kind: "rate_limited", Path: root.Dir, Detail: "per-uid limit reached; backlog left for the next poll"})
+	}
 	return mergeByTime(out, unlocked), probs
+}
+
+// readLimit is what readFile may read beyond the per-uid rate.
+type readLimit struct {
+	bytes *int64 // line bytes the poll may still read (nil: no bound)
+	// overdraw: reading the unlocked lines up to until, after the rate
+	// or the byte bound stopped the root's other files. The first record
+	// later than until is left, with the lines after it, and the rate and
+	// the bytes may go one poll's worth below zero.
+	overdraw bool
+	until    time.Time
+}
+
+// spent reports whether the limits allow no further line.
+func (r *Reader) spent(b *bucket, l readLimit) bool {
+	tokens, bytes := 1.0, int64(1)
+	if l.overdraw {
+		tokens -= float64(r.o.PerUIDPerSecond)
+		bytes -= r.o.MaxPollBytes
+	}
+	return b.tokens < tokens || l.bytes != nil && *l.bytes < bytes
 }
 
 // mergeByTime merges b into a by record time, keeping the order within
@@ -209,9 +310,9 @@ func mergeByTime(a, b []*event.Event) []*event.Event {
 	return append(out, b[j:]...)
 }
 
-// readFile reads new complete lines. done reports that the file was read to
-// its end.
-func (r *Reader) readFile(path string, root Root, b *bucket) ([]*event.Event, []Problem, bool) {
+// readFile reads new complete lines, within the per-uid rate and lim.
+// done reports that the file was read to its end.
+func (r *Reader) readFile(path string, root Root, b *bucket, lim readLimit) ([]*event.Event, []Problem, bool) {
 	f, err := platform.OpenNoFollow(path)
 	if err != nil {
 		switch {
@@ -269,14 +370,24 @@ func (r *Reader) readFile(path string, root Root, b *bucket) ([]*event.Event, []
 			} else if len(line) > r.o.MaxLine {
 				probs = append(probs, Problem{Kind: "oversize_line", Path: path})
 			} else if len(line) > 0 {
-				if b.tokens < 1 {
+				if r.spent(b, lim) {
 					// Leave the rest for the next poll.
 					c.Offset = off
 					r.ck[path] = c
 					return out, probs, false
 				}
-				b.tokens--
 				ev, p := decode(line, root, path)
+				if lim.overdraw && ev != nil && ev.TS.After(lim.until) {
+					// Later than what the poll hands over from the other
+					// files: it waits for them.
+					c.Offset = off
+					r.ck[path] = c
+					return out, probs, false
+				}
+				b.tokens--
+				if lim.bytes != nil {
+					*lim.bytes -= int64(len(line))
+				}
 				if p != nil {
 					probs = append(probs, *p)
 				}

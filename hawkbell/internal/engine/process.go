@@ -27,6 +27,7 @@ func (p *Pipeline) process(ev *event.Event, now time.Time) {
 		return
 	}
 	p.ctr.processed++
+	p.clipFields(ev)
 	if p.mode != ModeDetect {
 		// Only the pipeline says that it bounded a record's time
 		// (normalize); a re-evaluation keeps what its input was written
@@ -69,19 +70,19 @@ func (p *Pipeline) processAs(ev *event.Event, now time.Time, how attribution) {
 		skey = rules.SessionKey(ev)
 	}
 	if skey != "" {
-		_, ok := p.excluded[skey]
+		rules, ok := p.excluded[skey]
 		if !ok && p.exclMem.has(domExcludedSession, skey, now) {
 			// Excluded before the daemon restarted (excluded.go).
 			ok = true
 			if len(p.excluded) >= maxExcluded {
 				clear(p.excluded)
 			}
-			p.excluded[skey] = struct{}{}
-			p.excludeAttr(p.attrKeyOf(ev))
+			p.excluded[skey] = nil
+			p.excludeAttr(p.attrKeyOf(ev), uidOf(ev.User))
 		}
 		if ok {
 			p.ctr.excluded++
-			p.rememberExcluded(skey, p.attrKeyOf(ev), now)
+			p.rememberExcluded(skey, p.attrKeyOf(ev), uidOf(ev.User), rules, now)
 			return
 		}
 	}
@@ -96,10 +97,11 @@ func (p *Pipeline) processAs(ev *event.Event, now time.Time, how attribution) {
 			if len(p.excluded) >= maxExcluded {
 				clear(p.excluded)
 			}
-			p.excluded[skey] = struct{}{}
-			p.excludeAttr(p.attrKeyOf(ev))
+			rules := p.matchedRules(ev)
+			p.excluded[skey] = rules
+			p.excludeAttr(p.attrKeyOf(ev), uidOf(ev.User))
 			p.dropSession(skey)
-			p.rememberExcluded(skey, p.attrKeyOf(ev), now)
+			p.rememberExcluded(skey, p.attrKeyOf(ev), uidOf(ev.User), rules, now)
 		}
 		return
 	}
@@ -303,7 +305,7 @@ func (p *Pipeline) activity(ev *event.Event, skey string, now time.Time, how att
 	}
 	if ev.Source == event.SourceHook && s != nil && toolRecord(ev) {
 		// Only tool hooks are compared with OTel hook-run counts.
-		s.hookRecords[ev.Type]++
+		s.hookToolRecord(ev.Type)
 	}
 	switch p.corr.decide(p, ev, s, now, how) {
 	case corrHeld, corrDuplicate:
@@ -350,7 +352,7 @@ func (p *Pipeline) evaluate(ev *event.Event, s *session, now time.Time) {
 		p.ruleDetection(d, s, now)
 	}
 	if s != nil {
-		s.push(ev, p.contextN)
+		p.pushContext(s, ev)
 		if ev.Type == event.TypeSessionEnd {
 			s.ended = true
 			// Records of the session still waiting for their hook twin

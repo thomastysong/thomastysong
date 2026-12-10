@@ -266,7 +266,11 @@ func TestSignaturePairingNeedsTheSameCall(t *testing.T) {
 		name string
 		mod  func(hk, lg *event.Event)
 	}{
-		{"another input", func(hk, lg *event.Event) { hk.Tool.InputSHA256 = "sha-of:something else" }},
+		// The input itself differs; the digest a record states is not
+		// what pairs it.
+		{"another input", func(hk, lg *event.Event) {
+			hk.Content.ToolInput = map[string]any{"command": "echo something else"}
+		}},
 		{"another tool", func(hk, lg *event.Event) { hk.Tool.Name = "write_file" }},
 		{"another record type", func(hk, lg *event.Event) { hk.Type = event.TypeToolPost }},
 		{"another session", func(hk, lg *event.Event) { hk.Session.ID = "elsewhere" }},

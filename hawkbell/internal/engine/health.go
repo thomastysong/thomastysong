@@ -33,6 +33,7 @@ type counters struct {
 	corroborated, corroboratedLate                               uint64
 	sigMatched, keyCollisions, twinScanned                       uint64
 	tsClamped                                                    uint64
+	fieldsClipped, ringSkeletons                                 uint64
 }
 
 func b2u(b bool) uint64 {
@@ -152,6 +153,8 @@ func (p *Pipeline) totals() map[string]uint64 {
 		"correlate.otel_unmatched":           c.otelUnmatched,
 		"correlate.otel_peer_mismatch":       c.otelPeerMismatch,
 		"ingest.unknown_vocab":               c.unknownVocab,
+		"ingest.fields_clipped":              c.fieldsClipped,
+		"context.ring_skeletons":             c.ringSkeletons,
 		"baseline.first_seen_hosts":          c.firstSeenHosts,
 		"baseline.first_seen_mcp":            c.firstSeenMCP,
 		"engine.pending":                     uint64(len(p.pending)),

@@ -131,7 +131,7 @@ const (
 // envLine is compiled on first use, not at package initialisation: every
 // process that links the package would pay for it.
 var envLine = sync.OnceValue(func() *regexp.Regexp {
-	return regexp.MustCompile(`^\s*(?:export\s+)?"?([A-Za-z_][A-Za-z0-9_.\-]{0,127})"?\s*[:=]\s*(.*?)\s*,?\s*$`)
+	return regexp.MustCompile(`^\s*(?:export\s+)?"?([A-Za-z_][A-Za-z0-9_.\-]{0,127})"?\s*([:=])\s*(.*?)\s*,?\s*$`)
 })
 
 var secretNameParts = []string{"KEY", "TOKEN", "SECRET", "PASS", "PWD", "AUTH", "CRED", "PRIVATE", "SESSION", "COOKIE", "SIGNATURE", "DSN", "CONN"}
@@ -404,11 +404,27 @@ func (c *secretCollector) text(text string) {
 	}
 	re := envLine()
 	for _, ln := range lines {
+		if strings.IndexAny(ln, ":=") < 0 {
+			// The pattern needs one of the two; most lines of a large
+			// output have neither and skip the regular expression.
+			continue
+		}
 		m := re.FindStringSubmatch(ln)
 		if m == nil {
 			continue
 		}
-		c.pair(m[1], strings.Trim(m[2], `"'`))
+		name, v := m[1], strings.Trim(m[3], `"'`)
+		if m[2] == ":" && strings.HasPrefix(v, "//") && isScheme(name) && location(name, name+":"+v, false) {
+			// A URL on a line of its own ("https://oauth2.example/token",
+			// as a JSON value is read) is not the setting "https" with
+			// the value "//oauth2.example/token": that value would be
+			// remembered for its entropy, and every ordinary request to
+			// the URL would carry it. A URL with a part that reads as
+			// generated (a password in the userinfo, a token in the
+			// path) is not a location and is remembered as before.
+			continue
+		}
+		c.pair(name, v)
 	}
 }
 

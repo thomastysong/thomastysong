@@ -139,6 +139,9 @@ type held struct {
 	// sig is the record's signature (toolSig) while it is listed in its
 	// session's sigHeld.
 	sig string
+	// size is what the record holds (heldSize), counted in the
+	// correlator's heldBytes while it waits.
+	size int
 }
 
 type corrFIFO struct {
@@ -150,6 +153,8 @@ type correlator struct {
 	entries map[string]*corrEntry
 	fifo    []corrFIFO // insertion order, for expiry and the size cap
 	held    []*held    // arrival order
+	// heldBytes is what the waiting records hold (maxHeldBytes).
+	heldBytes int
 	// buffered are the entries whose out record is not flushed yet.
 	buffered []*corrEntry
 	// cur is the entry of the record curEv, when that entry is not filed
@@ -274,7 +279,7 @@ func (c *correlator) decide(p *Pipeline, ev *event.Event, s *session, now time.T
 			// The transcript/OTel twin was waiting for this record: the
 			// record written now carries both surfaces.
 			h := ent.held
-			h.done = true
+			c.finish(h)
 			if s.heldN > 0 {
 				s.heldN--
 			}
@@ -351,7 +356,7 @@ func (c *correlator) decide(p *Pipeline, ev *event.Event, s *session, now time.T
 			// meet, and the one that is written, and counted as a call the
 			// hooks did not report, if none comes.
 			old := ent.held
-			old.done = true
+			c.finish(old)
 			if s.heldN > 0 {
 				s.heldN--
 			}
@@ -399,15 +404,23 @@ func (c *correlator) decide(p *Pipeline, ev *event.Event, s *session, now time.T
 				}
 				return corrProcess
 			}
-			h := &held{ev: ev, key: key, skey: s.key, at: now, noBypass: how != attrOwn, sig: sig}
+			h := &held{ev: ev, key: key, skey: s.key, at: now, noBypass: how != attrOwn, sig: sig, size: heldSize(ev)}
 			c.put(key, &corrEntry{sources: src, at: now, held: h}, now)
 			c.held = append(c.held, h)
+			c.heldBytes += h.size
 			s.addSigHeld(h)
 			s.heldN++
 			p.ctr.held++
-			if len(c.held) > maxHeld {
-				p.ctr.heldOverflow++
+			for len(c.held) > maxHeld || c.heldBytes > maxHeldBytes && len(c.held) > 1 {
+				// Bounded: the oldest waits no longer. It is processed as
+				// it is, and not counted as a call the hook missed.
+				if !c.held[0].done {
+					p.ctr.heldOverflow++
+				}
 				p.releaseOne(c.held[0], now, false)
+				// The slot is cleared: the array behind the slice would
+				// otherwise keep the record until it is reallocated.
+				c.held[0] = nil
 				c.held = c.held[1:]
 			}
 			return corrHeld
@@ -569,9 +582,18 @@ func (p *Pipeline) releaseHeld(now time.Time, all bool) {
 		// matched and does not count as a call the hook missed.
 		p.releaseOne(h, now, due)
 	}
+	clear(c.held[:i])
 	c.held = c.held[i:]
 	if cap(c.held) > 1024 && len(c.held) < cap(c.held)/4 {
 		c.held = append([]*held(nil), c.held...)
+	}
+}
+
+// finish marks a held record as no longer waiting.
+func (c *correlator) finish(h *held) {
+	if !h.done {
+		h.done = true
+		c.heldBytes -= h.size
 	}
 }
 
@@ -579,7 +601,7 @@ func (p *Pipeline) releaseOne(h *held, now time.Time, unmatched bool) {
 	if h.done {
 		return
 	}
-	h.done = true
+	p.corr.finish(h)
 	ent := p.corr.entries[h.key]
 	if ent != nil && ent.held == h {
 		ent.held = nil
@@ -605,8 +627,13 @@ func (p *Pipeline) releaseOne(h *held, now time.Time, unmatched bool) {
 			// late hook.
 			s.addSigLate(h)
 		}
-		if unmatched && !h.noBypass && toolRecord(h.ev) && h.ev.Tool != nil && h.ev.Tool.UseID != "" && !noHookTool(h.ev) {
-			s.unmatchedCall(h.ev.Tool.UseID, h.ev.ID, h.ev.TS.Time)
+		if unmatched && !h.noBypass && toolRecord(h.ev) && h.ev.Tool != nil && h.ev.Tool.UseID != "" {
+			switch {
+			case !noHookTool(h.ev):
+				s.unmatchedCall(h.ev.Tool.UseID, h.ev.ID, h.ev.TS.Time)
+			case typedWithoutHooks(h.ev, s):
+				s.typedUnmatchedCall(h.ev.Tool.UseID, h.ev.ID, h.ev.TS.Time)
+			}
 		}
 	}
 	if h.noBypass {
@@ -656,6 +683,22 @@ func noHookTool(ev *event.Event) bool {
 	return ev.Agent != nil && ev.Tool != nil && toolmap.NoHook(ev.Agent.ID, ev.Tool.Name)
 }
 
+// typedWithoutHooks reports a write_stdin record (toolmap.TypedInput) in a
+// session that has had no hook tool record. The hook protocol has no event
+// for write_stdin, but where the hooks do not fire at all the text it types
+// into a running shell is a call they did not report like any other: the
+// session log is then the only record of it, and a session that only types
+// into one long-running shell would otherwise never count as bypassing its
+// hooks. Once a hook tool record arrives the call is exempt again
+// (session.hookToolRecord). Codex's code-mode wrapper stays exempt always:
+// its nested items are records of the same commands and count themselves.
+func typedWithoutHooks(ev *event.Event, s *session) bool {
+	if ev.Agent == nil || ev.Tool == nil || !toolmap.TypedInput(ev.Agent.ID, ev.Tool.Name) {
+		return false
+	}
+	return s.hookRecords[event.TypeToolPre]+s.hookRecords[event.TypeToolPost] == 0
+}
+
 // takeOutcome gives a hook tool result that could not say how the call
 // ended the outcome its held session-log twin recorded. Codex's PostToolUse
 // payload for a shell command carries the output but no status, while its
@@ -701,17 +744,56 @@ const (
 	maxSigLate = maxUnmatched
 )
 
+// pairsBySignature reports whether the agent's hook records carry no call
+// id, so that its hook record and the record of the same call from another
+// surface can only be paired by what the call was. Every other agent's hook
+// names the call: a hook record of such an agent without one was not
+// written by the agent's hook, and pairing it by signature would let a line
+// the user wrote take over (and silence) a call the hook never reported.
+func pairsBySignature(agentID string) bool {
+	switch toolmap.Canonical(agentID) {
+	case toolmap.AgentGemini, toolmap.AgentCursor, toolmap.AgentCopilot:
+		return true
+	}
+	return false
+}
+
 // toolSig is what a hook record without a call id and the record of the
 // same call from another surface share: the record type, the tool name and
 // the digest of the tool input (a call without arguments has none on either
-// surface). "" for a record that is not a tool record or names no tool. It
-// is a key of in-memory maps only and is never written.
+// surface). The digest is computed here from the input the record carries:
+// the one a record states is only a claim, and a hook record without its
+// input, or one whose input the spool cut ({"_truncated":true}), does not
+// pair at all. "" for a record that does not pair: not a tool record, no
+// tool name, or an agent whose hook names its calls. The result is a fixed
+// 16 bytes (a key of in-memory maps only, never written), so a long tool
+// name costs a session nothing per record it keeps.
 func toolSig(ev *event.Event) string {
-	if !toolRecord(ev) || ev.Tool == nil || ev.Tool.Name == "" {
+	if !toolRecord(ev) || ev.Tool == nil || ev.Tool.Name == "" || ev.Agent == nil ||
+		!pairsBySignature(ev.Agent.ID) {
 		return ""
 	}
-	t := ev.Tool
-	return ev.Type + "\x00" + strconv.Itoa(len(t.Name)) + ":" + t.Name + t.InputSHA256
+	in := ev.Tool.InputSHA256
+	switch {
+	case ev.Content != nil && len(ev.Content.ToolInput) > 0:
+		if _, cut := ev.Content.ToolInput["_truncated"]; cut {
+			return ""
+		}
+		in = toolmap.InputHash(ev.Content.ToolInput)
+	case ev.Source == event.SourceHook && ev.Content == nil:
+		return ""
+	case ev.Source == event.SourceHook:
+		// The hook record carries its (empty) input: a call without
+		// arguments.
+		in = ""
+	}
+	h := sha256.New()
+	h.Write([]byte(ev.Type))
+	h.Write([]byte{0})
+	h.Write([]byte(strconv.Itoa(len(ev.Tool.Name)) + ":" + ev.Tool.Name))
+	h.Write([]byte{0})
+	h.Write([]byte(in))
+	return string(h.Sum(nil)[:16])
 }
 
 // sigRec is one hook tool record that came without a call id, until the
@@ -851,7 +933,7 @@ func (s *session) addSigLate(h *held) {
 	}
 	lt := lateTwin{key: h.key}
 	if h.ev.Tool != nil {
-		lt.useID = h.ev.Tool.UseID
+		lt.useID = shortKey(h.ev.Tool.UseID)
 	}
 	s.sigLate[sig] = append(s.sigLate[sig], lt)
 	s.sigLateN++
@@ -878,7 +960,7 @@ func (c *correlator) hookWithoutID(p *Pipeline, ev *event.Event, s *session, sig
 	if h := s.takeSigHeld(sig); h != nil {
 		// The twin was waiting for this record: the record written now
 		// carries both surfaces.
-		h.done = true
+		c.finish(h)
 		if s.heldN > 0 {
 			s.heldN--
 		}

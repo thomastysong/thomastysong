@@ -1,8 +1,10 @@
 package engine
 
 import (
+	"slices"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/thomastysong/thomastysong/hawkbell/internal/classify"
@@ -65,10 +67,17 @@ type session struct {
 
 	bkt bucket // activity token bucket
 
-	ring []*event.Event
+	ring     []*event.Event
+	ringSize []int // what each ring entry holds (Pipeline.ringBytes)
+	ringHeld int   // their sum
 
 	unmatched    map[string]string // tool-call id -> event id
 	unmatchedIDs []string
+	// typedUnmatched are the write_stdin calls on the unmatched list
+	// only because the session had no hook tool record when they were
+	// released (typedWithoutHooks); the session's first hook tool record
+	// takes them off.
+	typedUnmatched []string
 	// unmFirst and unmLast span the event times of the calls that were
 	// released without a hook record: the hook-bypass finding asks which
 	// root-observed process was alive then (coverage.go).
@@ -110,6 +119,12 @@ type orderedSet struct {
 
 func (o *orderedSet) add(vs ...string) {
 	for _, v := range vs {
+		if len(v) > maxSummaryItem {
+			// A summary entry is a name; a longer value is cut, and copied
+			// so that the text it came from is not kept with it.
+			v = strings.Clone(cutUTF8(v, maxSummaryItem))
+			o.cut = true
+		}
 		if v == "" || o.seen[v] {
 			continue
 		}
@@ -234,7 +249,10 @@ func (p *Pipeline) synthesizeStart(ev *event.Event, s *session, now time.Time) {
 
 func (p *Pipeline) removeSession(key string) {
 	if el, ok := p.sessions[key]; ok {
-		p.unindexSession(el.Value.(*session))
+		s := el.Value.(*session)
+		p.unindexSession(s)
+		p.ringBytes -= s.ringHeld
+		s.ringHeld = 0
 		p.lru.Remove(el)
 		delete(p.sessions, key)
 	}
@@ -333,6 +351,7 @@ func (s *session) countTool(ev *event.Event) {
 		id = ev.Tool.UseID
 	}
 	if id != "" {
+		id = shortKey(id)
 		if s.uses[id] {
 			return
 		}
@@ -383,6 +402,7 @@ func (p *Pipeline) promptDedupe(ev *event.Event, s *session) {
 }
 
 func (s *session) promptOccurrence(src event.Source, nat, id, turn string, ts time.Time) int {
+	id, turn = shortKey(id), shortKey(turn)
 	k := string(src) + "\x00" + nat
 	l := s.promptSeen[k]
 	if l == nil {
@@ -403,7 +423,7 @@ func (s *session) promptOccurrence(src event.Source, nat, id, turn string, ts ti
 		}
 	}
 	if len(l.occ) < maxPromptOccs {
-		l.occ = append(l.occ, promptOcc{id: id, turn: turn, ts: ts})
+		l.occ = append(l.occ, promptOcc{id: shortKey(id), turn: shortKey(turn), ts: ts})
 		return len(l.occ) - 1
 	}
 	// Past the cap a record is always a new occurrence: a replay is then
@@ -412,18 +432,34 @@ func (s *session) promptOccurrence(src event.Source, nat, id, turn string, ts ti
 	return maxPromptOccs - 1 + l.extra
 }
 
-// push adds a processed record to the context ring.
-func (s *session) push(ev *event.Event, n int) {
+// pushContext adds a processed record to the session's context ring, as
+// ringCopy bounds it. Past the pipeline's ring budget (maxRingBytes) the
+// entry is a skeleton.
+func (p *Pipeline) pushContext(s *session, ev *event.Event) {
+	n := p.contextN
 	if n <= 0 {
 		return
 	}
-	c := *ev
-	c.Content = nil // context is rendered with the standard policy: no content
-	if len(s.ring) >= n {
-		copy(s.ring, s.ring[1:])
-		s.ring = s.ring[:n-1]
+	field := p.ringField()
+	c, size := ringCopy(ev, field, false)
+	if p.ringBytes+size > maxRingBytes {
+		c, size = ringCopy(ev, field, true)
+		p.ctr.ringSkeletons++
 	}
-	s.ring = append(s.ring, &c)
+	if k := len(s.ring) - n + 1; k > 0 {
+		for _, z := range s.ringSize[:k] {
+			s.ringHeld -= z
+			p.ringBytes -= z
+		}
+		m := copy(s.ring, s.ring[k:])
+		clear(s.ring[m:])
+		s.ring = s.ring[:m]
+		s.ringSize = s.ringSize[:copy(s.ringSize, s.ringSize[k:])]
+	}
+	s.ring = append(s.ring, c)
+	s.ringSize = append(s.ringSize, size)
+	s.ringHeld += size
+	p.ringBytes += size
 }
 
 func (s *session) unmatchedCall(useID, eventID string, ts time.Time) {
@@ -435,6 +471,7 @@ func (s *session) unmatchedCall(useID, eventID string, ts time.Time) {
 			s.unmLast = ts
 		}
 	}
+	useID = shortKey(useID)
 	if _, ok := s.unmatched[useID]; ok || len(s.unmatched) >= maxUnmatched {
 		return
 	}
@@ -442,7 +479,32 @@ func (s *session) unmatchedCall(useID, eventID string, ts time.Time) {
 	s.unmatchedIDs = append(s.unmatchedIDs, eventID)
 }
 
+// typedUnmatchedCall puts a write_stdin call on the unmatched list (see
+// typedWithoutHooks) and remembers that a hook tool record takes it off.
+func (s *session) typedUnmatchedCall(useID, eventID string, ts time.Time) {
+	s.unmatchedCall(useID, eventID, ts)
+	useID = shortKey(useID)
+	if _, ok := s.unmatched[useID]; !ok || slices.Contains(s.typedUnmatched, useID) {
+		return
+	}
+	s.typedUnmatched = append(s.typedUnmatched, useID)
+}
+
+// hookToolRecord counts a hook tool record. The first one shows the
+// session's hooks fire: the write_stdin calls counted before it, only
+// because no hook had been seen, are taken off the unmatched list.
+func (s *session) hookToolRecord(typ string) {
+	if s.hookRecords[event.TypeToolPre]+s.hookRecords[event.TypeToolPost] == 0 {
+		for _, id := range s.typedUnmatched {
+			s.matchedLate(id)
+		}
+		s.typedUnmatched = nil
+	}
+	s.hookRecords[typ]++
+}
+
 func (s *session) matchedLate(useID string) {
+	useID = shortKey(useID)
 	if id, ok := s.unmatched[useID]; ok {
 		delete(s.unmatched, useID)
 		for i, x := range s.unmatchedIDs {

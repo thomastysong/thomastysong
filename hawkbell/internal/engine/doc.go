@@ -11,7 +11,9 @@
 //     for its later records, in daemon mode also across a restart
 //     (excluded.go: ExcludedFile under the checkpoint directory holds keyed
 //     digests of the excluded session keys, for ExcludedKeep after a
-//     session's last record). Counted as ingest.excluded.
+//     session's last record, each with keyed digests of the exclusion
+//     rules that matched it; at start an entry whose rules are all gone
+//     from the configuration is dropped). Counted as ingest.excluded.
 //  2. Identity: an OTel record (no account: loopback carries no peer
 //     identity) is attributed to the one live session with its host, agent
 //     and session id, or waits HoldFor for one (attribution.go). The
@@ -39,14 +41,20 @@
 //     hook twin; unmatched, it is processed itself. The same prompt text
 //     submitted twice is two actions: each surface numbers its records of
 //     one text, and the k-th hook record pairs with the k-th transcript
-//     record. A hook tool record without a call id (Gemini CLI) pairs with
-//     its session-log twin by record type, tool name and input digest. The
+//     record. A hook tool record of an agent whose hooks carry no call id
+//     (Gemini CLI, Cursor, Copilot CLI) pairs with its session-log twin by
+//     record type, tool name and a digest of the tool input the pipeline
+//     computes from the input the record carries (a hook record without
+//     its input pairs with nothing); every other agent's hook records pair
+//     by call id only. The
 //     start and the stop of a subagent are one record each, whichever
 //     surfaces report them. A hook tool record that has the key of an
 //     earlier one and other content is a record of its own
 //     (correlate.key_collisions), not a replay. A session-log record of a
 //     tool the agent runs no hook for (toolmap.NoHook) is processed like
-//     any other and never counts as a call the hooks missed. A prompt
+//     any other and never counts as a call the hooks missed, except typed
+//     input into a running shell (write_stdin, toolmap.TypedInput) in a
+//     session whose hooks have reported no tool call yet. A prompt
 //     nobody typed (origin.go) is evaluated and not counted as a prompt.
 //     OTel tool and prompt records without a natural key only
 //     corroborate in a session with hook or transcript records. OTel
@@ -243,7 +251,13 @@
 //     processed without an account (correlate.otel_unattributed), and so is
 //     an attributed record that does not fold into a twin
 //     (correlate.otel_unmatched). An OTel record of an excluded session is
-//     excluded. An attributed record marks the account's session and
+//     excluded. The key it is matched by has no account, so an excluded
+//     record of one account excludes the telemetry of whatever session has
+//     the same id; a record the receiver saw the session's own account post
+//     (otelrecv.Peer) still reaches that account's live, not excluded
+//     session, but one from an unknown sender (every OS but Linux) or a
+//     third account, or naming a session not seen yet, is dropped. An
+//     attributed record marks the account's session and
 //     coverage (the OTel surface, the last activity, the coverage clock)
 //     only when it carries the tool-call id of a call the account's own
 //     hook or session-log record also reported: a session id is no secret
@@ -272,6 +286,17 @@
 //     or transcript record since it started, after BlindAfter; an agent
 //     that sits idle at its prompt for a minute after start is therefore
 //     reported blind until its first record.
+//   - What a session keeps is bounded whatever its records say (bounds.go):
+//     identity and tool fields are clipped at the sizes the hook writes
+//     before anything stores them (ingest.fields_clipped; the record keeps
+//     its command and content for the rules), and the context ring keeps
+//     copies without content in which a field longer than the policy's
+//     MaxField (16 KiB at most) is left out; past 32 MiB for all sessions
+//     a copy is a skeleton (context.ring_skeletons). The records waiting
+//     for a hook twin hold at most 64 MiB together, content included, and
+//     so do the telemetry records waiting for an account; past it the
+//     oldest waits no longer and is processed at once
+//     (correlate.held_overflow), as past maxHeld records.
 //   - Sessions live in memory: after a daemon restart a session's next
 //     record starts it again (a second synthesized session.start, a fresh
 //     summary series with the same session id; the state database folds

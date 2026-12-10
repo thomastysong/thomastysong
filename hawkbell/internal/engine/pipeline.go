@@ -70,8 +70,9 @@ type Pipeline struct {
 
 	sessions   map[string]*list.Element // of *session, LRU by wall time
 	lru        *list.List
-	excluded   map[string]struct{}
-	exclMem    *excludedMemory // excluded sessions across restarts (excluded.go)
+	excluded   map[string][]string // session key -> tags of the rules that excluded it
+	exclMem    *excludedMemory     // excluded sessions across restarts (excluded.go)
+	exclRules  []exclRule          // the configured exclusion rules, one by one
 	corr       *correlator
 	cov        map[covKey]*covEntry
 	covPerUser map[string]int
@@ -81,10 +82,12 @@ type Pipeline struct {
 
 	// OTel attribution (attribution.go)
 	attrIdx     map[string]map[string]struct{} // attribution key -> live session keys
-	attrExcl    map[string]struct{}
+	attrExcl    map[string]string              // telemetry key -> account whose excluded record noted it
 	pending     []*pendingRec
 	pendingKeys map[string]int
-	adopt       []string
+	// pendingBytes is what the waiting OTel records hold (maxHeldBytes).
+	pendingBytes int
+	adopt        []string
 
 	outbox   []*event.Event
 	local    []*event.Event
@@ -94,6 +97,8 @@ type Pipeline struct {
 	lseq     map[string]uint64
 	surfaces map[event.Source]*surfaceStat
 	ctr      counters
+	// ringBytes is what all sessions' context rings hold (pushContext).
+	ringBytes int
 
 	lastHeartbeat time.Time
 	lastBLSave    time.Time
@@ -189,7 +194,7 @@ func New(o Options) (*Pipeline, error) {
 		bundleVer:   o.BundleVersion,
 		sessions:    map[string]*list.Element{},
 		lru:         list.New(),
-		excluded:    map[string]struct{}{},
+		excluded:    map[string][]string{},
 		corr:        newCorrelator(),
 		cov:         map[covKey]*covEntry{},
 		procs:       map[string]*proc{},
@@ -197,7 +202,7 @@ func New(o Options) (*Pipeline, error) {
 		buckets:     map[string]*bucket{},
 		mcpDefs:     map[mcpDefKey]string{},
 		attrIdx:     map[string]map[string]struct{}{},
-		attrExcl:    map[string]struct{}{},
+		attrExcl:    map[string]string{},
 		pendingKeys: map[string]int{},
 		streams:     map[string]*streamStat{},
 		seq:         map[string]uint64{},
@@ -262,6 +267,9 @@ func New(o Options) (*Pipeline, error) {
 		// what could be used and report it.
 		p.ctr.excludedMemErrors++
 	}
+	// Sessions remembered only for exclusion rules the configuration no
+	// longer has are monitored again.
+	p.exclMem.prune(p.exclusionRules())
 
 	p.ruleOpts = rules.Options{
 		Now:          o.Now,

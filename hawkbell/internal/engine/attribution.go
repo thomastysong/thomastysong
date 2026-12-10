@@ -71,9 +71,10 @@ const (
 
 // pendingRec is an OTel record waiting for its account.
 type pendingRec struct {
-	ev  *event.Event
-	key string
-	at  time.Time
+	ev   *event.Event
+	key  string
+	at   time.Time
+	size int // heldSize, counted in the pipeline's pendingBytes
 }
 
 // needsAccount reports whether ev is an OTel record without an account that
@@ -150,15 +151,54 @@ func (p *Pipeline) unindexSession(s *session) {
 
 // excludeAttr remembers that the session behind key is excluded, so OTel
 // records of it are excluded too (they carry nothing an exclusion could
-// match on).
-func (p *Pipeline) excludeAttr(key string) {
+// match on). uid is the account of the excluded record.
+func (p *Pipeline) excludeAttr(key, uid string) {
 	if key == "" {
 		return
 	}
 	if len(p.attrExcl) >= maxExcluded {
 		clear(p.attrExcl)
 	}
-	p.attrExcl[key] = struct{}{}
+	p.attrExcl[key] = uid
+}
+
+// telemetryExcluded reports whether the OTel record ev, matched to a
+// session by k, belongs to an excluded session. The key has no account: a
+// record of any account naming the session id excluded it. So when the
+// receiver established who posted ev (otelrecv.Peer), and that is not the
+// account whose record excluded the key, the record is not dropped when it
+// belongs to a live session of its sender that is not excluded: another
+// account cannot switch off a session's telemetry by naming its id from an
+// excluded directory. A record whose sender is unknown (the receiver
+// establishes it only on Linux) or a third account (a collector
+// forwarding) is dropped as before: it could be the excluded session's
+// own.
+func (p *Pipeline) telemetryExcluded(ev *event.Event, k string, now time.Time) bool {
+	by, inMem := p.attrExcl[k]
+	if !inMem && !p.exclMem.has(domExcludedAttr, k, now) {
+		return false
+	}
+	uid, known := otelrecv.Peer(ev)
+	if !known {
+		return true
+	}
+	if inMem && by == uid || p.exclMem.hasTag(domExcludedAttr, k, p.exclMem.byTag(k, uid), now) {
+		return true
+	}
+	for sk := range p.attrIdx[k] {
+		el, live := p.sessions[sk]
+		if !live {
+			continue
+		}
+		s := el.Value.(*session)
+		if s.user == nil || s.user.ID != uid {
+			continue
+		}
+		if _, ex := p.excluded[sk]; !ex && !p.exclMem.has(domExcludedSession, sk, now) {
+			return false
+		}
+	}
+	return true
 }
 
 // attribute tries to give ev an account. ok reports whether ev should be
@@ -167,7 +207,7 @@ func (p *Pipeline) excludeAttr(key string) {
 // account".
 func (p *Pipeline) attribute(ev *event.Event, now time.Time, final bool) (how attribution, ok bool) {
 	k := p.attrKeyOf(ev)
-	if _, excl := p.attrExcl[k]; excl || p.exclMem.has(domExcludedAttr, k, now) {
+	if p.telemetryExcluded(ev, k, now) {
 		p.ctr.excluded++
 		return attrOwn, false
 	}
@@ -201,12 +241,16 @@ func (p *Pipeline) attribute(ev *event.Event, now time.Time, final bool) (how at
 }
 
 func (p *Pipeline) pend(ev *event.Event, key string, now time.Time) {
-	p.pending = append(p.pending, &pendingRec{ev: ev, key: key, at: now})
+	r := &pendingRec{ev: ev, key: key, at: now, size: heldSize(ev)}
+	p.pending = append(p.pending, r)
 	p.pendingKeys[key]++
+	p.pendingBytes += r.size
 	p.ctr.otelPending++
-	if len(p.pending) > maxHeld {
-		// Bounded: the oldest waits no longer.
+	// Bounded in number and in what the records hold together (any local
+	// account can post telemetry): the oldest waits no longer.
+	for len(p.pending) > maxHeld || p.pendingBytes > maxHeldBytes && len(p.pending) > 1 {
 		r := p.pending[0]
+		p.pending[0] = nil
 		p.pending = p.pending[1:]
 		p.unpend(r)
 		p.ctr.heldOverflow++
@@ -215,6 +259,7 @@ func (p *Pipeline) pend(ev *event.Event, key string, now time.Time) {
 }
 
 func (p *Pipeline) unpend(r *pendingRec) {
+	p.pendingBytes -= r.size
 	if p.pendingKeys[r.key] <= 1 {
 		delete(p.pendingKeys, r.key)
 	} else {
@@ -294,4 +339,13 @@ func (p *Pipeline) releasePending(now time.Time, all bool) {
 	for _, r := range due {
 		p.resolvePending(r, now, true)
 	}
+}
+
+// uidOf is the account id of u (the uid the OTel receiver establishes for
+// a sender is compared with it), "" when unknown.
+func uidOf(u *event.User) string {
+	if u == nil {
+		return ""
+	}
+	return u.ID
 }

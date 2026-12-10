@@ -104,7 +104,9 @@ func TestExcludedMemoryFileHoldsNoIdentity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !regexp.MustCompile(`^hawkbell-excluded 1 [0-9a-f]{16}\n([0-9a-f]{24} [0-9]{1,12}\n){2}$`).Match(b) {
+	// Two entries (the session, the key its telemetry is matched by), each
+	// with keyed tags of the rule and, for the telemetry key, the account.
+	if !regexp.MustCompile(`^hawkbell-excluded 2 [0-9a-f]{16}\n([0-9a-f]{24} [0-9]{1,12}( [ru][0-9a-f]{24}(,[ru][0-9a-f]{24})*)?\n){2}$`).Match(b) {
 		t.Errorf("file content %q", b)
 	}
 	for _, s := range []string{"session-id-0001", "private", "diary", "dev", "1001", "claude", "host-1"} {
@@ -247,7 +249,7 @@ func TestExcludedMemoryHostileFiles(t *testing.T) {
 		}, false, 1},
 		{"another version", func(t *testing.T, p string) {
 			b, _ := os.ReadFile(p)
-			os.WriteFile(p, bytes.Replace(b, []byte("hawkbell-excluded 1 "), []byte("hawkbell-excluded 2 "), 1), 0o600)
+			os.WriteFile(p, bytes.Replace(b, []byte("hawkbell-excluded 2 "), []byte("hawkbell-excluded 9 "), 1), 0o600)
 		}, false, 1},
 		{"bad lines among good ones", func(t *testing.T, p string) {
 			f, _ := os.OpenFile(p, os.O_APPEND|os.O_WRONLY, 0)
@@ -295,7 +297,7 @@ func TestExcludedMemoryHostileFiles(t *testing.T) {
 				return // nothing can be written there; reported above and at each save
 			}
 			b, err := os.ReadFile(excludedFile(dir))
-			if err != nil || len(b) > 4096 || !bytes.HasPrefix(b, []byte("hawkbell-excluded 1 ")) {
+			if err != nil || len(b) > 4096 || !bytes.HasPrefix(b, []byte("hawkbell-excluded 2 ")) {
 				t.Errorf("file after the run: %d bytes, %v", len(b), err)
 			}
 		})

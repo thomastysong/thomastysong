@@ -12,13 +12,16 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/thomastysong/thomastysong/hawkbell/internal/config"
+	"github.com/thomastysong/thomastysong/hawkbell/internal/event"
 	"github.com/thomastysong/thomastysong/hawkbell/internal/platform"
+	"github.com/thomastysong/thomastysong/hawkbell/internal/privacy"
 )
 
 // excludedMemory is what the daemon keeps on disk about the sessions it
@@ -38,8 +41,19 @@ import (
 // key is recognised and replaced. Only what the pipeline itself excluded is
 // written; nothing an account can write is read.
 //
-// The file is a header line ("hawkbell-excluded 1 <key fingerprint>"), then
-// one "<digest> <unix seconds>" line per entry. It is replaced atomically
+// An entry also carries tags, keyed digests as well: for each exclusion
+// rule that matched the session, a digest of the rule (its class and
+// pattern), and for the key telemetry is matched by, a digest of that key
+// with the account whose record was excluded. When the daemon starts, an
+// entry whose rules are all gone from the configuration is dropped:
+// withdrawing an exclusion brings back the sessions only it excluded. (An
+// entry without rule tags, written by an earlier version, is kept until it
+// expires.) The account tag lets telemetry the receiver saw another account
+// post into that account's own live session through (attribution.go).
+//
+// The file is a header line ("hawkbell-excluded 2 <key fingerprint>"), then
+// one "<digest> <unix seconds>[ <tag>,...]" line per entry; a file of
+// version 1 (no tags) is read as well. It is replaced atomically
 // (temporary file and rename), opened without following symbolic links and
 // read with a size cap. An entry is dropped ExcludedKeep after the session
 // was last seen; when the file is full the entries seen longest ago go
@@ -50,9 +64,15 @@ type excludedMemory struct {
 	path     string
 	key      []byte
 	keyID    string
-	items    map[string]int64 // digest -> hour last seen, unix seconds
+	items    map[string]*exclEntry // by digest
 	dirty    bool
 	lastSave time.Time
+}
+
+// exclEntry is one remembered key.
+type exclEntry struct {
+	seen int64    // hour last seen, unix seconds
+	tags []string // rule ("r...") and account ("u...") tags
 }
 
 const (
@@ -64,14 +84,17 @@ const (
 	ExcludedKeep = 30 * 24 * time.Hour
 
 	excludedMagic   = "hawkbell-excluded "
-	excludedVersion = "1"
+	excludedVersion = "2"
 	excludedKeyHex  = 24 // 12 bytes of HMAC, hex
+	// maxEntryTags bounds the tags of one entry; past it the oldest go.
+	maxEntryTags = 8
+	excludedTag  = 1 + excludedKeyHex // a class letter and a digest
 	// maxExcludedKept bounds the file: a session takes two entries (its
 	// key, and the key its telemetry is matched by).
 	maxExcludedKept = 2 * maxExcluded
 	// maxExcludedLine is the longest line the file can hold: a digest, a
-	// space and a decimal int64.
-	maxExcludedLine = excludedKeyHex + 1 + 20
+	// space, a decimal int64 and the tags.
+	maxExcludedLine = excludedKeyHex + 1 + 20 + 1 + maxEntryTags*(excludedTag+1)
 	// excludedSaveGap spaces the writes of the file, so that an account
 	// opening excluded sessions in a loop costs one small write every few
 	// seconds.
@@ -81,6 +104,8 @@ const (
 	domExcludedSession = "hawkbell/engine/excluded/v1/session"
 	domExcludedAttr    = "hawkbell/engine/excluded/v1/telemetry"
 	domExcludedKeyID   = "hawkbell/engine/excluded/v1/key-id"
+	domExcludedRule    = "hawkbell/engine/excluded/v1/rule"
+	domExcludedBy      = "hawkbell/engine/excluded/v1/telemetry-account"
 )
 
 // errExcludedStale reports a file written in another format or under
@@ -100,7 +125,7 @@ func excludedPath(cfg *config.Config, mode string) string {
 // returns a usable value; the error reports a file that was unreadable or
 // only partly usable.
 func openExcludedMemory(path string, key []byte, now time.Time) (*excludedMemory, error) {
-	m := &excludedMemory{path: path, key: bytes.Clone(key), items: map[string]int64{}}
+	m := &excludedMemory{path: path, key: bytes.Clone(key), items: map[string]*exclEntry{}}
 	m.keyID = hex.EncodeToString(m.mac(domExcludedKeyID, "")[:8])
 	if path == "" {
 		return m, nil
@@ -130,48 +155,111 @@ func (m *excludedMemory) digest(domain, key string) string {
 
 func (m *excludedMemory) header() string { return excludedMagic + excludedVersion + " " + m.keyID }
 
-// has reports whether key was noted and not forgotten since.
-func (m *excludedMemory) has(domain, key string, now time.Time) bool {
+// ruleTag is the tag of an exclusion rule: its class (paths, repos,
+// users) and pattern, keyed.
+func (m *excludedMemory) ruleTag(class, pattern string) string {
+	return "r" + m.digest(domExcludedRule, class+"\x00"+pattern)
+}
+
+// byTag is the tag of the account whose excluded record noted the
+// telemetry key attrKey.
+func (m *excludedMemory) byTag(attrKey, uid string) string {
+	if uid == "" {
+		return ""
+	}
+	return "u" + m.digest(domExcludedBy, attrKey+"\x00"+uid)
+}
+
+// entry returns the entry of key, if it was noted and not forgotten since.
+func (m *excludedMemory) entry(domain, key string, now time.Time) *exclEntry {
 	if m == nil || len(m.items) == 0 || key == "" {
-		return false
+		return nil
 	}
 	d := m.digest(domain, key)
-	seen, ok := m.items[d]
+	e, ok := m.items[d]
 	if !ok {
-		return false
+		return nil
 	}
-	if seen < forgetBefore(now) {
+	if e.seen < forgetBefore(now) {
 		delete(m.items, d)
 		m.dirty = true
-		return false
+		return nil
 	}
-	return true
+	return e
+}
+
+// has reports whether key was noted and not forgotten since.
+func (m *excludedMemory) has(domain, key string, now time.Time) bool {
+	return m.entry(domain, key, now) != nil
+}
+
+// hasTag reports whether key was noted with tag.
+func (m *excludedMemory) hasTag(domain, key, tag string, now time.Time) bool {
+	e := m.entry(domain, key, now)
+	return e != nil && tag != "" && slices.Contains(e.tags, tag)
+}
+
+// prune drops the entries noted only for exclusion rules that are no
+// longer configured (configured holds the tags of those that are). An
+// entry without rule tags is kept.
+func (m *excludedMemory) prune(configured map[string]bool) {
+	for d, e := range m.items {
+		rules, live := 0, 0
+		for _, t := range e.tags {
+			if t[0] == 'r' {
+				rules++
+				if configured[t] {
+					live++
+				}
+			}
+		}
+		if rules > 0 && live == 0 {
+			delete(m.items, d)
+			m.dirty = true
+		}
+	}
 }
 
 // forgetBefore is the last-seen time below which an entry is forgotten.
 func forgetBefore(now time.Time) int64 { return now.Unix() - int64(ExcludedKeep/time.Second) }
 
-// note records that key belongs to an excluded session seen at now.
-func (m *excludedMemory) note(domain, key string, now time.Time) {
+// note records that key belongs to an excluded session seen at now, with
+// tags (rule and account tags; "" is skipped).
+func (m *excludedMemory) note(domain, key string, now time.Time, tags ...string) {
 	if m == nil || m.path == "" || key == "" {
 		return
 	}
 	hour := now.Truncate(time.Hour).Unix()
 	d := m.digest(domain, key)
-	if seen, ok := m.items[d]; ok {
-		if seen < hour {
-			m.items[d] = hour
-			m.dirty = true
+	e, ok := m.items[d]
+	if !ok {
+		if len(m.items) >= maxExcludedKept {
+			// An eighth at a time: finding the oldest means sorting, which
+			// a stream of new sessions must not pay for once per session.
+			m.evict(len(m.items) - maxExcludedKept + maxExcludedKept/8)
 		}
-		return
+		e = &exclEntry{}
+		m.items[d] = e
+		m.dirty = true
 	}
-	if len(m.items) >= maxExcludedKept {
-		// An eighth at a time: finding the oldest means sorting, which a
-		// stream of new sessions must not pay for once per session.
-		m.evict(len(m.items) - maxExcludedKept + maxExcludedKept/8)
+	if e.seen < hour {
+		e.seen = hour
+		m.dirty = true
 	}
-	m.items[d] = hour
-	m.dirty = true
+	for _, t := range tags {
+		if t == "" || slices.Contains(e.tags, t) {
+			continue
+		}
+		if len(e.tags) >= maxEntryTags {
+			// The oldest tag of the same class goes: accounts naming the
+			// key must not push out the rule tags, which would keep the
+			// entry after its rules are withdrawn.
+			i := slices.IndexFunc(e.tags, func(o string) bool { return o[0] == t[0] })
+			e.tags = slices.Delete(e.tags, max(i, 0), max(i, 0)+1)
+		}
+		e.tags = append(e.tags, t)
+		m.dirty = true
+	}
 }
 
 // evict drops the n entries seen longest ago.
@@ -192,7 +280,7 @@ func (m *excludedMemory) sorted() []string {
 		ds = append(ds, d)
 	}
 	sort.Slice(ds, func(i, j int) bool {
-		if a, b := m.items[ds[i]], m.items[ds[j]]; a != b {
+		if a, b := m.items[ds[i]].seen, m.items[ds[j]].seen; a != b {
 			return a < b
 		}
 		return ds[i] < ds[j]
@@ -222,16 +310,22 @@ func (m *excludedMemory) load(now time.Time) error {
 		return fmt.Errorf("excluded sessions %s: larger than %d bytes", m.path, limit)
 	}
 	sc := bufio.NewScanner(bytes.NewReader(data))
-	sc.Buffer(make([]byte, 0, 128), 128)
-	if !sc.Scan() || sc.Text() != m.header() {
+	sc.Buffer(make([]byte, 0, maxExcludedLine+1), maxExcludedLine+1)
+	// Version 1 had no tags; its entries are read as entries without.
+	if !sc.Scan() || sc.Text() != m.header() && sc.Text() != excludedMagic+"1 "+m.keyID {
 		return fmt.Errorf("excluded sessions %s: another format or identity key: %w", m.path, errExcludedStale)
 	}
 	bad := 0
 	nowSec := now.Unix()
 	for sc.Scan() {
-		d, sec, ok := strings.Cut(sc.Text(), " ")
+		d, rest, ok := strings.Cut(sc.Text(), " ")
+		sec, tagList, hasTags := strings.Cut(rest, " ")
 		seen, perr := strconv.ParseInt(sec, 10, 64)
-		if !ok || !storedKey(d) || perr != nil {
+		var tags []string
+		if hasTags {
+			tags = strings.Split(tagList, ",")
+		}
+		if !ok || !storedKey(d) || perr != nil || len(tags) > maxEntryTags || !validTags(tags) {
 			bad++
 			continue
 		}
@@ -245,8 +339,8 @@ func (m *excludedMemory) load(now time.Time) error {
 			seen = now.Truncate(time.Hour).Unix()
 			m.dirty = true
 		}
-		if old, dup := m.items[d]; !dup || seen > old {
-			m.items[d] = seen
+		if old, dup := m.items[d]; !dup || seen > old.seen {
+			m.items[d] = &exclEntry{seen: seen, tags: tags}
 		}
 	}
 	if n := len(m.items) - maxExcludedKept; n > 0 {
@@ -267,8 +361,8 @@ func (m *excludedMemory) save(now time.Time) error {
 	if m == nil || m.path == "" {
 		return nil
 	}
-	for d, seen := range m.items {
-		if seen < forgetBefore(now) {
+	for d, e := range m.items {
+		if e.seen < forgetBefore(now) {
 			delete(m.items, d)
 		}
 	}
@@ -277,9 +371,14 @@ func (m *excludedMemory) save(now time.Time) error {
 	buf.WriteString(m.header())
 	buf.WriteByte('\n')
 	for _, d := range m.sorted() {
+		e := m.items[d]
 		buf.WriteString(d)
 		buf.WriteByte(' ')
-		buf.WriteString(strconv.FormatInt(m.items[d], 10))
+		buf.WriteString(strconv.FormatInt(e.seen, 10))
+		if len(e.tags) > 0 {
+			buf.WriteByte(' ')
+			buf.WriteString(strings.Join(e.tags, ","))
+		}
 		buf.WriteByte('\n')
 	}
 	dir := filepath.Dir(m.path)
@@ -312,12 +411,69 @@ func (m *excludedMemory) save(now time.Time) error {
 	return nil
 }
 
+// validTags reports whether every tag is a class letter and a digest.
+func validTags(tags []string) bool {
+	for _, t := range tags {
+		if len(t) != excludedTag || t[0] != 'r' && t[0] != 'u' || !storedKey(t[1:]) {
+			return false
+		}
+	}
+	return true
+}
+
 // rememberExcluded notes the session of an excluded record in the daemon's
 // file: skey is its session key, attrKey the key its telemetry is matched
-// by. pmu is held.
-func (p *Pipeline) rememberExcluded(skey, attrKey string, now time.Time) {
-	p.exclMem.note(domExcludedSession, skey, now)
-	p.exclMem.note(domExcludedAttr, attrKey, now)
+// by, uid the record's account and rules the tags of the exclusion rules it
+// matched (none for a record excluded because its session was). pmu is
+// held.
+func (p *Pipeline) rememberExcluded(skey, attrKey, uid string, rules []string, now time.Time) {
+	p.exclMem.note(domExcludedSession, skey, now, rules...)
+	p.exclMem.note(domExcludedAttr, attrKey, now, append(rules[:len(rules):len(rules)], p.exclMem.byTag(attrKey, uid))...)
+}
+
+// exclRule is one configured exclusion rule, as a policy that has only it.
+type exclRule struct {
+	tag string
+	pol *privacy.Policy
+}
+
+// exclusionRules splits the policy's exclusions into one policy per rule,
+// so that the rules an excluded record matched can be named, and returns
+// the configured rule tags.
+func (p *Pipeline) exclusionRules() map[string]bool {
+	configured := map[string]bool{}
+	if p.pol == nil || p.exclMem == nil {
+		return configured
+	}
+	ex := p.pol.Exclude
+	add := func(class string, pats []string, mk func(string) privacy.Exclusions) {
+		for _, pat := range pats {
+			c := *p.pol
+			c.Exclude = mk(pat)
+			tag := p.exclMem.ruleTag(class, pat)
+			configured[tag] = true
+			p.exclRules = append(p.exclRules, exclRule{tag: tag, pol: &c})
+		}
+	}
+	add("paths", ex.Paths, func(s string) privacy.Exclusions { return privacy.Exclusions{Paths: []string{s}} })
+	add("repos", ex.Repos, func(s string) privacy.Exclusions { return privacy.Exclusions{Repos: []string{s}} })
+	add("users", ex.Users, func(s string) privacy.Exclusions { return privacy.Exclusions{Users: []string{s}} })
+	return configured
+}
+
+// matchedRules returns the tags of the exclusion rules ev matches. Only
+// asked for a record the whole policy excluded, which is rare.
+func (p *Pipeline) matchedRules(ev *event.Event) []string {
+	var out []string
+	for _, r := range p.exclRules {
+		if r.pol.Excluded(ev) {
+			out = append(out, r.tag)
+			if len(out) == maxEntryTags/2 {
+				break
+			}
+		}
+	}
+	return out
 }
 
 // saveExcluded writes the daemon's memory of excluded sessions when it

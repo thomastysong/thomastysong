@@ -129,8 +129,15 @@
 // on tool.pre and prompt.submit (the only blockable types). When the
 // per-event deadline (default 150 ms) expires with a guard rule still
 // pending, the response is at least ask: a stalled evaluation is never an
-// implicit allow. Eval never panics; an internal failure answers ask for
-// an event a guard rule could have decided.
+// implicit allow. The deadline is wall-clock time: when it expires, the
+// candidate rules not yet evaluated for that event are skipped and
+// Result.Timeout is set, whatever the reason the time went (a slow rule, or
+// a process that was not scheduled). It exists to bound an agent's wait;
+// a caller that nobody waits on sets a larger Options.Deadline
+// (internal/engine uses 5 s outside hook mode) and should report a
+// Result.Timeout, because the skipped rules may have fired. Eval never
+// panics; an internal failure answers ask for an event a guard rule could
+// have decided.
 //
 // Inventory rules (kind: inventory) produce posture.check failures instead
 // of detections. The check's "actual" text lists the rule's evidence
@@ -161,9 +168,13 @@
 // run" below), and keyed
 // fingerprints of credential values read from credential-class paths
 // (session.secret_flow is set when one of those values appears in a later
-// outbound command, URL or MCP argument as written, percent-encoded, or
-// under one or two layers of base64 or hex; flow.go lists the forms and
-// what is not found).
+// outbound command, URL or MCP argument as written, percent-encoded,
+// under one or two layers of base64 or hex, or reversed or in rot13 as a
+// word of its own; flow.go lists the forms and what is not found). A
+// value that only says where something is (a URL without a password, a
+// host name, host:port, a file path) is not remembered even under a
+// secret-like name such as OAUTH_TOKEN_URL or SSL_KEY_FILE; the password
+// in such a URL is.
 // The values are taken from the tool output as text and, when the output
 // is JSON (a hook's result object, an MCP reply, JSON Lines), also from
 // each of its string values read as text of its own, two levels of JSON

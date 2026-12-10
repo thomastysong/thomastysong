@@ -51,6 +51,13 @@ const (
 	// BypassMinUnmatched is how many tool calls seen on another surface
 	// without a hook record make a session a hook-bypass candidate.
 	BypassMinUnmatched = 3
+	// BatchRuleDeadline is the per-record budget of the rules where no
+	// agent waits for the answer (daemon, detect, scan). The rules engine's
+	// default of 150 ms is the budget of a guard answer; it is measured on
+	// the wall clock, so a process that only loses the CPU between two
+	// rules would use it up and skip the rest. This ceiling is a backstop
+	// against an evaluation that does not return.
+	BatchRuleDeadline = 5 * time.Second
 	// DefaultQueueSize bounds the daemon's ingest queue (events).
 	DefaultQueueSize = 16384
 	// BaselineKeys is the size of the first-seen baseline.
@@ -129,6 +136,11 @@ type Options struct {
 	// HomeOf returns the home directory of an account (uid or name may be
 	// empty). Default: the platform account list, cached (additive).
 	HomeOf func(uid, name string) string
+	// ExclusionNoted reports whether an account's hook noted that it
+	// excluded a session (exclnote.go): OTel records of such a session
+	// are dropped within the reach of that account. Same locking rule as
+	// Surfaces; nil drops nothing (additive).
+	ExclusionNoted ExclusionNoted
 	// IdentityKey keys every identifier derived from content (the prompt
 	// digest that pairs a hook prompt with its transcript twin, the digest
 	// that names a record which came without an id) and every key the

@@ -275,25 +275,26 @@ func newDaemon(cfg *config.Config, log *slog.Logger, env runEnv) (_ *daemon, err
 	}
 
 	pipe, err := engine.New(engine.Options{
-		Config:        cfg,
-		Catalog:       d.cat,
-		Rules:         set,
-		Outbox:        d.outbox,
-		Local:         d.local,
-		State:         d.store,
-		Host:          d.host,
-		Mode:          engine.ModeDaemon,
-		Now:           env.now,
-		Hooked:        d.hooks.lookup,
-		RootSaw:       d.procs.rootSaw,
-		SensorVersion: Version,
-		BundleVersion: bundleVer,
-		HostIDSource:  d.hostIDSource,
-		Disabled:      env.disabled,
-		Surfaces:      d.board.surfaces,
-		Gauges:        d.gauges,
-		HomeOf:        d.users.homeOf,
-		IdentityKey:   idKey,
+		Config:         cfg,
+		Catalog:        d.cat,
+		Rules:          set,
+		Outbox:         d.outbox,
+		Local:          d.local,
+		State:          d.store,
+		Host:           d.host,
+		Mode:           engine.ModeDaemon,
+		Now:            env.now,
+		Hooked:         d.hooks.lookup,
+		RootSaw:        d.procs.rootSaw,
+		SensorVersion:  Version,
+		BundleVersion:  bundleVer,
+		HostIDSource:   d.hostIDSource,
+		Disabled:       env.disabled,
+		Surfaces:       d.board.surfaces,
+		Gauges:         d.gauges,
+		HomeOf:         d.users.homeOf,
+		ExclusionNoted: d.notes.noted,
+		IdentityKey:    idKey,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("daemon: pipeline: %w", err)
@@ -410,6 +411,12 @@ func (d *daemon) serve(ctx context.Context) error {
 	}
 	if d.otel != nil {
 		d.start(collectCtx, "otel", d.runOTel)
+		// Only telemetry is dropped on a hook's note; with the host's
+		// file system mounted elsewhere (node mode) the spools are not
+		// read at all.
+		if d.cfg.HostRoot == "" {
+			d.start(collectCtx, "notes", d.notes.run)
+		}
 	}
 	var shipWG sync.WaitGroup
 	for _, s := range d.shippers {

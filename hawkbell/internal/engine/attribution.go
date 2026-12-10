@@ -4,16 +4,17 @@ import (
 	"time"
 
 	"github.com/thomastysong/thomastysong/hawkbell/internal/event"
+	"github.com/thomastysong/thomastysong/hawkbell/internal/otelrecv"
 )
 
 // Account attribution for records that arrive without one (OTel).
 //
-// The OTel receiver listens on loopback, where TCP carries no portable peer
-// identity, so its records have no User. Sessions, Dedupe and coverage are
-// keyed by the account, so an account-less OTel record of a call the hook
-// already reported would never meet its twin: it would become a second
-// activity record in a second, account-less session, and the OTel hook-run
-// counts would never be compared with that account's hook records.
+// The OTel receiver listens on loopback and its records have no User: any
+// local process can post one, naming any session. Sessions, Dedupe and
+// coverage are keyed by the account, so an account-less OTel record of a
+// call the hook already reported would never meet its twin: it would become
+// a second activity record in a second, account-less session, and the OTel
+// hook-run counts would never be compared with that account's hook records.
 //
 // The engine therefore attributes such a record to the one live session,
 // with an account, that has the same host, agent and session id:
@@ -47,6 +48,17 @@ import (
 //     Such records never wait again for a hook twin (a hook record always
 //     has an account and could never match).
 //   - an excluded session has the key: the record is excluded too.
+//
+// Where the receiver could establish which account's process posted a
+// record (otelrecv.Peer: Linux; never on macOS or Windows), that account
+// must be the one of the session the record names. A record whose known
+// sender is another account (another user, root, a collector forwarding
+// from another account) is never attributed: it is counted
+// (correlate.otel_peer_mismatch) and processed without an account, like a
+// record no session claimed. A known sender equal to the session's account
+// makes the record's hook-run counts the account's own report; from an
+// unknown sender they are compared all the same, but can only raise the
+// hook-bypass signal, never the finding (coverage.go).
 
 // attribution says where an activity record's account came from.
 type attribution uint8
@@ -166,7 +178,15 @@ func (p *Pipeline) attribute(ev *event.Event, now time.Time, final bool) (how at
 	}
 	for sk := range set {
 		if el, live := p.sessions[sk]; live {
-			u := *el.Value.(*session).user
+			s := el.Value.(*session)
+			if uid, known := otelrecv.Peer(ev); known && s.user.ID != "" && uid != s.user.ID {
+				// The kernel says another account's process posted it: a
+				// forgery, or a collector forwarding from another account.
+				// Either way it proves nothing about this account.
+				p.ctr.otelPeerMismatch++
+				return attrNone, true
+			}
+			u := *s.user
 			ev.User = &u
 			p.ctr.otelAttributed++
 			return attrSession, true
@@ -235,6 +255,14 @@ func (p *Pipeline) adoptPending(now time.Time) {
 			p.resolvePending(r, now, false)
 		}
 	}
+}
+
+// peerIsOwner reports whether the receiver established that ev was posted
+// by a process of s's account (otelrecv.Peer). Only then is what an OTel
+// record says about s's hooks the account's own report.
+func peerIsOwner(ev *event.Event, s *session) bool {
+	uid, known := otelrecv.Peer(ev)
+	return known && s != nil && s.user != nil && s.user.ID != "" && uid == s.user.ID
 }
 
 // withoutAccount processes an attributed OTel record that did not fold into

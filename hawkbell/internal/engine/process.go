@@ -103,6 +103,12 @@ func (p *Pipeline) processAs(ev *event.Event, now time.Time, how attribution) {
 		}
 		return
 	}
+	// The hook excluded the session and noted it; the telemetry of the
+	// session says nothing an exclusion could match (exclnote.go).
+	if p.notedExcluded(p.o.ExclusionNoted, ev) {
+		p.ctr.excluded++
+		return
+	}
 	// 2. Identity.
 	p.normalize(ev, now)
 
@@ -290,7 +296,10 @@ func (p *Pipeline) activity(ev *event.Event, skey string, now time.Time, how att
 		p.noteSurface(ev, s, now)
 	}
 	if hookEvent, runs, ok := hookRun(ev); ok && s != nil {
-		s.noteOTelHookRun(hookEvent, runs, now)
+		// A record that borrowed the account from the session it names is
+		// the account's own report only when the receiver saw one of the
+		// account's processes post it.
+		s.noteOTelHookRun(hookEvent, runs, now, how != attrSession || peerIsOwner(ev, s))
 	}
 	if ev.Source == event.SourceHook && s != nil && toolRecord(ev) {
 		// Only tool hooks are compared with OTel hook-run counts.
@@ -372,7 +381,7 @@ func (p *Pipeline) detect(ev *event.Event, now time.Time) rules.Result {
 	p.firstSeen(ev)
 	res := p.eng.Eval(ev)
 	if res.Timeout {
-		p.ctr.ruleTimeouts++
+		p.incomplete(ev, now)
 	}
 	if flow, _ := ev.Feat["session.secret_flow"].(bool); flow {
 		// This record carries a credential value read earlier in the
@@ -386,6 +395,39 @@ func (p *Pipeline) detect(ev *event.Event, now time.Time) rules.Result {
 		}
 	}
 	return res
+}
+
+// incomplete counts a record for which the deadline ended the evaluation
+// before every rule was evaluated, and writes a health.error that names
+// it. Outside the standard and full profiles the activity record stays on
+// the host, so without this record "nothing found" and "not every rule was
+// asked" would look the same to whoever reads the outbox. It is
+// content-free: the record's id and whose record it was.
+func (p *Pipeline) incomplete(ev *event.Event, now time.Time) {
+	p.ctr.ruleTimeouts++
+	h := &event.Event{
+		V:         event.SchemaVersion,
+		TS:        event.At(now),
+		Kind:      event.KindHealth,
+		Type:      event.TypeHealthError,
+		Source:    event.SourceSensor,
+		Fidelity:  event.FidelityObserved,
+		Integrity: p.integrity,
+		Host:      ev.Host,
+		User:      ev.User,
+		Agent:     ev.Agent,
+		Health: &event.Health{
+			SensorVersion: p.o.SensorVersion,
+			Mode:          p.mode,
+			Reason:        ReasonRulesIncomplete,
+			Detail:        "the per-record deadline ended the evaluation of one record before every rule was evaluated",
+		},
+		Labels: map[string]string{LabelIncompleteEvent: ev.ID},
+	}
+	if ev.Session != nil && ev.Session.ID != "" {
+		h.Session = &event.Session{ID: ev.Session.ID}
+	}
+	p.emit(h, now, false)
 }
 
 // scanTwin runs the rules on the session log's record of a subagent start
@@ -451,6 +493,9 @@ func (p *Pipeline) inventory(ev *event.Event, now time.Time) {
 	features.Compute(ev, features.Context{})
 	p.firstSeenAsset(ev)
 	res := p.eng.Eval(ev)
+	if res.Timeout {
+		p.incomplete(ev, now)
+	}
 	p.emit(ev, now, true)
 	for _, d := range res.Detections {
 		claimedTS(ev, d)
@@ -503,6 +548,15 @@ const (
 // claimed, while ts is the time the record reached the pipeline
 // (normalize).
 const LabelClaimedTS = "ts_claimed"
+
+// ReasonRulesIncomplete is the health.reason of the record written when the
+// rules were not all evaluated for a record (the per-record deadline ended
+// the evaluation), and LabelIncompleteEvent the label that holds the id of
+// that record.
+const (
+	ReasonRulesIncomplete = "rules.eval_incomplete"
+	LabelIncompleteEvent  = "event_id"
+)
 
 // ruleDetection handles one record from rules.Result.Detections.
 func (p *Pipeline) ruleDetection(d *event.Event, s *session, now time.Time) {

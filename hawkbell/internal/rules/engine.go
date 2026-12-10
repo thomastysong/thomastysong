@@ -52,6 +52,9 @@ type Options struct {
 	// Baseline backs novelty blocks; nil uses an in-memory store of 10,000
 	// keys, which is meaningful only in a long-lived process.
 	Baseline Baseline
+	// Clock is the wall clock the deadline is measured with; nil is
+	// time.Now. Tests replace it.
+	Clock func() time.Time
 }
 
 // Result is the outcome of evaluating one event.
@@ -136,6 +139,9 @@ func NewEngine(s *Set, o Options) *Engine {
 		sessions: newSessions(o.MaxSessions),
 		scoped:   newScopedCounters(maxScopedCounters),
 		ruleNS:   map[string]uint64{},
+	}
+	if o.Clock != nil {
+		e.clock = o.Clock
 	}
 	if e.baseline == nil {
 		e.baseline = newMemBaseline(10000)

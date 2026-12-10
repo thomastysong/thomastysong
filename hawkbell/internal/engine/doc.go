@@ -76,6 +76,15 @@
 //  5. Features and rules: features.Compute with the acting account's home,
 //     the first-seen features net.host_first_seen and mcp.server_first_seen
 //     from the persistent Baseline (firstseen.go), then rules.Engine.Eval.
+//     Its per-record deadline is wall-clock time and bounds an agent's
+//     wait, so only hook mode keeps the rules engine's default (the budget
+//     of a guard answer); daemon, detect and scan use BatchRuleDeadline
+//     (5 s), a backstop against an evaluation that does not return, so a
+//     process that loses the CPU between two rules does not skip the rest.
+//     A record whose evaluation the deadline still ends is counted
+//     (engine.rule_timeouts) and named in a content-free health.error
+//     (reason rules.eval_incomplete, label event_id), so "no finding" can
+//     be told from "not every rule was evaluated".
 //     The rules engine keeps the per-session state (flags, thresholds,
 //     dedup, written paths, secret fingerprints). A record that triggered
 //     secret flow is reduced to its skeleton (flow.go) before anything,
@@ -185,8 +194,8 @@
 //     that state alive by keeping one rules engine per process and carrying
 //     sessions across SetRules. What the pipeline adds: a record that
 //     triggered secret flow is reduced to its skeleton before it is written
-//     (flow.go), because a value in base64 or hex is not something the
-//     redactor can recognise on its own.
+//     (flow.go), because a value in base64 or hex, reversed or in rot13 is
+//     not something the redactor can recognise on its own.
 //   - First-seen (item 7): the engine sets net.host_first_seen and
 //     mcp.server_first_seen from the persistent Baseline (BaselineFile under
 //     the checkpoint directory, BaselineKeys keys, LRU), labels the record
@@ -203,7 +212,11 @@
 // # Modes and concurrency
 //
 // In daemon mode Ingest only appends to a bounded queue (QueueSize; full
-// means dropped and counted) and a worker processes it; Tick drains the
+// means dropped and counted, ingest.queue_dropped; collectors that can
+// wait use IngestWait, which waits for room and takes at most half the
+// queue, or IngestNow, which takes what fits and returns the count, and
+// Processed to learn that what they handed over was processed and
+// written: handoff.go) and a worker processes it; Tick drains the
 // queue first, so everything ingested before a Tick is processed by it.
 // In scan, detect and hook modes Ingest processes synchronously. Ingest,
 // Tick, Coverage, Stats, SetRules and Close are safe for concurrent use.
@@ -237,7 +250,13 @@
 //     between local accounts. Telemetry without tool-call ids (Gemini
 //     CLI), or of a session that made no tool call, therefore does not
 //     show as a surface of the account. The hook-run counts such records
-//     report are compared with the account's hook records all the same.
+//     report are compared with the account's hook records all the same,
+//     but they raise the hook-bypass finding (HB-COV-901) only when the
+//     receiver saw a process of the account post them (otelrecv.Peer,
+//     Linux only); from a sender nobody identified they raise at most the
+//     signal (HB-COV-902, label otel_evidence=unauthenticated_telemetry).
+//     A record whose sender is known to be another account is not
+//     attributed at all (correlate.otel_peer_mismatch).
 //     An attributed record that matches an exclusion itself (it names an
 //     excluded repository) is dropped; it excludes the account's session
 //     only with that same proof, so a session whose excluded repository

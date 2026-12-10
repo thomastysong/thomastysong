@@ -11,6 +11,7 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
@@ -52,6 +53,9 @@ type Options struct {
 type Receiver struct {
 	opts Options
 	sem  chan struct{}
+	// peerOf looks up the account of a connection's client end (peerUID;
+	// tests replace it).
+	peerOf func(local, remote netip.AddrPort) (uint32, bool)
 
 	mu      sync.Mutex
 	running bool
@@ -80,6 +84,10 @@ type Stats struct {
 	// Discarded counts metrics and traces requests, which are acknowledged
 	// and dropped.
 	Discarded uint64
+	// PeerUnknown counts log export requests with events whose sender's
+	// account could not be established (always, outside Linux): their
+	// records carry no peer (Peer) and count as unauthenticated.
+	PeerUnknown uint64
 	// UnknownNames breaks Unknown down by event name (bounded).
 	UnknownNames map[string]uint64
 	LastEvent    time.Time
@@ -309,6 +317,18 @@ func (r *Receiver) serve(w http.ResponseWriter, req *http.Request) {
 	if err != nil {
 		r.fail(w, http.StatusBadRequest, err.Error(), true)
 		return
+	}
+	if len(res.Events) > 0 {
+		// One lookup per request, while the client waits for the answer.
+		if uid, ok := r.requestPeer(req); ok {
+			for _, ev := range res.Events {
+				SetPeer(ev, uid)
+			}
+		} else {
+			r.mu.Lock()
+			r.stats.PeerUnknown++
+			r.mu.Unlock()
+		}
 	}
 	for _, ev := range res.Events {
 		r.emit(ev)

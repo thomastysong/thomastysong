@@ -63,6 +63,18 @@
 //     there, and the processes surface is degraded (procs_unreadable)
 //     whenever an unreadable process is not a protected one.
 //   - OTel: the loopback otelrecv receiver when sources.otlp.enabled.
+//     Telemetry of a session that a hook excluded (privacy.exclude) is
+//     dropped on the note the hook keeps in the account's spool
+//     (exclnotes.go, engine exclnote.go): the names of the notes in each
+//     account's system and fallback spools are read every second (names
+//     and sizes only, never following a link out of the spool, at most
+//     4096 per account). A note in account A's spool drops a record that
+//     names the session only when the record took A's account or took no
+//     account and no other account has a live session with that id: the
+//     worst a forged note does is hide telemetry of sessions the forger
+//     could have attributed to itself, as it can by switching its exporter
+//     off. Notes never drop hook or session-log records. Counted as
+//     ingest.excluded and exclude.note_matched.
 //   - Adapters: numbat NDJSON files from sources.adapters, with the file
 //     owner as the user. As for transcripts, files that exist when their
 //     pattern is first looked at start at their end; files that appear later

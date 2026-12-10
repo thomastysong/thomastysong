@@ -75,6 +75,7 @@ type session struct {
 	unmFirst, unmLast time.Time
 	hookRecords       map[string]int // hook records by event type
 	otelRuns          map[string]int // OTel hook firings by event type
+	otelOwnRuns       map[string]int // the part of otelRuns the account's own process posted (peerIsOwner)
 	otelLast          time.Time
 	bypassSignal      bool
 	bypassFinding     bool
@@ -149,6 +150,7 @@ func newSession(ev *event.Event, key string, now time.Time) *session {
 		unmatched:   map[string]string{},
 		hookRecords: map[string]int{},
 		otelRuns:    map[string]int{},
+		otelOwnRuns: map[string]int{},
 		promptSeen:  map[string]*promptList{},
 	}
 	if ev.Host != nil {
@@ -461,29 +463,39 @@ var hookTypes = map[string]string{
 	"PostToolUseFailure": event.TypeToolPost,
 }
 
-func (s *session) noteOTelHookRun(hookEvent string, runs int, now time.Time) {
+// noteOTelHookRun counts one tool-hook firing the agent reported over OTel.
+// own says the record is the account's own report: its account was
+// established by the collector, or the receiver saw that a process of the
+// account posted it (peerIsOwner).
+func (s *session) noteOTelHookRun(hookEvent string, runs int, now time.Time, own bool) {
 	t, ok := hookTypes[hookEvent]
 	if !ok || runs <= 0 {
 		return
 	}
 	s.otelRuns[t]++
+	if own {
+		s.otelOwnRuns[t]++
+	}
 	s.otelLast = now
 }
 
 // otelMismatch is how many tool-hook firings the agent reported over OTel
 // beyond the hook records hawkbell received, once the last firing is older
-// than HoldFor (hook records and OTel batches arrive at different times).
-func (s *session) otelMismatch(now time.Time) int {
+// than HoldFor (hook records and OTel batches arrive at different times):
+// all of them, and those of the account's own reports alone.
+func (s *session) otelMismatch(now time.Time) (all, own int) {
 	if len(s.otelRuns) == 0 || now.Sub(s.otelLast) < HoldFor {
-		return 0
+		return 0, 0
 	}
-	n := 0
 	for t, runs := range s.otelRuns {
-		if d := runs - s.hookRecords[t]; d > n {
-			n = d
+		if d := runs - s.hookRecords[t]; d > all {
+			all = d
+		}
+		if d := s.otelOwnRuns[t] - s.hookRecords[t]; d > own {
+			own = d
 		}
 	}
-	return n
+	return all, own
 }
 
 // summary writes the session summary record.

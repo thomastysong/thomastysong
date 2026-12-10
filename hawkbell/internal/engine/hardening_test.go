@@ -672,30 +672,55 @@ func TestRealOTelRecordsCorroborate(t *testing.T) {
 
 // The OTel hook-run comparison sees the account's hook records even when
 // the OTel batch arrives before the account's session exists.
+// OTel records from the receiver carry no account: they take the account
+// of the session they name, and their hook-run counts are compared with
+// that account's hook records. Whether the comparison can raise the
+// finding depends on who posted them (otelrecv.Peer): a process of the
+// account (Linux, the receiver looked the sender up), or a sender nobody
+// identified (other platforms, a failed lookup), whose counts any local
+// account could have forged and which therefore make only the signal.
 func TestRealOTelHookRunsCompared(t *testing.T) {
-	h := newHarness(t, func(c *config.Config, o *Options) {
-		c.Rules.MinClass = "signal"
-		o.Hooked = func(_, u string) string {
-			if u == "dev" {
-				return "managed"
+	for _, c := range []struct {
+		name     string
+		peer     string // "" = unknown sender
+		rule     string
+		evidence string
+	}{
+		{"posted by the account's own process", userDev.ID, RuleHookBypass, OTelEvidenceOwn},
+		{"sender unknown", "", RuleHookBypassSignal, OTelEvidenceUnauthenticated},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			h := newHarness(t, func(cf *config.Config, o *Options) {
+				cf.Rules.MinClass = "signal"
+				o.Hooked = func(_, u string) string {
+					if u == "dev" {
+						return "managed"
+					}
+					return ""
+				}
+				o.RootSaw = func(_, u string) bool { return u == "dev" }
+			})
+			for i := 0; i < 4; i++ {
+				ev := otelRec(event.TypeNotification, "o1", id("otel-"+strconv.Itoa(i)))
+				ev.Labels = map[string]string{otelrecv.LabelEvent: "claude_code.hook_execution_complete",
+					otelrecv.LabelHookEvent: "PreToolUse", otelrecv.LabelHookRuns: "1"}
+				otelrecv.SetPeer(ev, c.peer)
+				h.ingest(ev)
 			}
-			return ""
-		}
-		o.RootSaw = func(_, u string) bool { return u == "dev" }
-	})
-	for i := 0; i < 4; i++ {
-		ev := otelRec(event.TypeNotification, "o1", id("otel-"+strconv.Itoa(i)))
-		ev.Labels = map[string]string{otelrecv.LabelEvent: "claude_code.hook_execution_complete",
-			otelrecv.LabelHookEvent: "PreToolUse", otelrecv.LabelHookRuns: "1"}
-		h.ingest(ev)
-	}
-	h.ingest(hook(event.TypeToolPre, "o1", shell("only", "ls")))
-	h.advance(11 * time.Second)
-	h.tick()
-	f := h.out.rule(RuleHookBypass)
-	if len(f) != 1 || f[0].Labels[LabelOTelHookMismatch] != "3" || f[0].User == nil || f[0].User.Name != "dev" {
-		t.Errorf("four OTel PreToolUse firings, one hook record for dev: want one finding for dev with mismatch 3, got %s (sessions %d)",
-			dump(h.out.where(func(e *event.Event) bool { return e.Detection != nil })), h.stats()["engine.sessions"])
+			h.ingest(hook(event.TypeToolPre, "o1", shell("only", "ls")))
+			h.advance(11 * time.Second)
+			h.tick()
+			all := h.out.where(func(e *event.Event) bool { return e.Detection != nil })
+			f := h.out.rule(c.rule)
+			if len(f) != 1 || f[0].Labels[LabelOTelHookMismatch] != "3" || f[0].User == nil || f[0].User.Name != "dev" ||
+				f[0].Labels[LabelRootObserved] != "true" || f[0].Labels[LabelOTelEvidence] != c.evidence {
+				t.Errorf("four OTel PreToolUse firings, one hook record for dev: want one %s for dev with mismatch 3 and %s=%s, got %s (sessions %d)",
+					c.rule, LabelOTelEvidence, c.evidence, dump(all), h.stats()["engine.sessions"])
+			}
+			if len(all) != 1 {
+				t.Errorf("want only the %s record, got %s", c.rule, dump(all))
+			}
+		})
 	}
 }
 

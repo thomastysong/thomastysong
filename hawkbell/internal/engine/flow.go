@@ -12,8 +12,9 @@ import (
 // Secret flow skeleton (C2 item 6).
 //
 // The rules engine sets session.secret_flow when a command line, URL, query
-// or MCP/web argument carries (raw, URL-encoded, base64 or hex) a credential
-// value read earlier in the session. The engine never learns the value
+// or MCP/web argument carries a credential value read earlier in the
+// session, in one of the forms internal/rules/flow.go lists. The engine
+// never learns the value
 // (the rules engine keeps keyed fingerprints only), and the redactor cannot
 // recognise an encoded value, so a record that triggered secret flow is
 // reduced to a skeleton before anything is written: every field that

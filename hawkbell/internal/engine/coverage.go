@@ -31,8 +31,14 @@ import (
 // BypassMinUnmatched tool calls must have reached hawkbell on another surface
 // without a hook record (or the agent's OTel hook-run counts must exceed
 // the hook records received by as many), and Options.Hooked must say hooks
-// should be there. With only self-reported surfaces it is a low-severity
-// signal, at most one per session. Everything is keyed by the account the
+// should be there. OTel hook-run counts count towards the finding only when
+// they are the account's own report: posted by a process of the account
+// (the receiver looks the sender up, Linux only) or delivered under the
+// account by a collector; counts from a sender nobody identified can come
+// from any local account that knows the session id, so when only they reach
+// the threshold the record is the signal (label otel_evidence). With only
+// self-reported surfaces it is a low-severity signal, at most one per
+// session. Everything is keyed by the account the
 // collector established, so one account's records never count for
 // another's.
 //
@@ -69,6 +75,14 @@ const (
 	LabelUnmatchedCalls   = "unmatched_tool_calls" // calls seen without a hook record
 	LabelOTelHookMismatch = "otel_hook_mismatch"   // OTel tool-hook firings beyond hook records
 	LabelRootObserved     = "root_observed"        // the process monitor saw the agent
+	// LabelOTelEvidence, set when otel_hook_mismatch is not 0, says whose
+	// report the OTel hook-run counts are: OTelEvidenceOwn when every
+	// firing counted was posted by a process of the account (or reached
+	// hawkbell under the account), OTelEvidenceUnauthenticated when some
+	// came from a sender the receiver could not identify.
+	LabelOTelEvidence           = "otel_evidence"
+	OTelEvidenceOwn             = "account_process"
+	OTelEvidenceUnauthenticated = "unauthenticated_telemetry"
 )
 
 type covKey struct{ agent, user string }
@@ -464,7 +478,7 @@ func (p *Pipeline) checkBypass(now time.Time) {
 			continue
 		}
 		unmatched := len(s.unmatched)
-		mismatch := s.otelMismatch(now)
+		mismatch, own := s.otelMismatch(now)
 		if max(unmatched, mismatch) < BypassMinUnmatched {
 			continue
 		}
@@ -472,25 +486,34 @@ func (p *Pipeline) checkBypass(now time.Time) {
 		if !p.hooksExpected(s.agent.ID, user) {
 			continue
 		}
-		if p.rootSawSession(s) {
+		root := p.rootSawSession(s)
+		// OTel hook-run counts that no process of the account was seen to
+		// post can come from any local account naming the session id: they
+		// make a signal, never the finding on the account.
+		if root && max(unmatched, own) >= BypassMinUnmatched {
 			s.bypassFinding = true
 			p.ctr.bypassFindings++
-			p.detection(p.bypassRecord(s, now, unmatched, mismatch, true), s, now)
+			p.detection(p.bypassRecord(s, now, unmatched, mismatch, own, root, true), s, now)
 			continue
 		}
 		if !s.bypassSignal {
 			s.bypassSignal = true
 			p.ctr.bypassSignals++
-			p.detection(p.bypassRecord(s, now, unmatched, mismatch, false), s, now)
+			p.detection(p.bypassRecord(s, now, unmatched, mismatch, own, root, false), s, now)
 		}
 	}
 }
 
-func (p *Pipeline) bypassRecord(s *session, now time.Time, unmatched, mismatch int, root bool) *event.Event {
+// bypassRecord writes HB-COV-901 (finding) or HB-COV-902. mismatch is the
+// OTel hook-run excess, own the part of it the account's own reports make.
+func (p *Pipeline) bypassRecord(s *session, now time.Time, unmatched, mismatch, own int, root, finding bool) *event.Event {
 	rule, class, sev, conf := RuleHookBypassSignal, event.ClassSignal, event.SevLow, "low"
 	title := "Agent tool calls without hook records (self-reported surfaces only)"
-	integ := event.IntegrityUser
 	if root {
+		title = "Agent tool-hook runs without hook records (reported only by OTel telemetry that is not authenticated)"
+	}
+	integ := event.IntegrityUser
+	if finding {
 		rule, class, sev, conf = RuleHookBypass, event.ClassFinding, event.SevHigh, "medium"
 		title = "Hook bypass suspected: a root-observed agent made tool calls its hooks did not report"
 		integ = p.integrity
@@ -532,6 +555,12 @@ func (p *Pipeline) bypassRecord(s *session, now time.Time, unmatched, mismatch i
 			Count:    1,
 			Remedy:   "Run `hawkbell hooks status` for this user and agent; check for a higher-precedence managed settings source, a removed or edited hook entry, or an agent started in a hook-free mode.",
 		},
+	}
+	if mismatch > 0 {
+		d.Labels[LabelOTelEvidence] = OTelEvidenceOwn
+		if own < mismatch {
+			d.Labels[LabelOTelEvidence] = OTelEvidenceUnauthenticated
+		}
 	}
 	if len(d.Detection.EventIDs) > 16 {
 		d.Detection.EventIDs = d.Detection.EventIDs[:16]

@@ -274,6 +274,10 @@ func New(o Options) (*Pipeline, error) {
 	if o.Mode == ModeHook {
 		// One process per user: the acting user's home is the home.
 		p.ruleOpts.Home = platform.CurrentUser().Home
+	} else {
+		// Nobody waits for an answer here, so the guard's budget (the
+		// rules engine's default) does not apply: see BatchRuleDeadline.
+		p.ruleOpts.Deadline = BatchRuleDeadline
 	}
 	p.installRules(set)
 

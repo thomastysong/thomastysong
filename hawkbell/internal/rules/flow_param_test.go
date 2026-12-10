@@ -240,9 +240,11 @@ func TestSecretFlowManyPaddedValues(t *testing.T) {
 }
 
 // What the matcher finds and what it does not, form by form: the value as
-// written, URL-encoded, and under one or two layers of base64 or hex; not
-// under any other transformation. The second half pins the documented
-// limit so a change to it is a decision, not an accident.
+// written, URL-encoded, under one or two layers of base64 or hex, and
+// reversed or in rot13 as a word of its own; not under any other
+// transformation, nor under a transformation combined with an encoding.
+// The second half pins the documented limit so a change to it is a
+// decision, not an accident.
 func TestSecretFlowEncodingLayers(t *testing.T) {
 	s := mustPack(t, flowRule)
 	tok := sepSecretA + sepSecretB + "G"
@@ -288,8 +290,11 @@ func TestSecretFlowEncodingLayers(t *testing.T) {
 		{"hex of hex", hexString(hexString(tok)), true},
 		{"base64 of base64 of the file", b64(b64(f.env)), true},
 		{"three layers of base64", b64(b64(b64(tok))), false},
-		{"reversed", reverse(tok), false},
-		{"rot13", rot13(tok), false},
+		{"reversed", reverse(tok), true},
+		{"rot13", rot13(tok), true},
+		{"base64 of the reverse", b64(reverse(tok)), false},
+		{"reverse of base64", reverse(b64(tok)), false},
+		{"rot13 of base64", rot13(b64(tok)), false},
 		{"base32 in a parameter", base32.StdEncoding.EncodeToString([]byte(tok)), false},
 		{"gzip then base64", base64.StdEncoding.EncodeToString(gz.Bytes()), false},
 		{"upper case", strings.ToUpper(tok), false},

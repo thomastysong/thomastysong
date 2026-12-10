@@ -27,9 +27,26 @@
 // The receiver binds a loopback address only (Run refuses anything else) and
 // has no authentication: OTLP exporters can send static headers, but a
 // shared secret in an agent's settings is readable by the user it would be
-// meant to keep out. Any local process can therefore post records, and
-// loopback TCP carries no portable peer identity. Consequences:
+// meant to keep out. Any local process can therefore post records, and the
+// records say themselves which session and agent they are about.
+// Consequences:
 //
+//   - Where the operating system can tell which account holds the client
+//     end of a connection, every record of a request carries that
+//     account's user id (Peer; peer.go). On Linux the receiver asks the
+//     kernel once per log request with events (NETLINK_SOCK_DIAG, an exact
+//     lookup that needs no privilege) while the client waits for the
+//     answer. The sender is unknown, and Peer reports nothing, when the
+//     lookup fails: the client closed its end before the lookup, or sits in
+//     another network namespace, or the kernel refuses sock_diag. On macOS
+//     and Windows there is no lookup (read from the code), so every sender
+//     is unknown there. Stats.PeerUnknown counts requests without a known
+//     sender. A root process can give a socket another owner, so the uid
+//     shows which account posted only up to root.
+//   - The engine (internal/engine, attribution.go) does not attribute a
+//     record whose known sender is another account than the session it
+//     names, and treats hook-run counts from an unknown sender as
+//     unauthenticated: they can raise a signal, not the hook-bypass finding.
 //   - Events carry Integrity "user". They corroborate hook and transcript
 //     records and feed the coverage logic; nothing a Fleet policy depends on
 //     may rest on them alone.
@@ -114,7 +131,8 @@
 //   - Metrics and traces (acknowledged and dropped). Copilot CLI exports
 //     traces and metrics only, and Cursor exports nothing, so neither agent
 //     is covered by this package.
-//   - Sender authentication and TLS: loopback only, by design.
+//   - Sender authentication and TLS: loopback only, by design; the sender's
+//     account is looked up on Linux only (see the trust model).
 //
 // Facts about each agent's telemetry are cited next to the code that relies
 // on them; anything not confirmed from a primary source is marked UNVERIFIED.

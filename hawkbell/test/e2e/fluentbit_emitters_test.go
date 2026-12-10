@@ -312,7 +312,7 @@ func postOTLP(t *testing.T, port int, body []byte) {
 // Fluent Bit's API); Fluent Bit is killed (SIGKILL) and started again on
 // the same state directory with the destination back. All 300 must arrive.
 // The output matches only the tag the emitter gives, so what arrives went
-// through it.
+// through it. Neither run may log an emitter cycle (noEmitterCycle).
 func TestFluentBitFragmentEmittersRestart(t *testing.T) {
 	requireFluentBit(t)
 	const n, more = 200, 300
@@ -442,6 +442,7 @@ func TestFluentBitFragmentEmittersRestart(t *testing.T) {
 			})
 			time.Sleep(3 * time.Second)
 			emitter := strings.Join(fb.logLines("[input:emitter:"), "\n")
+			noEmitterCycle(t, "before the restart", fb.logs())
 			fb.stop(false)
 
 			// Destination back, Fluent Bit started again.
@@ -453,6 +454,7 @@ func TestFluentBitFragmentEmittersRestart(t *testing.T) {
 				return fmt.Sprintf("after the restart %d of the %d records read while the destination was down arrived (the emitter's buffer: %s)\n%s", d, more, emitter, fb.logs())
 			})
 			time.Sleep(3 * time.Second)
+			noEmitterCycle(t, "after the restart", fb.logs())
 			d, total := sink2.count(n, n+more)
 			if d != more {
 				t.Errorf("%d distinct records arrived after the restart, want %d", d, more)
@@ -460,6 +462,21 @@ func TestFluentBitFragmentEmittersRestart(t *testing.T) {
 			t.Logf("EVIDENCE %s: %d delivered; %d read with the destination down, then SIGKILL: %d of %d delivered after the restart (%d received); %s",
 				tc.name, n, more, d, more, total, emitter)
 		})
+	}
+}
+
+// noEmitterCycle fails the test for each line of Fluent Bit's log that
+// reports an emitter cycle: a rewrite_tag filter whose match takes the tag
+// it gives, so that every record it emitted passes through it again.
+// Fluent Bit 5.2.0 rejects the second emission and delivers the record, so
+// nothing is lost, but it logs an [error] line at every start that sees
+// such a record, which operators learn to ignore or alert on.
+func noEmitterCycle(t *testing.T, when, logs string) {
+	t.Helper()
+	for _, l := range strings.Split(logs, "\n") {
+		if strings.Contains(l, "emitter cycle detected") {
+			t.Errorf("Fluent Bit logged an emitter cycle %s: %s", when, l)
+		}
 	}
 }
 

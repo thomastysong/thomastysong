@@ -444,7 +444,9 @@ func mkEvent(kind event.Kind, i int, ts time.Time) *event.Event {
 }
 
 // TestFluentBitStreamsTagsAndTime: every stream arrives tagged
-// hawkbell.<stream> with the record's own timestamp as event time.
+// hawkbell.<stream> with the record's own timestamp as event time; a line
+// that is not JSON arrives on hawkbell.parse_error, and Fluent Bit logs no
+// emitter cycle for it.
 func TestFluentBitStreamsTagsAndTime(t *testing.T) {
 	requireFluentBit(t)
 	port := freePort(t)
@@ -465,6 +467,9 @@ func TestFluentBitStreamsTagsAndTime(t *testing.T) {
 	f.Close()
 	fb.start()
 	waitFor(t, 60*time.Second, func() bool { return rcv.unique() >= len(evs)+1 }, func() string { return fmt.Sprintf("%d records\n%s", rcv.unique(), fb.logs()) })
+	// The unparsable line went through the parse_error filter's emitter;
+	// its record must not have been taken by that filter again.
+	noEmitterCycle(t, "while routing an unparsable line", fb.logs())
 	rcv.mu.Lock()
 	defer rcv.mu.Unlock()
 	for i, e := range evs {
@@ -1220,6 +1225,7 @@ func TestFluentBitKubernetesFragment(t *testing.T) {
 				return fmt.Sprintf("%d of %d records arrived; tags %v\n%s", len(rcv.ids), len(evs)+nonRecords, rcv.tags, logs())
 			})
 			time.Sleep(3 * time.Second) // anything that should not arrive has had its chance
+			noEmitterCycle(t, "while routing the stdout lines", logs())
 			rcv.mu.Lock()
 			defer rcv.mu.Unlock()
 			for i, e := range evs {

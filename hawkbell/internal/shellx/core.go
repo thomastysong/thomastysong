@@ -34,9 +34,10 @@ const (
 	// it is joined with, and expanding "$X" costs as much as X holds;
 	// neither is an AST node, so maxWork does not see them: "cd <8 KB
 	// path>; rm f f f ..." made 11,000 two-byte operands cost 8 KB each.
-	// Only the part above ampFree is charged, per Analyze call (its
-	// sub-analyses share the budgets), and deterministically, so the
-	// result does not depend on machine load: a directory or value of
+	// Only the part above ampFree is charged (for a value, the part of
+	// the word it is expanded into), per Analyze call (its sub-analyses
+	// share the budgets), and deterministically, so the result does not
+	// depend on machine load: a directory, or a value in a word, of
 	// ordinary length is never charged and so never forgotten, whatever
 	// padding surrounds it. Past a budget a long directory is forgotten
 	// like one a cd could not resolve, and a long value is treated like an
@@ -241,7 +242,12 @@ type analyzer struct {
 	// floor is the work held back for the statements of the command line
 	// after the one being walked: tick fails below it. It is set as the
 	// top-level text is walked and only falls.
-	floor   int
+	floor int
+	// done counts the work this analysis did, in the units of work: ticks
+	// that succeeded and bytes of re-analysed text parsed above ampFree
+	// (WorkDone). It counts what was done, charged or not, so work that
+	// escaped the budget shows.
+	done    int
 	cwdWork int // charged directory bytes left (maxCwdWork)
 	expWork int // charged expansion bytes left (maxExpWork)
 	subs    int
@@ -321,6 +327,7 @@ func (a *analyzer) tick() bool {
 		return false
 	}
 	a.work--
+	a.done++
 	return true
 }
 

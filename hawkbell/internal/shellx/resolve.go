@@ -19,6 +19,7 @@ type fieldBuilder struct {
 	boundary bool // a quoting boundary sits right before the next text
 	lastExp  bool // the last appended text came from an expansion
 	nosplit  bool // the word is not field-split (assignment value, redirect target, heredoc)
+	size     int  // bytes the word has produced so far, all its fields together
 }
 
 func (b *fieldBuilder) appendStr(s string) {
@@ -32,6 +33,7 @@ func (b *fieldBuilder) appendStr(s string) {
 		b.a.f.Truncated = true
 	}
 	b.cur.s += s
+	b.size += len(s)
 }
 
 // text appends literal text; quoted text never splits or globs.
@@ -60,10 +62,16 @@ func (b *fieldBuilder) mark() { b.boundary = true }
 // results are field-split, which is how "c='curl -s x'; $c" becomes a command
 // with arguments.
 func (b *fieldBuilder) expand(s string, quoted bool, t taint) {
-	if n := len(s) - ampFree; n > 0 {
+	// A value pays for the bytes it puts in its word past the word's first
+	// ampFree: one long value as before, and also short values that join
+	// into a long word, which cost as much to build ("$Y" 128 times in one
+	// word is 32 KB made of values that are each free). The word counts
+	// all its fields, so values that split into many short fields pay too.
+	if n := b.size + len(s) - max(b.size, ampFree); n > 0 {
 		if b.a.expWork -= n; b.a.expWork < 0 {
-			// Past the budget a long known value is treated like an
-			// unknown one; short values still expand.
+			// Past the budget a long known value, or one that would
+			// make its word long, is treated like an unknown one;
+			// short values in words of ordinary length still expand.
 			b.a.expWork = 0
 			b.a.f.Truncated = true
 			b.dynamic("$", t)

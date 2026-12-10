@@ -3,6 +3,7 @@ package shellx
 import (
 	"hash/fnv"
 	"strings"
+	"unicode/utf8"
 )
 
 // handler derives facts from one simple command. out is the stream the
@@ -310,8 +311,61 @@ func (a *analyzer) sub(src string, d Dialect, origin string, depth int, in flow)
 	case Cmd:
 		return a.cmdexe(src, origin, depth, in)
 	default:
-		return a.posix(src, origin, depth, in)
+		return a.posix(a.payParse(src), origin, depth, in)
 	}
+}
+
+// payParse charges the parse of re-analysed POSIX text to the work budget
+// and returns the text to parse. The parser reads all of a text before the
+// walk spends a unit on it (the PowerShell and cmd.exe lexers tick as they
+// go), so without the charge a 4 KB value evaluated 120 times cost more
+// than half of a hook's 150 ms, and short values joined into 32 KB texts
+// four times all of it, whatever the work budget said. Bytes above ampFree
+// are paid like the walk, from the work left above the floor, so what the
+// statements after this one hold back is not touched. A text the work left
+// cannot pay for is cut to its head and tail: as long as half of that work
+// pays for, or ampFree bytes free of charge, and the rest stays for the
+// walk. Its first and last statements are still read, as the walk would
+// have given them its work first, and between them there is less for the
+// walk to pass. The cut sets Truncated. Text of ordinary length is never
+// cut.
+func (a *analyzer) payParse(src string) string {
+	n := len(src) - ampFree
+	if n <= 0 {
+		return src
+	}
+	if left := a.work - a.floor; n > left {
+		a.f.Truncated = true
+		src = headTail(src, max(ampFree, left/2))
+		n = len(src) - ampFree
+	}
+	if n > 0 {
+		a.work -= n
+	}
+	return src
+}
+
+// headTail returns at most n bytes of s: its head and its tail, on lines
+// of their own, without splitting a rune. Each is cut at a statement
+// separator where it has one, so neither starts or ends inside a command:
+// a tail that began with ";" would not parse.
+func headTail(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	head := clip(s, n/2)
+	i := len(s) - max(n-len(head)-1, 0)
+	for i < len(s) && !utf8.RuneStart(s[i]) {
+		i++
+	}
+	tail := s[i:]
+	if k := strings.LastIndexAny(head, ";\n"); k >= 0 {
+		head = head[:k+1]
+	}
+	if k := strings.IndexAny(tail, ";\n"); k >= 0 {
+		tail = tail[k+1:]
+	}
+	return head + "\n" + tail
 }
 
 // addDecoded records recovered text. It reports false when the text is not

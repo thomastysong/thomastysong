@@ -3,6 +3,7 @@ package shellx
 import (
 	"regexp"
 	"strings"
+	"sync/atomic"
 )
 
 // Options carry what the caller knows about where the command line runs.
@@ -70,7 +71,28 @@ func AnalyzeWith(cmdline string, hint Dialect, o Options) *Facts {
 		defer a.guard()
 		a.finish()
 	}()
+	workDone.Add(int64(a.done))
 	return f
+}
+
+// workDone is the work every analysis in this process has done (WorkDone).
+var workDone atomic.Int64
+
+// WorkDone returns the work all analyses in this process have done so far,
+// in the analyser's units: statements, commands and words walked, and
+// bytes of re-analysed text (eval, sh -c, decoded payloads) parsed above
+// a small free allowance. Each analysis is held to WorkBudget of its
+// input. While no other analysis runs at the same time, the difference
+// across a call is what the call's analyses did, the same number on any
+// machine and under any load, so a test can hold an evaluation to its
+// cost without a clock.
+func WorkDone() int64 { return workDone.Load() }
+
+// WorkBudget is the most work one analysis of an n-byte command line may
+// do (WorkDone): the allowance for any input and the work held back for
+// the statements after each one.
+func WorkBudget(n int) int64 {
+	return int64(maxWork + workPerByte*min(max(n, 0), MaxInput))
 }
 
 // finish derives the summary facts that depend on everything else.

@@ -10,6 +10,7 @@ import (
 	"github.com/thomastysong/thomastysong/hawkbell/internal/event"
 	"github.com/thomastysong/thomastysong/hawkbell/internal/features"
 	"github.com/thomastysong/thomastysong/hawkbell/internal/rules"
+	"github.com/thomastysong/thomastysong/hawkbell/internal/shellx"
 )
 
 func shellEvent(i int, session, cmd string) *event.Event {
@@ -43,7 +44,10 @@ func detected(r rules.Result) (all, raised []string) {
 // whose dangerous part sits behind thousands of no-op commands, or behind
 // a statement that spends the analyser's work: the rule for that part
 // still fires. A command line too long to be analysed whole raises the
-// partial-analysis signal, and benign padding raises no finding.
+// partial-analysis signal, and benign padding raises no finding. The
+// padding is held to the analyser's work budget, counted in its units
+// (shellx.WorkDone), not timed: that is what keeps it inside the hook's
+// per-event time, on a quiet machine or a busy one.
 func TestPaddingReachesTheRules(t *testing.T) {
 	s, err := rules.LoadEmbedded()
 	if err != nil {
@@ -82,14 +86,22 @@ func TestPaddingReachesTheRules(t *testing.T) {
 		{"long && chain of builds", strings.Repeat("go vet ./pkg/a && ", 600) + "go test ./...", ""},
 		{"long value, echoed", "X=" + p4k + "; echo " + strings.Repeat("$X ", 300), ""},
 	} {
-		// The rules get a deadline no busy machine reaches; the work the
-		// line costs is held to the hook's per-event budget below, in this
-		// thread's CPU time (see features.ThreadClock).
+		// The rules get a deadline no busy machine reaches. The work the
+		// line costs is held to the analyser's budget, counted in its
+		// units, which the hook enforces the same way on any machine and
+		// under any load; a spent budget costs about 45 ms of CPU time on
+		// a quiet machine, under a third of the hook's 150 ms. Only a
+		// gross regression is timed: five times the hook's per-event
+		// time, in this thread's CPU time (see features.ThreadClock).
 		eng := rules.NewEngine(s, rules.Options{Home: "/home/u", OS: "linux", Deadline: 5 * time.Second})
-		c0 := clock()
+		w0, c0 := shellx.WorkDone(), clock()
 		r := eng.Eval(shellEvent(i, fmt.Sprintf("s-%d", i), tc.cmd))
-		if c := clock().Sub(c0); c > rules.DefaultDeadline {
-			t.Errorf("%s (%d bytes): evaluation took %v, over the per-event budget %v", tc.name, len(tc.cmd), c, rules.DefaultDeadline)
+		c, w := clock().Sub(c0), shellx.WorkDone()-w0
+		if budget := features.ShellWorkBudget(tc.cmd); w > budget {
+			t.Errorf("%s (%d bytes): the shell analysis did %d units of work, over its budget %d", tc.name, len(tc.cmd), w, budget)
+		}
+		if c > 5*rules.DefaultDeadline {
+			t.Errorf("%s (%d bytes): evaluation took %v, over five times the per-event budget %v", tc.name, len(tc.cmd), c, rules.DefaultDeadline)
 		}
 		all, raised := detected(r)
 		if tc.rule == "" {

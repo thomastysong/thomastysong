@@ -72,6 +72,9 @@ func (a *analyzer) posix(src string, origin string, depth int, in flow) flow {
 		a.obf("deep_nesting")
 		return a.posixFallback(src, origin, depth, in)
 	}
+	if depth > 0 || origin != OriginTop {
+		a.done += max(len(src)-ampFree, 0)
+	}
 	p := parserPool.Get().(*syntax.Parser)
 	file, err := p.Parse(strings.NewReader(src), "")
 	// Not deferred: a parser that panicked must not go back into the pool.

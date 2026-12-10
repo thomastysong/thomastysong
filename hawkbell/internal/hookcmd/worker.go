@@ -36,11 +36,23 @@ const (
 
 	// Session state is saved under a lock with a bounded wait, retrying
 	// the evaluation when another hook of the session saved in between.
-	stateLockName    = ".hook-state.lock"
+	stateLockName    = spool.StateLockName
 	stateLockWait    = 100 * time.Millisecond
 	lockPoll         = time.Millisecond
 	maxStateAttempts = 4
 	minRetryBudget   = 2 * replyMargin
+
+	// After its answer a worker has until it is killed (postReplyWait
+	// after the answer under a supervisor) for a session state it could
+	// not save before the answer, then for its records. The state work
+	// ends recordsReserve before that time, so the records keep it: they
+	// wait for the spool's lock until recordsLockMargin before the kill
+	// and are then written without it (spool.Writer.AppendBy).
+	recordsReserve    = 100 * time.Millisecond
+	recordsLockMargin = 50 * time.Millisecond
+	// stateEvalReserve is kept for evaluating and saving once the wait for
+	// the state lock after the answer ends.
+	stateEvalReserve = 50 * time.Millisecond
 )
 
 // replyEnd ends a framed worker reply (--framed, set by the supervisor):
@@ -50,13 +62,18 @@ const (
 // cannot be part of a reply.
 const replyEnd = "\x00hawkbell-reply-end\x00"
 
+// recordsEnd follows replyEnd once the worker's records are in the spool
+// and its session state is saved: a worker killed after it has lost
+// nothing, so the supervisor counts no hook_worker_timeout for it.
+const recordsEnd = "\x00hawkbell-records-end\x00"
+
 // Test seams. All are no-ops or the real thing in production; the fault
 // hook can only be set from this package's tests, never from the
 // environment or the command line.
 var (
 	exitFunc     = os.Exit
 	faultHook    func(stage string)
-	appendRecord = func(w *spool.Writer, e *event.Event) error { return w.Append(e) }
+	appendRecord = func(w *spool.Writer, e *event.Event, until time.Time) error { return w.AppendBy(e, until) }
 	renderReply  = render
 )
 
@@ -94,6 +111,10 @@ type work struct {
 	// recovered is the configured mode when this worker only records for
 	// one that evaluated rules and did not finish (--record-only).
 	recovered string
+	// out is the worker's stdout; answered is when the answer was written
+	// (zero when there was none).
+	out      io.Writer
+	answered time.Time
 }
 
 // runWorker does the actual work of one hook invocation: parse, stamp,
@@ -171,6 +192,30 @@ func (w *work) answer(stdout io.Writer, reply []byte) {
 	if len(reply) > 0 {
 		_, _ = stdout.Write(reply)
 	}
+	w.out, w.answered = stdout, time.Now()
+}
+
+// killAt is when this worker is stopped at the latest, which bounds what
+// it does after its answer: a supervised worker is killed postReplyWait
+// after its answer, or at its deadline when it gave none or only records
+// (--record-only, run without a grace); a worker run by hand stops
+// waiting for its appends stdinGrace after the deadline (bounded).
+func (w *work) killAt() time.Time {
+	switch {
+	case w.o.recordOnly || (w.o.framed && w.answered.IsZero()):
+		return w.deadline
+	case w.o.framed:
+		return w.answered.Add(postReplyWait)
+	}
+	return w.deadline.Add(stdinGrace)
+}
+
+// recorded tells the supervisor (framed workers only) that the records are
+// in the spool and the session state is saved: see recordsEnd.
+func (w *work) recorded() {
+	if w.o.framed && w.out != nil && !w.answered.IsZero() {
+		_, _ = w.out.Write([]byte(recordsEnd))
+	}
 }
 
 func armWatchdog(deadline time.Time) *time.Timer {
@@ -210,7 +255,7 @@ func (w *work) run(stdout io.Writer) int {
 		// excluded after it was recorded must not keep them for good.
 		// Both happen after the reply.
 		w.answer(stdout, nil)
-		w.bounded(func() int { w.saveExcludedNotes(); w.pruneSpools(); return exitOK })
+		w.bounded(func() int { w.saveExcludedNotes(); w.recorded(); w.pruneSpools(); return exitOK })
 		return exitOK
 	}
 
@@ -413,6 +458,16 @@ type evalResult struct {
 	stateErr bool // session state could not be saved
 	dets     []*event.Event
 	states   []savedState
+	// later, when set, is the state work left for after the answer: this
+	// hook's state could not be saved under the lock before it.
+	later *stateLater
+}
+
+// stateLater is what finishState needs to evaluate the events again on
+// top of the newest state after the answer.
+type stateLater struct {
+	set      *rules.Set
+	sessions []sessRef
 }
 
 type savedState struct {
@@ -467,6 +522,12 @@ func sessionsOf(evs []*event.Event) []sessRef {
 // only for the compare and the write, except in the last round, which
 // holds it from load to save so a hook of a busy session still makes
 // progress. Every wait for the lock is bounded (lockWait).
+//
+// Before the answer a state is saved only under the lock. When the lock
+// cannot be had in time, or a newer state leaves no time or round to
+// evaluate again, the answer stands and the save is left for after it
+// (finishState): dropping this hook's state, or writing it without the
+// lock over a parallel hook's, would lose a flag one of them set.
 func (w *work) evaluate(evs []*event.Event) (r evalResult) {
 	set, degraded, err := loadRuleSet(w.cfg, w.m.guard && !w.m.detect)
 	if err != nil || set == nil {
@@ -491,8 +552,6 @@ func (w *work) evaluate(evs []*event.Event) (r evalResult) {
 		}
 		switch c {
 		case stateSaved:
-		case stateUnlocked:
-			labelAll(evs, "hook_state", "unlocked")
 		case stateSaveFailed:
 			r.stateErr = true
 		case stateConflict:
@@ -500,9 +559,9 @@ func (w *work) evaluate(evs []*event.Event) (r evalResult) {
 			if !final && time.Until(w.deadline) >= minRetryBudget {
 				continue
 			}
-			// This result stands, but its state is not saved over the
-			// newer one: a later hook builds on that.
-			labelAll(evs, "hook_state", "conflict")
+			r.later = &stateLater{set: set, sessions: sessions}
+		case stateBusy:
+			r.later = &stateLater{set: set, sessions: sessions}
 		}
 		return r
 	}
@@ -516,7 +575,7 @@ func (w *work) round(set *rules.Set, degraded bool, evs []*event.Event, sessions
 	if w.spool != nil {
 		loaded = w.loadStates(sessions)
 	}
-	r, supDegraded := w.evalOnce(set, evs, sessions, loaded)
+	r, supDegraded := w.evalOnce(set, evs, sessions, loaded, w.deadline.Add(-replyMargin), true)
 	if degraded || supDegraded {
 		labelAll(evs, "hook_rules", "degraded")
 	}
@@ -524,6 +583,55 @@ func (w *work) round(set *rules.Set, degraded bool, evs []*event.Event, sessions
 		return r, stateSaved
 	}
 	return r, w.commitStates(sessions, loaded, r.states, lock)
+}
+
+// finishState saves, after the answer, the session state evaluate could
+// not save before it: the events are evaluated again on top of the newest
+// state, holding the state lock from load to save, so a flag set by this
+// hook or by a parallel one is kept. The answer and the records' other
+// labels are left as they are; only the new states are used. All of it
+// ends by `by`. When the lock cannot be had by then (it is held for that
+// long by a process that is not a hook of this session, or the machine is
+// starved), the state is saved without it, as before the change, and the
+// records say so (hook_state=unlocked); hook_state=conflict when even that
+// found a newer state each time.
+func (w *work) finishState(evs []*event.Event, r *evalResult, by time.Time) {
+	l := r.later
+	if l == nil || w.spool == nil {
+		return
+	}
+	r.later = nil
+	for attempt := 1; ; attempt++ {
+		unlock, ok := w.lockStatesFor(time.Until(by) - stateEvalReserve)
+		lock := lockNone
+		if ok {
+			lock = lockHeld
+		}
+		unlabelAll(evs, "hook_state")
+		loaded := w.loadStates(l.sessions)
+		x, _ := w.evalOnce(l.set, evs, l.sessions, loaded, by, false)
+		c := stateSaved
+		if len(x.states) > 0 {
+			c = w.commitStates(l.sessions, loaded, x.states, lock)
+		}
+		if unlock != nil {
+			unlock()
+		}
+		switch c {
+		case stateSaveFailed:
+			r.stateErr = true
+		case stateUnlocked:
+			labelAll(evs, "hook_state", "unlocked")
+		case stateConflict:
+			// Only a save made without the lock can come between a load
+			// and a save made under it.
+			if attempt < maxStateAttempts && time.Until(by) > 0 {
+				continue
+			}
+			labelAll(evs, "hook_state", "conflict")
+		}
+		return
+	}
 }
 
 func (w *work) loadStates(sessions []sessRef) map[string]loadedState {
@@ -535,11 +643,14 @@ func (w *work) loadStates(sessions []sessRef) map[string]loadedState {
 	return out
 }
 
-// evalOnce evaluates every event with a fresh engine seeded from loaded.
-func (w *work) evalOnce(set *rules.Set, evs []*event.Event, sessions []sessRef, loaded map[string]loadedState) (r evalResult, degraded bool) {
+// evalOnce evaluates every event with a fresh engine seeded from loaded,
+// within guard.deadline and by `until`. answer: the result is the answer,
+// so an evaluation that ran out of time is labelled on the events; after
+// the answer only the states are used and the labels are left alone.
+func (w *work) evalOnce(set *rules.Set, evs []*event.Event, sessions []sessRef, loaded map[string]loadedState, until time.Time, answer bool) (r evalResult, degraded bool) {
 	r.response = rules.ResponseNone
 	budget := w.cfg.Guard.Deadline.D()
-	if left := time.Until(w.deadline) - replyMargin; left < budget {
+	if left := time.Until(until); left < budget {
 		budget = left
 	}
 	if budget < time.Millisecond {
@@ -557,7 +668,9 @@ func (w *work) evalOnce(set *rules.Set, evs []*event.Event, sessions []sessRef, 
 		fault("eval")
 		if res.Timeout {
 			r.timeout = true
-			label(e, "guard_timeout", "1")
+			if answer {
+				label(e, "guard_timeout", "1")
+			}
 		}
 		if rank(res.Response) > rank(r.response) {
 			r.response, r.rule, r.reason = res.Response, res.Rule, res.Reason
@@ -579,6 +692,9 @@ const (
 	stateUnlocked
 	stateSaveFailed
 	stateConflict
+	// stateBusy: the lock could not be had in time and nobody saved since
+	// the load; nothing was written (finishState saves after the answer).
+	stateBusy
 )
 
 // lockMode is how commitStates treats the state lock.
@@ -588,12 +704,14 @@ const (
 	lockTry    lockMode = iota // take it for the compare and the write
 	lockHeld                   // the caller holds it
 	lockFailed                 // the caller could not get it in time
+	lockNone                   // write without it (finishState's last resort)
 )
 
 // commitStates saves states if the state files still hold what this hook
-// loaded. When the lock cannot be had in time (any process of the user can
-// hold it), the compare and the save run unlocked: the window for a lost
-// update is then small again, and the records say so.
+// loaded. Without the lock (it could not be had in time; any process of
+// the user can hold it) it only compares, and nothing is written, except
+// with lockNone: then the compare and the save run unlocked and a
+// parallel unlocked save can come between them.
 func (w *work) commitStates(sessions []sessRef, loaded map[string]loadedState, states []savedState, lock lockMode) stateCommit {
 	locked := lock == lockHeld
 	if lock == lockTry {
@@ -608,8 +726,17 @@ func (w *work) commitStates(sessions []sessRef, loaded map[string]loadedState, s
 			return stateConflict
 		}
 	}
+	if !locked && lock != lockNone {
+		return stateBusy
+	}
+	save := w.spool.SaveState
+	if locked {
+		// Under the state lock a prune scan leaves state files alone, so
+		// the save need not wait for appends to release the spool's lock.
+		save = w.spool.SaveStateHeld
+	}
 	for _, st := range states {
-		if w.spool.SaveState(st.agent, st.session, st.data) != nil {
+		if save(st.agent, st.session, st.data) != nil {
 			return stateSaveFailed
 		}
 	}
@@ -623,6 +750,12 @@ func (w *work) commitStates(sessions []sessRef, loaded map[string]loadedState, s
 // and never more than half the time left, so a lock held by a stuck or
 // hostile process delays the answer but cannot turn it into a timeout.
 func (w *work) lockStates() (func(), bool) {
+	return w.lockStatesFor(min(stateLockWait, (time.Until(w.deadline)-replyMargin)/2))
+}
+
+// lockStatesFor takes the session-state lock, waiting at most wait (a
+// wait of zero or less is one try).
+func (w *work) lockStatesFor(wait time.Duration) (func(), bool) {
 	if w.spoolDir == "" {
 		return nil, false
 	}
@@ -630,7 +763,7 @@ func (w *work) lockStates() (func(), bool) {
 	if os.MkdirAll(d, 0o700) != nil {
 		return nil, false
 	}
-	return tryLock(filepath.Join(d, stateLockName), max0(min(stateLockWait, (time.Until(w.deadline)-replyMargin)/2)))
+	return tryLock(filepath.Join(d, stateLockName), max0(wait))
 }
 
 func rank(resp string) int {
@@ -765,12 +898,22 @@ func (w *work) bounded(f func() int) int {
 // findings at or above rules.min_class and their context, the same floor
 // the daemon applies. Findings from plain guard mode are not spooled: the
 // daemon re-detects from the activity and would refuse detection records
-// from a user spool anyway. Session state was saved by evaluate. Last, it
-// prunes the spools no daemon prunes (pruneSpools).
+// from a user spool anyway. Session state was saved by evaluate, or is
+// saved here first when evaluate left it for after the answer
+// (finishState). Each record waits for the spool's lock until
+// recordsLockMargin before the worker is killed (killAt) and is then
+// written without it, unnumbered, into the stream's unlocked file
+// (spool.Writer.AppendBy): any process of the user can hold that lock, and
+// a record written so is kept, where one still waiting when the worker is
+// killed is lost. Then a framed worker tells its supervisor that nothing
+// was lost (recordsEnd). Last, it prunes the spools no daemon prunes
+// (pruneSpools).
 func (w *work) appendAll(evs []*event.Event, r evalResult) int {
 	if w.spool == nil {
 		return exitSpool
 	}
+	kill := w.killAt()
+	w.finishState(evs, &r, kill.Add(-recordsReserve))
 	// Only when one payload held records of several sessions and not all
 	// of them were excluded; otherwise run() has written the notes.
 	w.saveExcludedNotes()
@@ -778,8 +921,9 @@ func (w *work) appendAll(evs []*event.Event, r evalResult) int {
 	if r.stateErr {
 		code = exitSpool
 	}
+	until := kill.Add(-recordsLockMargin)
 	put := func(e *event.Event) {
-		if appendRecord(w.spool, e) != nil {
+		if appendRecord(w.spool, e, until) != nil {
 			code = exitSpool
 		}
 	}
@@ -814,6 +958,10 @@ func (w *work) appendAll(evs []*event.Event, r evalResult) int {
 			}
 		}
 	}
+	if code == exitOK {
+		w.recorded()
+	}
+	fault("recorded")
 	w.pruneSpools()
 	return code
 }

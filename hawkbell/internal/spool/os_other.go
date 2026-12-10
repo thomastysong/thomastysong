@@ -13,6 +13,7 @@ func freeBytes(dir string) (uint64, bool) { return 0, false }
 func lockDir(dir string) (func(), error)  { return func() {}, nil }
 
 func tryLockDir(dir string) (func(), bool) { return func() {}, true }
+func tryLockFile(p string) (func(), bool)  { return func() {}, true }
 
 // callerOwners and fileOwner: without ownership information nothing is
 // ever pruned.

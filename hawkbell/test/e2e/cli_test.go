@@ -513,8 +513,10 @@ func TestCLIEndToEnd(t *testing.T) {
 	// again, as the agent's next call would be, at most three times, and a
 	// call that leaves neither its record nor a hook health record fails
 	// the test. The curl call's first attempt is made while the test holds
-	// the spool's lock, which costs its worker the appends the same way, so
-	// that this path runs on every run and not only on a loaded machine.
+	// the spool's lock: the worker must then write its record unnumbered
+	// into the stream's -unlocked- file, not lose it, and no loss may be
+	// counted for it. Its finding in step 4 is made from that record, so
+	// the daemon's reading of unlocked files is checked end to end.
 	const curlStep = 2
 	if steps[curlStep]["tool_use_id"] != "toolu_e2e_curl" {
 		t.Fatal("the steps changed: curlStep must name the curl call")
@@ -543,7 +545,13 @@ func TestCLIEndToEnd(t *testing.T) {
 			}
 			if len(linesWith(segmentLines(t, spoolDir, "activity"), e.session)) > acts {
 				if i == curlStep && attempt == 1 {
-					t.Fatal("the curl call was recorded while the test held the spool's lock: the lost-call path was not exercised")
+					if len(linesWith(segmentLines(t, spoolDir, "activity-unlocked"), e.session, "toolu_e2e_curl")) == 0 {
+						t.Fatal("the curl call made while the test held the spool's lock was recorded, but not in the stream's -unlocked- file")
+					}
+					if len(hookErrorRecords(t, spoolDir)) > hookErrs {
+						t.Fatal("the curl call made while the test held the spool's lock was recorded and still counted as lost")
+					}
+					t.Log("the curl call made under the held spool lock was recorded in the -unlocked- file and not counted as lost")
 				}
 				break
 			}

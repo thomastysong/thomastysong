@@ -550,3 +550,63 @@ the same as one killed before. Before the change, `TestConcurrentHooks` failed
 16 of 20 times under 16 loops and two copies (39 to 47 of 48 records, no
 health record); after it, 80 of 80 runs under the loads above passed,
 every missing record counted.
+
+Later the same day the worker started writing its records with
+`spool.Writer.AppendBy` as well, waiting for the spool's lock only until
+50 ms before it is due to be killed and then writing them, unnumbered, to
+`<stream>-unlocked-<date>.ndjson`. After its last record it writes a
+second marker (`recordsEnd`); a worker killed after that marker lost
+nothing and is not counted. So a held or busy spool lock no longer loses
+a call's records, and `hook_worker_timeout` counts only calls whose
+records are really missing (`TestOnlyLostRecordsAreCounted`,
+`TestHeldSpoolLockKeepsEveryRecord`). The daemon's reader merges the lines
+of the unlocked files with the rest of each poll by time.
+
+## Parallel guard hooks of one session (2026-12-10, a rough check)
+
+Guard-mode session state is saved under `state/.hook-state.lock`. A hook
+that could not get that lock before its answer, or that found a newer
+state with no time left to evaluate again, used to save without the lock
+or not at all, and a parallel hook could drop the flag it set. Now it
+answers and evaluates again after its answer, holding the lock from load
+to save (`finishState`); a save under that lock no longer waits for the
+spool's lock, because a prune scan takes the state lock before it looks at
+state files (`spool.SaveStateHeld`).
+
+Load: 12 busy loops, each in a session of its own (`setsid`), on the 4
+vCPUs, `GOMAXPROCS=2`. Each round starts 16 supervised guard hooks of one
+session at once (real worker processes), one of them arming a flag, then
+checks that a later call sees it. The guard deadline was raised to 1 s:
+at the shipped 150 ms most of these calls time out on this load, and a call
+that times out never evaluates. A temporary test, not in the repository,
+run on the commit before this change ("base") and on this change, two runs
+of 20 rounds and three of 40 for each, interleaved:
+
+| build | rounds | flag lost | saves without the lock (`hook_state=unlocked`) |
+|---|---|---|---|
+| base | 160 | 3 | 45 of 2,560 calls |
+| this change | 160 | 1 | 4 of 2,560 calls |
+
+With the instrumented build, before the spool-lock change, the state lock
+was held for 0.2 ms at p50 but 43 ms at p90, 125 ms at p99 and 224 ms at
+most, and the save took up to 224 ms, nearly all of it waiting for the
+spool's lock while appends of other hooks held it. A hook still saves
+without the state lock when it cannot get it in the short time after its
+answer, and a parallel save can then overwrite its flag: the one loss in
+160 rounds above. A machine that busy is far past what the shipped
+150 ms deadline allows.
+
+Common case, no lock contention, measured with `tools/hooklatency` (-n 300,
+direct exec only, base and this change in the same rounds; the machine was
+busy, load average about 22). p50 / p90 / p99 in ms:
+
+| case | this change | base |
+|---|---|---|
+| observe, supervised | 10.01 / 15.55 / 19.82 | 10.48 / 16.51 / 20.78 |
+| guard, supervised | 17.92 / 25.59 / 34.41 | 17.64 / 24.86 / 32.05 |
+| detect-in-hook, supervised | 21.96 / 29.24 / 35.86 | 21.62 / 28.94 / 38.98 |
+
+The difference is within the noise of a busy machine: the change adds no
+cost that shows at this resolution. No run exited non-zero, every record
+was written, and no spool had a `hook_worker_timeout` record or an
+unlocked file.

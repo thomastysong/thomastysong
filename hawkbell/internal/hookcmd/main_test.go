@@ -65,7 +65,7 @@ func installFault(spec string) {
 	}
 	kind, stage, _ := strings.Cut(spec, "@")
 	if kind == "nospace" {
-		appendRecord = func(*spool.Writer, *event.Event) error { return spool.ErrNoSpace }
+		appendRecord = func(*spool.Writer, *event.Event, time.Time) error { return spool.ErrNoSpace }
 		return
 	}
 	if kind == "norender" {

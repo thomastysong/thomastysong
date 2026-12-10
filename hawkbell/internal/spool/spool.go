@@ -35,10 +35,13 @@
 // exclusive lock that also guards the per-stream sequence counter, so
 // concurrent hook processes never interleave and sequence numbers are
 // gapless in file order. The one exception is AppendBy, which the hook
-// supervisor uses for its health records: when another process holds the
-// lock past its time, the line goes, unnumbered, into a file of its own
-// (<stream>-unlocked-<YYYYMMDD>.ndjson), which the reader reads like the
-// others.
+// uses for every record it writes (the worker for the call's records, the
+// supervisor for its health records): when another process holds the lock
+// past its time, the line goes, unnumbered, into a file of its own
+// (<stream>-unlocked-<YYYYMMDD>.ndjson). The reader reads those files like
+// the others and merges their lines with the rest of a poll by time, so a
+// line is not delivered after records written later only because it went
+// to the other file.
 //
 // Retention: the daemon's reader deletes a fully read record file from a
 // system spool once its last write is older than retention.spool. The hook
@@ -164,9 +167,11 @@ const unlockedInfix = "-unlocked-"
 // <stream>-unlocked-<YYYYMMDD>.ndjson, and without a sequence number
 // (Seq 0): the counter needs the lock, and a line in a file of its own can
 // never interleave with or be numbered among the lines written under it.
-// The hook supervisor uses it for its health records, which are the only
-// count of a call whose records were lost, so they must not wait on the
-// lock that kept those records out.
+// The hook worker uses it for the call's records and the supervisor for
+// its health records: both must be written before a fixed time (the worker
+// is killed shortly after its answer, and a health record is the only
+// count of a call whose records were lost), so neither may wait on a lock
+// that another process can hold for ever.
 func (w *Writer) AppendBy(e *event.Event, until time.Time) error {
 	if e == nil {
 		return nil
@@ -320,6 +325,12 @@ func (w *Writer) LoadState(agentID, sessionID string) ([]byte, bool) {
 // Tests change it.
 var stateLockWait = 100 * time.Millisecond
 
+// StateLockName is the file in state/ that the hook holds from loading a
+// session's state to saving it. A MaybePrune scan leaves the state files
+// alone while another process holds it, which is what lets SaveStateHeld
+// do without the spool's lock.
+const StateLockName = ".hook-state.lock"
+
 // SaveState stores the guard-mode state for a session.
 //
 // The file is replaced under the spool's lock, the lock a MaybePrune scan
@@ -329,6 +340,19 @@ var stateLockWait = 100 * time.Millisecond
 // process held the lock that long) the file is replaced without it, and a
 // scan running at that moment can still delete it.
 func (w *Writer) SaveState(agentID, sessionID string, b []byte) error {
+	return w.saveState(agentID, sessionID, b, true)
+}
+
+// SaveStateHeld is SaveState for a caller that holds state/StateLockName.
+// A scan does not touch state files while that lock is held, so the save
+// does not wait for the spool's lock: hooks that append while others save
+// state would otherwise stretch how long the state lock is held, and a
+// hook that needs it after its answer has only a short time to get it.
+func (w *Writer) SaveStateHeld(agentID, sessionID string, b []byte) error {
+	return w.saveState(agentID, sessionID, b, false)
+}
+
+func (w *Writer) saveState(agentID, sessionID string, b []byte, spoolLock bool) error {
 	if len(b) > MaxState {
 		return fmt.Errorf("spool: state of %d bytes exceeds %d", len(b), MaxState)
 	}
@@ -336,8 +360,10 @@ func (w *Writer) SaveState(agentID, sessionID string, b []byte) error {
 	if err := os.MkdirAll(d, 0o700); err != nil {
 		return err
 	}
-	if unlock, ok := lockDirWait(w.dir, stateLockWait); ok {
-		defer unlock()
+	if spoolLock {
+		if unlock, ok := lockDirWait(w.dir, stateLockWait); ok {
+			defer unlock()
+		}
 	}
 	return writeFileAtomic(filepath.Join(d, stateName(agentID, sessionID)), b, 0o600)
 }

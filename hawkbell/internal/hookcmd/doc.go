@@ -68,11 +68,13 @@
 // otherwise. The worker writes its reply, then a fixed end marker, in one
 // write before it appends any record; the marker makes the decision final,
 // an empty one ("proceed") included, whatever becomes of the worker
-// afterwards. So a full disk, an unsafe spool directory or a spool lock
-// held by another process cost the records (and, with a full disk or an
-// unsafe spool directory, the health record too), never the answer: a
-// guard that decided "proceed" does not turn into a prompt, and a deny is
-// forwarded even when the worker is then killed at the deadline. Without
+// afterwards. So a full disk or an unsafe spool directory cost the records
+// (and the health record too), never the answer: a guard that decided
+// "proceed" does not turn into a prompt, and a deny is forwarded even when
+// the worker is then killed at the deadline. Once its records are written
+// and its session state saved, the worker writes a second marker
+// (recordsEnd), so the supervisor knows a worker killed after it lost
+// nothing. Without
 // the marker the supervisor forwards exactly one
 // complete JSON object of at most MaxReply bytes, or an empty reply after
 // a clean exit; in every other case (worker missing, killed, crashed, hung,
@@ -83,18 +85,24 @@
 //
 // The deadline is for the answer. Everything a hook does once its answer
 // is final shares one further wait of 250 ms (postReplyWait), because
-// spool.Append waits for the spool's lock without a timeout and any
-// process of the user can hold that lock (a stopped hook, or a model told
-// to run `flock .../spool/.lock sleep inf`):
+// any process of the user can hold the spool's lock (a stopped hook, or a
+// model told to run `flock .../spool/.lock sleep inf`):
 //
 //   - A worker that has written its end marker gets that long, counted
-//     from the marker, to append its records, prune and exit, and is then
-//     killed. It does not keep the rest of the deadline, so a held lock
-//     costs a call a quarter of a second, not the two seconds of the
+//     from the marker, to save a session state it could not save before
+//     the answer (see Modes), append its records, prune and exit, and is
+//     then killed. It does not keep the rest of the deadline, so a held
+//     lock costs a call a quarter of a second, not the two seconds of the
 //     observe deadline; and it is not cut off at a deadline that falls
 //     inside those 250 ms, so a guard answer given just in time still gets
 //     its record written (with a 150 ms deadline and many hooks at once
-//     that was most of the answered calls).
+//     that was most of the answered calls). Its records wait for the
+//     spool's lock until 50 ms before it would be killed and are then
+//     written without it (spool.Writer.AppendBy: one O_APPEND write each,
+//     unnumbered, into <stream>-unlocked-<date>.ndjson, which the daemon
+//     reads like the other spool files and merges back by record time),
+//     so a held lock costs the records their sequence numbers, not the
+//     records.
 //   - The supervisor touches the spool only after its reply is written.
 //     Its health.error records (Reason* constants) are appended then, in
 //     what is left of the wait: all of it when the worker never answered.
@@ -102,10 +110,13 @@
 //     (healthLockMargin) and are then written without it
 //     (spool.Writer.AppendBy: one O_APPEND write, unnumbered, into
 //     health-unlocked-<date>.ndjson, which the daemon reads like the other
-//     spool files). A worker that answered and was killed with its appends
-//     unfinished has used the whole wait and its records are lost; its
-//     health record (hook_worker_timeout) is the only count of that, so it
-//     is still written, without waiting for the lock. The supervisor waits
+//     spool files). A worker that answered and was killed before its
+//     second marker (a starved machine, a file system that does not
+//     answer) has used the whole wait and its records, or its session
+//     state, are lost; its health record (hook_worker_timeout) is the only
+//     count of that, so it is still written, without waiting for the lock.
+//     A worker killed after its second marker lost nothing and is not
+//     counted. The supervisor waits
 //     for a health record being written without the lock at most
 //     lateHealthWait (250 ms) past the end of the wait, or past the moment
 //     it found the wait spent.
@@ -116,7 +127,8 @@
 //     supervisor, once it has answered, starts the worker a second time
 //     with --record-only, side by side with its health append and inside
 //     the same wait. That worker loads no rule and decides nothing: it
-//     parses, applies privacy.exclude and appends, like observe mode. Its
+//     parses, applies privacy.exclude and appends, like observe mode
+//     (without the spool's lock too, 50 ms before the wait ends). Its
 //     records carry hook_recovered=1 and the configured hook_mode, and no
 //     guard_reply, guard_rule or decision: what the agent was told is the
 //     supervisor's answer, and the health record beside it says why. A
@@ -164,10 +176,23 @@
 //     loaded; otherwise the events are evaluated again on the newer state
 //     (at most four rounds, the last holding the lock from load to save).
 //     A flag one hook sets is never overwritten by a parallel hook's stale
-//     copy. Every wait for the lock is bounded; when it cannot be had the
-//     state is saved without it and the records carry hook_state=unlocked
-//     (hook_state=conflict when this hook's state was not saved over a
-//     newer one, hook_state=rejected for a state file the engine refused).
+//     copy. Before the answer a state is saved only under the lock. When
+//     the lock cannot be had in time (another hook holds it longer, on a
+//     loaded machine), or a newer state leaves no time or round to
+//     evaluate again, the answer stands and the save moves to after it:
+//     the events are evaluated again on the newest state, holding the lock
+//     from load to save, in the time the hook has after its answer, before
+//     its records (worker.go, finishState). So neither this hook's change
+//     nor a parallel one's is dropped. A save under the lock does not wait
+//     for the spool's lock (a prune scan takes the state lock before it
+//     looks at state files), so appends of other hooks do not stretch how
+//     long the lock is held. Only when the lock cannot be had in
+//     that time either (a process that is not a hook of the session holds
+//     it, or the machine is starved) is the state saved without it, and a
+//     parallel save made the same way can then overwrite it; the records
+//     carry hook_state=unlocked (hook_state=conflict when even that found a
+//     newer state every time and this hook's state was not saved,
+//     hook_state=rejected for a state file the engine refused).
 //
 //   - In-hook detection (sources.hooks.detect_in_hook, for daemonless,
 //     container and CI use): the full rule set is evaluated and its findings
@@ -359,11 +384,15 @@
 // A directory is scanned at most once an hour across all hook processes,
 // more often when retention.spool is shorter or the previous scan stopped
 // at its cap of 1,000 deletions (spool.MaybePrune). A scan holds the
-// spool's lock, and spool.SaveState replaces a session's state under the
-// same lock, so a scan does not delete state saved while it runs; the save
-// waits for that lock at most 100 ms before the reply and then saves
-// without it, and a scan running at that moment can still delete what it
-// saved (the session then starts from empty state). Nothing is pruned
+// spool's lock and, while it looks at state files, the session-state lock
+// too (without waiting; when another process holds it the state files are
+// left for a later scan). A session's state is saved under the state lock
+// (spool.SaveStateHeld), so a scan does not delete state saved while it
+// runs. A save that could not get the state lock in time
+// (hook_state=unlocked) uses spool.SaveState, which waits for the spool's
+// lock at most 100 ms and then saves without it; a scan running at that
+// moment can still delete what it saved (the session then starts from
+// empty state). Nothing is pruned
 // while the hook is switched off (kill switch, sources.hooks.enabled:
 // false; the hook then exits before it looks at a spool), or for an
 // account whose agents run no hook: their spools keep what they hold until
@@ -377,7 +406,9 @@
 //     timeouts as allow, so this matches the agent's behaviour).
 //   - Session state of a hook lives in the user's spool: code running as
 //     that user can clear its own flags (see the rules package), or hold
-//     the state lock so saves run unlocked (labelled, see Modes).
+//     the state lock so saves run unlocked (labelled, see Modes); a guard
+//     call then costs up to 100 ms more before its answer and 100 ms more
+//     after it, the bounded waits for that lock.
 //   - An agent that never closes stdin costs one stdin wait (half the hard
 //     deadline) per call. A complete JSON payload is judged normally; in
 //     guard mode a prefix that does not parse is answered "ask" on a gated
@@ -387,18 +418,19 @@
 //     shape depends on the event.
 //   - On Windows the worker is not tied to its supervisor by a job object;
 //     its own watchdog ends it at most one second after the hard deadline.
-//   - While another process holds the spool's lock, every call waits the
-//     250 ms after its answer and is not recorded, and a guard answer is
-//     itself up to 100 ms later (the state save waits that long for the
-//     same lock). Each such call is counted: its hook_worker_timeout health
-//     record is written without the lock.
+//   - While another process holds the spool's lock, every call waits
+//     200 ms after its answer, then writes its records without the lock,
+//     unnumbered, into the unlocked files. The records are kept; only
+//     their per-stream sequence numbers are missing. The daemon merges
+//     them back by record time within one poll; a record of a call read
+//     in an earlier poll than a call that came before it is still handed
+//     to the rules in read order.
 //   - On a loaded machine a worker can need more than the 250 ms after its
-//     answer to append its records (many hooks at once queue on the
-//     spool's lock, and a starved process waits for a CPU). It is then
-//     killed, its records are lost, and the call is counted as
-//     hook_worker_timeout. That counter is an upper bound, not an exact
-//     count of lost calls: a worker killed after its appends, while it
-//     pruned or exited, is counted too. A health record that is itself not
+//     answer to save a deferred session state and write its records (a
+//     starved process waits for a CPU). It is then killed, what it had not
+//     written is lost, and the call is counted as hook_worker_timeout. The
+//     count is exact: a worker killed after it wrote everything (its
+//     second marker) is not counted. A health record that is itself not
 //     written within lateHealthWait (250 ms) past the wait is lost with the
 //     hook process; see LATENCY.md for how often that was measured.
 //   - Codex runs no hook for text typed into a running process

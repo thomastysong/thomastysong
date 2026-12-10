@@ -42,7 +42,9 @@ const (
 	// lock was busy for longer than stateLockWait; this keeps the
 	// temporary file of such a save out of reach. It does not protect the
 	// state file such a save replaces: a scan that found the old file
-	// expired can delete the new one.
+	// expired can delete the new one. (A hook's own session state is
+	// saved with SaveStateHeld under the state lock, which a scan also
+	// takes, so that race needs SaveState's fallback.)
 	minPruneAge = time.Minute
 	// pruneMarker's modification time is when the directory was last
 	// scanned. The reader skips names that start with a dot.
@@ -189,7 +191,10 @@ type PruneResult struct {
 // the call returns at once and a later hook does the scan. So no file is
 // deleted while an append to it is in progress, nor a state file that
 // SaveState replaces during the scan (unless SaveState gave up waiting for
-// the lock, see stateLockWait).
+// the lock, see stateLockWait). State files are scanned only under the
+// state lock as well (StateLockName, taken without waiting; when another
+// process holds it they are left for a later scan), so a SaveStateHeld
+// during the scan is safe too.
 //
 // Safety: dir must stay the directory that was checked while it is
 // scanned (os.Root), and "state" must be a real directory inside it.
@@ -327,6 +332,14 @@ func prune(dir string, stateOnly bool, expire time.Duration, now time.Time) (Pru
 		return res, err
 	}
 	defer sr.Close()
+	// A hook saves a session's state under the state lock alone
+	// (SaveStateHeld), so while another process holds that lock the state
+	// files wait for a later scan.
+	unlock, ok := tryLockFile(filepath.Join(state, StateLockName))
+	if !ok {
+		return res, nil
+	}
+	defer unlock()
 	return res, sweep(sr, state, func(n string) bool {
 		return (strings.HasSuffix(n, ".json") && !strings.HasPrefix(n, ".")) || isTempFile(n)
 	})

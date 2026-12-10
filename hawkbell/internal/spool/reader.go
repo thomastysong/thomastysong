@@ -142,8 +142,13 @@ func (r *Reader) Commit() error {
 	return nil
 }
 
+// pollRoot reads one root's new lines, file by file in name order. Lines
+// written without the spool's lock (Writer.AppendBy) are in files of their
+// own, which sort after the stream's other files; they are merged back by
+// record time, so a call recorded that way is not handed to the rules
+// after the calls that followed it in the same poll.
 func (r *Reader) pollRoot(root Root, seen map[string]bool) ([]*event.Event, []Problem) {
-	var out []*event.Event
+	var out, unlocked []*event.Event
 	var probs []Problem
 	ents, err := os.ReadDir(root.Dir)
 	if err != nil {
@@ -163,7 +168,11 @@ func (r *Reader) pollRoot(root Root, seen map[string]bool) ([]*event.Event, []Pr
 			continue
 		}
 		evs, ps, done := r.readFile(path, root, b)
-		out = append(out, evs...)
+		if strings.Contains(name, unlockedInfix) {
+			unlocked = append(unlocked, evs...)
+		} else {
+			out = append(out, evs...)
+		}
 		probs = append(probs, ps...)
 		if done {
 			r.maybeRetire(path)
@@ -173,7 +182,31 @@ func (r *Reader) pollRoot(root Root, seen map[string]bool) ([]*event.Event, []Pr
 			break
 		}
 	}
-	return out, probs
+	return mergeByTime(out, unlocked), probs
+}
+
+// mergeByTime merges b into a by record time, keeping the order within
+// each (a stable merge: on equal times a's line comes first).
+func mergeByTime(a, b []*event.Event) []*event.Event {
+	if len(b) == 0 {
+		return a
+	}
+	if len(a) == 0 {
+		return b
+	}
+	out := make([]*event.Event, 0, len(a)+len(b))
+	i, j := 0, 0
+	for i < len(a) && j < len(b) {
+		if b[j].TS.Before(a[i].TS.Time) {
+			out = append(out, b[j])
+			j++
+		} else {
+			out = append(out, a[i])
+			i++
+		}
+	}
+	out = append(out, a[i:]...)
+	return append(out, b[j:]...)
 }
 
 // readFile reads new complete lines. done reports that the file was read to

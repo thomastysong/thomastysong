@@ -69,7 +69,14 @@ func lockDir(dir string) (func(), error) {
 // tryLockDir takes the lock lockDir takes, without waiting: ok is false
 // when another process holds it.
 func tryLockDir(dir string) (unlock func(), ok bool) {
-	f, err := os.OpenFile(filepath.Join(dir, ".lock"), os.O_RDWR|os.O_CREATE, 0o600)
+	return tryLockFile(filepath.Join(dir, ".lock"))
+}
+
+// tryLockFile takes an exclusive lock on p (its first byte, the range the
+// hook's state lock uses), without waiting: ok is false when another
+// process holds it or p cannot be opened.
+func tryLockFile(p string) (unlock func(), ok bool) {
+	f, err := os.OpenFile(p, os.O_RDWR|os.O_CREATE, 0o600)
 	if err != nil {
 		return nil, false
 	}

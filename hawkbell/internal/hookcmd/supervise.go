@@ -62,13 +62,14 @@ func supervise(stdin io.Reader, stdout io.Writer, o opts, env Env) int {
 		return s.fallback(stdout)
 	}
 	argv := workerArgs(o, cfgPath, env.PPID, t0, deadline, in)
-	res := runChild(exe, argv, workerEnviron(in), in.b, MaxReply+len(replyEnd), deadline, postReplyWait)
+	res := runChild(exe, argv, workerEnviron(in), in.b, MaxReply+len(replyEnd)+len(recordsEnd), deadline, postReplyWait)
 	if res.startErr != nil {
 		s.note(ReasonWorkerStart, "worker could not be started")
 		return s.fallback(stdout)
 	}
 	clean := res.exited && res.code == exitOK
-	out, final := unframe(res.stdout)
+	framed, recorded := unrecord(res.stdout)
+	out, final := unframe(framed)
 	if final && !res.finalAt.IsZero() {
 		// The worker has had part of the time after the reply already.
 		s.until = res.finalAt.Add(postReplyWait)
@@ -94,6 +95,9 @@ func supervise(stdin io.Reader, stdout io.Writer, o opts, env Env) int {
 		after = " after its reply"
 	}
 	switch {
+	case res.afterReply && recorded:
+		// Killed while it pruned or exited: its records and state were
+		// written, so nothing was lost and nothing is counted.
 	case res.afterReply:
 		s.note(ReasonWorkerTimeout, "worker killed "+strconv.FormatInt(postReplyWait.Milliseconds(), 10)+"ms after its reply")
 	case res.timedOut:
@@ -117,6 +121,17 @@ func supervise(stdin io.Reader, stdout io.Writer, o opts, env Env) int {
 		_, _ = stdout.Write(reply)
 	}
 	return 0
+}
+
+// unrecord strips recordsEnd from the end of a framed worker's output when
+// it follows the reply's end marker: recorded reports that the worker's
+// records and session state were written. Anything else is returned
+// unchanged.
+func unrecord(b []byte) (out []byte, recorded bool) {
+	if bytes.HasSuffix(b, []byte(replyEnd+recordsEnd)) {
+		return b[:len(b)-len(recordsEnd)], true
+	}
+	return b, false
 }
 
 // unframe splits a framed worker reply. final reports that the output
@@ -238,10 +253,11 @@ func (s *supervisor) note(reason, detail string) {
 // is left of it when a worker's final reply started the clock earlier.
 // The health records wait for the spool's lock until healthLockMargin
 // before the wait ends and are then written without it. A worker that
-// answered and was then killed because it could not finish its appends in
-// that time has used all of it: its records are lost, so its health
-// record, the only count of that, is still written, without waiting for
-// the lock, and nothing else is started. Past the end of the wait (or the
+// answered and was then killed before its records marker (it could not
+// finish its appends in that time) has used all of it: its records are
+// lost, so its health record, the only count of that, is still written,
+// without waiting for the lock, and nothing else is started. One killed
+// after the marker (while pruning) lost nothing and is not counted. Past the end of the wait (or the
 // moment it was found spent) the supervisor waits lateHealthWait at most
 // for a health record still being written. A slow or blocked spool
 // therefore delays only the exit, by bounded amounts, and never what the

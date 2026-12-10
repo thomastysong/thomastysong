@@ -5,6 +5,7 @@ package hookcmd
 import (
 	"bytes"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -35,10 +36,10 @@ func runHeld(t *testing.T, s *sandbox, agent string, payload []byte, fault strin
 	return r
 }
 
-// A spool lock held by another process costs the records, as documented,
-// but must not cost the agent the rest of the deadline on every call: the
-// answer is final within milliseconds, and what the hook does afterwards
-// has one short bound of its own.
+// A spool lock held by another process must not cost the agent the rest
+// of the deadline on every call, nor the call's records: the answer is
+// final within milliseconds, what the hook does afterwards has one short
+// bound of its own, and the records are written without the lock.
 func TestHeldSpoolLockCostsOneShortWait(t *testing.T) {
 	saved := observeDeadline
 	observeDeadline = ObserveDeadline // the shipped 2 s, not the tests' short one
@@ -63,17 +64,16 @@ func TestHeldSpoolLockCostsOneShortWait(t *testing.T) {
 			if limit := c.deadline / 2 * raceSlowdown; r.dur > limit {
 				t.Fatalf("took %v with the spool lock held, want under %v (deadline %v)", r.dur, limit, c.deadline)
 			}
-			// The call's records cannot be written while the lock is held,
-			// and nothing is left waiting to be written once it is free.
-			// The loss is counted: the supervisor's health record is
-			// written without the lock.
+			// The call's record is written without the lock, unnumbered,
+			// in the file for such lines, and nothing is lost, so nothing
+			// is counted.
 			l := s.lines(t)
-			if len(l) != 1 || l[0].ev.Kind != event.KindHealth || l[0].ev.Health == nil || l[0].ev.Health.Reason != ReasonWorkerTimeout {
+			if len(l) != 1 || l[0].ev.Kind != event.KindActivity || l[0].ev.Seq != 0 || !strings.HasPrefix(l[0].file, "activity-unlocked-") {
 				var got []string
 				for _, x := range l {
-					got = append(got, string(x.ev.Kind))
+					got = append(got, x.file+":"+string(x.ev.Kind))
 				}
-				t.Fatalf("spool lines %v under a held lock, want one %s health record", got, ReasonWorkerTimeout)
+				t.Fatalf("spool lines %v under a held lock, want the call's activity record written without the lock", got)
 			}
 		})
 	}
@@ -108,8 +108,11 @@ func TestGuardTimeoutWithHeldSpoolLock(t *testing.T) {
 			if limit := (time.Second + postReplyWait + 600*time.Millisecond) * raceSlowdown; r.dur > limit {
 				t.Fatalf("took %v, want under %v", r.dur, limit)
 			}
-			if acts := s.ofKind(t, event.KindActivity); len(acts) != 0 {
-				t.Fatalf("%d activity records written under a held lock", len(acts))
+			// The second worker records the call without running a rule,
+			// without the lock, when it gets to it inside its short wait.
+			acts := s.ofKind(t, event.KindActivity)
+			if len(acts) > 1 || (len(acts) == 1 && acts[0].Labels["hook_recovered"] != "1") {
+				t.Fatalf("%d activity records under a held lock (labels %v), want at most the second worker's", len(acts), acts[0].Labels)
 			}
 		})
 	}

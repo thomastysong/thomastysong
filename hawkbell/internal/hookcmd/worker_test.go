@@ -16,6 +16,7 @@ import (
 	"github.com/thomastysong/thomastysong/hawkbell/internal/event"
 	"github.com/thomastysong/thomastysong/hawkbell/internal/platform"
 	"github.com/thomastysong/thomastysong/hawkbell/internal/rules"
+	"github.com/thomastysong/thomastysong/hawkbell/internal/spool"
 )
 
 // countRuleLoads swaps loadRuleSet for a counting wrapper.
@@ -582,18 +583,31 @@ func TestOversizeAnomalyDescribesWholePayload(t *testing.T) {
 }
 
 // A supervised (framed) worker ends every reply, even an empty one, with
-// replyEnd; a worker run directly writes the bare reply.
+// replyEnd, and follows it with recordsEnd once its records are written; a
+// worker run directly writes the bare reply.
 func TestFramedWorkerReply(t *testing.T) {
 	s := newSandbox(t, cfgGuard)
 	d := dialects[0]
 	r := s.worker(t, OSEnv(), d.agent, d.payload("ls -la"), "--framed")
-	if string(r.stdout) != replyEnd {
+	if string(r.stdout) != replyEnd+recordsEnd {
 		t.Fatalf("framed empty reply %q", r.stdout)
 	}
 	r = s.worker(t, OSEnv(), d.agent, d.payload("hawkbell-test-block now"), "--framed")
-	reply, final := unframe(r.stdout)
-	if !final || !replyCarries(reply, "deny") {
+	out, recorded := unrecord(r.stdout)
+	reply, final := unframe(out)
+	if !recorded || !final || !replyCarries(reply, "deny") {
 		t.Fatalf("framed deny %q", r.stdout)
+	}
+	// Records that could not be written: no recordsEnd.
+	saved := appendRecord
+	appendRecord = func(*spool.Writer, *event.Event, time.Time) error { return spool.ErrNoSpace }
+	r = s.worker(t, OSEnv(), d.agent, d.payload("ls -la"), "--framed")
+	appendRecord = saved
+	if string(r.stdout) != replyEnd {
+		t.Fatalf("framed reply of a worker whose append failed %q", r.stdout)
+	}
+	if b, recorded := unrecord([]byte(`{"a":1}` + recordsEnd)); recorded || string(b) != `{"a":1}`+recordsEnd {
+		t.Fatal("the end of the records counts only after the reply's end marker")
 	}
 	r = s.worker(t, OSEnv(), d.agent, d.payload("hawkbell-test-block now"))
 	if _, final := unframe(r.stdout); final || !replyCarries(r.stdout, "deny") {

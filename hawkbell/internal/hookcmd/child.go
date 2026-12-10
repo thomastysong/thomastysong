@@ -12,8 +12,10 @@ import (
 )
 
 // postReplyWait is how long a hook goes on once its answer is final. It is
-// one budget for everything that comes after the answer: the worker's own
-// appends and pruning (counted from its end marker), then the supervisor's
+// one budget for everything that comes after the answer: the worker's
+// deferred state save, its own appends (it writes a second marker,
+// recordsEnd, once they are all written) and pruning (counted from its end
+// marker), then the supervisor's
 // health records and the worker it starts to record a call whose first
 // worker died (a health record still being written without the spool's
 // lock gets lateHealthWait more: it is the only count of a lost call).
@@ -134,7 +136,8 @@ func runChild(exe string, argv, env []string, payload []byte, capOut int, deadli
 			if n > 0 && len(buf) <= capOut {
 				buf = append(buf, chunk[:min(n, capOut+1-len(buf))]...)
 			}
-			if n > 0 && d.finalAt.IsZero() && bytes.HasSuffix(buf, []byte(replyEnd)) {
+			// The end of the records can arrive in the same read.
+			if n > 0 && d.finalAt.IsZero() && (bytes.HasSuffix(buf, []byte(replyEnd)) || bytes.HasSuffix(buf, []byte(replyEnd+recordsEnd))) {
 				d.finalAt = time.Now()
 				if finalCh != nil {
 					close(finalCh)

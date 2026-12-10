@@ -230,8 +230,8 @@ func TestATCTierRemovesExtensionCopy(t *testing.T) {
 		t.Fatal("install-hawkbell.ps1: no tier-2 branch")
 	}
 	for _, w := range []string{
-		`Move-Item -Force -ErrorAction SilentlyContinue -Path $Ext -Destination "$Ext.old"`,
-		`Remove-Item -Force -ErrorAction SilentlyContinue -Path "$Ext.old"`,
+		`Move-Item -Force -ErrorAction SilentlyContinue -Path $Ext -Destination $Old`,
+		`Remove-Item -Force -ErrorAction SilentlyContinue -Path "$Ext.old*"`,
 		`Where-Object { $_ -ne $Ext }`,
 	} {
 		if !strings.Contains(atc, w) {
@@ -240,7 +240,8 @@ func TestATCTierRemovesExtensionCopy(t *testing.T) {
 	}
 	// osquery runs the renamed copy until the detached restart, so the
 	// same-run Remove-Item fails while the copy is loaded: the restart
-	// command deletes the .old after Restart-Service.
+	// command deletes the renamed copies (.old, or .old<guid> when an
+	// earlier .old was still loaded) after Restart-Service.
 	var cmd string
 	for _, l := range strings.Split(ps[j:], "\n") {
 		if strings.HasPrefix(strings.TrimSpace(l), "$cmd = ") {
@@ -249,7 +250,7 @@ func TestATCTierRemovesExtensionCopy(t *testing.T) {
 		}
 	}
 	r := strings.Index(cmd, "Restart-Service")
-	d := strings.Index(cmd, `Remove-Item -Force -ErrorAction SilentlyContinue -Path '$Ext.old'`)
+	d := strings.Index(cmd, `Remove-Item -Force -ErrorAction SilentlyContinue -Path '$Ext.old*'`)
 	if r < 0 || d < r {
 		t.Errorf("install-hawkbell.ps1: the detached restart does not delete $Ext.old after Restart-Service: %q", cmd)
 	}

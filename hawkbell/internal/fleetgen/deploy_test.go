@@ -154,7 +154,7 @@ func TestInstallScriptsVerifyHash(t *testing.T) {
 	if !strings.Contains(ps, "Get-FileHash -Algorithm SHA256 -Path $tmp") || !strings.Contains(ps, "SHA-256 mismatch") {
 		t.Error("install-hawkbell.ps1 does not verify the download")
 	}
-	if strings.Index(ps, "SHA-256 mismatch") > strings.Index(ps, "Copy-Item -Force -Path $tmp -Destination $Exe") {
+	if strings.Index(ps, "SHA-256 mismatch") > strings.Index(ps, `Copy-Item -Force -Path $tmp -Destination "$Exe.new"`) {
 		t.Error("install-hawkbell.ps1 installs before verifying the hash")
 	}
 }

@@ -22,29 +22,52 @@ if (Test-Path $Exe) {
 
 # sc.exe reports failure only through its exit code. No 2>&1: under
 # 'Stop', Windows PowerShell 5.1 turns redirected stderr into an error.
+# What cannot be removed is collected in $left and fails the script at the
+# end, after everything else was done, so that a second run can finish.
+$left = @()
 if (Get-Service -Name $Name -ErrorAction SilentlyContinue) {
   Stop-Service -Name $Name -Force -ErrorAction SilentlyContinue
+  if ((Get-Service -Name $Name).Status -ne 'Stopped') { $left += "the $Name service (it did not stop and runs until the host restarts)" }
   $out = & sc.exe delete $Name | Out-String
   if ($LASTEXITCODE -ne 0) { throw "sc.exe delete $Name failed with exit code $LASTEXITCODE. $out" }
 }
 
 $restart = $false
+# osquery's autoload file is shared: other lines keep their bytes (read and
+# written one byte per character); a UTF-16 file, which osquery cannot read,
+# is decoded first.
+$L1 = [Text.Encoding]::GetEncoding(28591)
 if (Test-Path $Load) {
-  $lines = @(Get-Content -Path $Load | Where-Object { $_ -ne '' })
+  $b = [IO.File]::ReadAllBytes($Load)
+  $t = if ($b.Length -gt 1 -and $b[0] + $b[1] -eq 509) { [IO.File]::ReadAllText($Load) } else { $L1.GetString($b) -replace '^\xEF\xBB\xBF' }
+  $lines = @($t -split "`r?`n" | Where-Object { $_ -ne '' })
   if ($lines -contains $Ext) {
-    Set-Content -Path $Load -Value @($lines | Where-Object { $_ -ne $Ext }) -Encoding ASCII
+    [IO.File]::WriteAllLines($Load, [string[]]@($lines | Where-Object { $_ -ne $Ext }), $L1)
     $restart = $true
   }
 }
+$purge = $env:HAWKBELL_PURGE -eq '1'
 if ($restart) {
-  # osquery holds the extension until it restarts; do it detached so this
-  # script reports first.
+  # osquery holds the extension (and, through it, state.db) until it
+  # restarts; do it detached so this script reports first. The files go
+  # after the restart, where this script cannot check them.
   $osq = if (Get-Service -Name 'Fleet osquery' -ErrorAction SilentlyContinue) { 'Fleet osquery' } else { 'osqueryd' }
-  $cmd = "Start-Sleep -Seconds 10; Restart-Service -Name '$osq' -Force; Start-Sleep -Seconds 5; Remove-Item -Force -Recurse -ErrorAction SilentlyContinue -Path '$Dir'"
+  $rm = "'$Dir'"; if ($purge) { $rm += ", '$Data'" }
+  $cmd = "Start-Sleep -Seconds 10; Restart-Service -Name '$osq' -Force; Start-Sleep -Seconds 5; Remove-Item -Force -Recurse -ErrorAction SilentlyContinue -Path $rm"
   Start-Process -FilePath powershell.exe -WindowStyle Hidden -ArgumentList @('-NoProfile', '-Command', $cmd)
   Write-Output "osquery ($osq) restarts in 10 s"
 } else {
-  Remove-Item -Force -Recurse -ErrorAction SilentlyContinue -Path $Dir
+  # A hook call that still runs the binary holds it for a moment.
+  foreach ($i in 1..3) {
+    Remove-Item -Force -Recurse -ErrorAction SilentlyContinue -Path $Dir
+    if (-not (Test-Path $Dir)) { break }
+    Start-Sleep -Seconds 1
+  }
+  if (Test-Path $Dir) { $left += $Dir }
 }
-if ($env:HAWKBELL_PURGE -eq '1') { Remove-Item -Force -Recurse -ErrorAction SilentlyContinue -Path $Data }
-Write-Output 'hawkbell removed'
+if ($purge) {
+  Remove-Item -Force -Recurse -ErrorAction SilentlyContinue -Path $Data
+  if (-not $restart -and (Test-Path $Data)) { $left += $Data }
+}
+if ($left) { throw "hawkbell is not fully removed; still there: $($left -join ', '). Run this script again." }
+if ($restart) { Write-Output "hawkbell unregistered; $rm go after the osquery restart" } else { Write-Output 'hawkbell removed' }

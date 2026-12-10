@@ -17,22 +17,33 @@ if ((Test-Path $OrbitLoad) -and (Get-Item -Force $OrbitLoad).Length -gt 0) {
   throw "orbit loads osquery extensions from $OrbitLoad (Fleet's extensions agent option), so osquery ignores $Load. Deliver hawkbell through that agent option, or deploy tier 2 (ATC) without this script."
 }
 $restart = $false
-Remove-Item -Force -ErrorAction SilentlyContinue -Path "$Ext.old"
+# A running copy can be renamed, not overwritten or deleted. An earlier .old
+# that osquery still runs (its restart never happened) keeps its name.
+Remove-Item -Force -ErrorAction SilentlyContinue -Path "$Ext.old*"
+$Old = "$Ext.old"; if (Test-Path $Old) { $Old += [guid]::NewGuid().ToString('N') }
 if (-not (Test-Path $Ext) -or (Get-FileHash $Exe).Hash -ne (Get-FileHash $Ext).Hash) {
-  if (Test-Path $Ext) { Move-Item -Force -Path $Ext -Destination "$Ext.old" }
+  if (Test-Path $Ext) { Move-Item -Force -Path $Ext -Destination $Old }
   Copy-Item -Force -Path $Exe -Destination $Ext
   $restart = $true
 }
 $lines = @()
-if (Test-Path $Load) { $lines = @(Get-Content -Path $Load | Where-Object { $_ -ne '' }) }
+# osquery's autoload file is shared: other lines keep their bytes (read and
+# written one byte per character); a UTF-16 file, which osquery cannot read,
+# is decoded first.
+$L1 = [Text.Encoding]::GetEncoding(28591)
+if (Test-Path $Load) {
+  $b = [IO.File]::ReadAllBytes($Load)
+  $t = if ($b.Length -gt 1 -and $b[0] + $b[1] -eq 509) { [IO.File]::ReadAllText($Load) } else { $L1.GetString($b) -replace '^\xEF\xBB\xBF' }
+  $lines = @($t -split "`r?`n" | Where-Object { $_ -ne '' })
+}
 if ($lines -notcontains $Ext) {
   New-Item -ItemType Directory -Force -Path (Split-Path $Load) | Out-Null
-  Set-Content -Path $Load -Value (@($lines) + $Ext) -Encoding ASCII
+  [IO.File]::WriteAllLines($Load, [string[]](@($lines) + $Ext), $L1)
   $restart = $true
 }
 if ($restart) {
   $osq = if (Get-Service -Name 'Fleet osquery' -ErrorAction SilentlyContinue) { 'Fleet osquery' } else { 'osqueryd' }
-  $cmd = "Start-Sleep -Seconds 10; Restart-Service -Name '$osq' -Force"
+  $cmd = "Start-Sleep -Seconds 10; Restart-Service -Name '$osq' -Force; Start-Sleep -Seconds 5; Remove-Item -Force -ErrorAction SilentlyContinue -Path '$Ext.old*'"
   Start-Process -FilePath powershell.exe -WindowStyle Hidden -ArgumentList @('-NoProfile', '-Command', $cmd)
   Write-Output "osquery ($osq) restarts in 10 s to load $Ext"
 }

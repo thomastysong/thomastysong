@@ -39,6 +39,12 @@
     - before uninstall: `hawkbell.exe hooks uninstall` (scope managed); the
       osquery extension registration is removed by Fleet's uninstall script
       (deploy/fleet/scripts/uninstall-hawkbell.ps1) or by hand.
+  Not done here, unlike the scripts: they move a %ProgramData%\hawkbell,
+  hawkbell.yaml or kill switch file that neither SYSTEM nor Administrators
+  owns aside before using it (a standard user can create that directory
+  before the first install and keep the right to change its ACL). This
+  sketch adopts such a directory as it finds it; it needs a custom action
+  that does the same check before the files are laid down.
   The binary is unsigned: sign hawkbell.exe and the .msi with your
   Authenticode certificate before distributing.
 -->

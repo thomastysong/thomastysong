@@ -42,7 +42,7 @@ type ReaderOptions struct {
 
 // Problem is something the reader refused or noticed.
 type Problem struct {
-	Kind   string // forged_kind | hook_error | owner_mismatch | symlink_refused | not_regular | oversize_line | rate_limited | malformed | truncated
+	Kind   string // forged_kind | forged_source | hook_error | owner_mismatch | symlink_refused | not_regular | oversize_line | rate_limited | malformed | truncated
 	Path   string
 	Detail string
 }
@@ -246,7 +246,8 @@ func (r *Reader) readFile(path string, root Root, b *bucket) ([]*event.Event, []
 				ev, p := decode(line, root, path)
 				if p != nil {
 					probs = append(probs, *p)
-				} else if ev != nil {
+				}
+				if ev != nil {
 					out = append(out, ev)
 				}
 			}
@@ -271,7 +272,7 @@ func (r *Reader) readFile(path string, root Root, b *bucket) ([]*event.Event, []
 }
 
 // decode turns one line into an activity event with identity taken from
-// the file, or a Problem.
+// the file, or a Problem; or both, for a line read with a claim overruled.
 func decode(line []byte, root Root, path string) (*event.Event, *Problem) {
 	var rec record
 	if err := json.Unmarshal(line, &rec); err != nil || rec.Event == nil {
@@ -294,13 +295,20 @@ func decode(line []byte, root Root, path string) (*event.Event, *Problem) {
 	e.Integrity = event.IntegrityUser
 	e.Writer = "hook-" + root.UID
 	e.Detection, e.Health, e.Asset, e.Check, e.Summary = nil, nil, nil, nil, nil
-	if e.Source == "" {
-		e.Source = event.SourceHook
+	// Only the hook writes into a user spool, so a line is a hook record
+	// whatever source it states: a stated session-log or telemetry source
+	// would make it wait for a hook twin and count as a second surface of
+	// the session, and a process source would claim what root observed.
+	// The line is read as a hook record and the claim counted.
+	var prob *Problem
+	if e.Source != "" && e.Source != event.SourceHook {
+		prob = &Problem{Kind: "forged_source", Path: path, Detail: "source " + clipStr(string(e.Source), 32) + " is not accepted from a user spool; read as hook"}
 	}
+	e.Source = event.SourceHook
 	if c := rec.Content; c != nil {
 		e.Content = &event.Content{PromptText: c.PromptText, ToolInput: c.ToolInput, ToolOutput: c.ToolOutput, FileContent: c.FileContent}
 	}
-	return e, nil
+	return e, prob
 }
 
 // hookErrorReason recognises a hook supervisor health.error record and

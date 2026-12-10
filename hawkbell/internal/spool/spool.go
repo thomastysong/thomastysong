@@ -21,6 +21,10 @@
 //     by that user, up to the per-uid rate; they are a hint, never evidence;
 //   - user, host, integrity and writer are overwritten from the file owner
 //     and the local host; a user cannot attribute activity to someone else;
+//   - the source is always hook: only the hook writes into a spool, so a
+//     line that states another source (a session log, telemetry, the
+//     process monitor) is read as a hook record and counted as
+//     forged_source, and cannot pass for a second surface of a session;
 //   - files are opened without following symlinks, non-blocking, and checked
 //     on the open descriptor to be regular files owned by the expected uid,
 //     so a planted link or FIFO can neither exfiltrate a root-only file nor

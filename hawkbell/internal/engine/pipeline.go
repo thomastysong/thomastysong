@@ -68,8 +68,9 @@ type Pipeline struct {
 	rulesHash string
 	bundleVer string
 
-	sessions   map[string]*list.Element // of *session, LRU by wall time
-	lru        *list.List
+	sessions   map[string]*list.Element // of *session, in its account's list
+	accts      map[string]*list.List    // account -> its sessions, most recently used first; sessionSeq orders use across them (session.go)
+	sessionSeq uint64
 	excluded   map[string][]string // session key -> tags of the rules that excluded it
 	exclMem    *excludedMemory     // excluded sessions across restarts (excluded.go)
 	exclRules  []exclRule          // the configured exclusion rules, one by one
@@ -193,7 +194,7 @@ func New(o Options) (*Pipeline, error) {
 		disabled:    o.Disabled,
 		bundleVer:   o.BundleVersion,
 		sessions:    map[string]*list.Element{},
-		lru:         list.New(),
+		accts:       map[string]*list.List{},
 		excluded:    map[string][]string{},
 		corr:        newCorrelator(),
 		cov:         map[covKey]*covEntry{},

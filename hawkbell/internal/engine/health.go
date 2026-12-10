@@ -24,6 +24,7 @@ type counters struct {
 	stateApplied, stateErrors, baselineErrors                    uint64
 	bypassFindings, bypassSignals, ruleTimeouts, flowScrubbed    uint64
 	panics, errors                                               uint64
+	sessEvictedAcct, sessEvictedFull                             uint64
 	otelAttributed, otelUnattributed, otelAmbiguous, otelPending uint64
 	otelUnmatched, otelPeerMismatch                              uint64
 	covUnknownAgent, untrustedProcess, unknownVocab              uint64
@@ -161,6 +162,8 @@ func (p *Pipeline) totals() map[string]uint64 {
 		"engine.panics":                      c.panics,
 		"engine.rule_timeouts":               c.ruleTimeouts,
 		"engine.sessions":                    uint64(len(p.sessions)),
+		"engine.sessions_evicted.account":    c.sessEvictedAcct,
+		"engine.sessions_evicted.full":       c.sessEvictedFull,
 		"engine.held":                        uint64(len(p.corr.held)),
 	}
 	if p.eng != nil {

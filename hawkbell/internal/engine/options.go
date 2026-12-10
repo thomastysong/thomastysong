@@ -87,6 +87,11 @@ const (
 	localSuffix        = ".local"
 )
 
+// maxSessionsPerAccount bounds one account's live sessions (and those of
+// the records that name no account, together), so that an account opening
+// sessions ends its own oldest, not another account's (session.go).
+const maxSessionsPerAccount = maxSessions / 4
+
 // Options configures a Pipeline. Fields marked additive are not part of the
 // API in design/BUILD-C.md section C2; the daemon may leave them zero.
 type Options struct {

@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"container/list"
 	"slices"
 	"sort"
 	"strconv"
@@ -9,6 +10,7 @@ import (
 
 	"github.com/thomastysong/thomastysong/hawkbell/internal/classify"
 	"github.com/thomastysong/thomastysong/hawkbell/internal/event"
+	"github.com/thomastysong/thomastysong/hawkbell/internal/rules"
 )
 
 // Per-session bookkeeping: the summary accumulators (C2 item 10), the
@@ -34,6 +36,8 @@ const (
 type session struct {
 	key     string
 	attrKey string // host, agent and session id, for OTel attribution
+	acct    string // the account it is kept under (rules.AccountKey)
+	used    uint64 // Pipeline.sessionSeq when it was last used
 	host    *event.Host
 	user    *event.User
 	agent   *event.Agent
@@ -189,19 +193,45 @@ func newSession(ev *event.Event, key string, now time.Time) *session {
 
 // sessionFor returns the live session of ev, creating it (and synthesizing
 // its start) on first sight.
+//
+// Live sessions are kept per account, least recently used out first. An
+// account holds at most maxSessionsPerAccount and ends its own oldest past
+// that; when all accounts together reach maxSessions, the account that
+// holds the most ends its oldest. So an account that opens sessions by the
+// thousand, or anyone posting telemetry that names no account, never ends
+// the session of an account that holds fewer: that session's correlation
+// and its summary go on. The rules engine bounds its session state the
+// same way (internal/rules, sessions).
 func (p *Pipeline) sessionFor(ev *event.Event, key string, now time.Time) *session {
 	if el, ok := p.sessions[key]; ok {
-		p.lru.MoveToFront(el)
-		return el.Value.(*session)
+		s := el.Value.(*session)
+		p.sessionSeq++
+		s.used = p.sessionSeq
+		p.accts[s.acct].MoveToFront(el)
+		return s
 	}
 	s := newSession(ev, key, now)
-	p.sessions[key] = p.lru.PushFront(s)
+	s.acct = rules.AccountKey(ev)
+	l := p.accts[s.acct]
+	if l == nil {
+		l = list.New()
+		p.accts[s.acct] = l
+	}
+	p.sessionSeq++
+	s.used = p.sessionSeq
+	p.sessions[key] = l.PushFront(s)
 	p.indexSession(s)
+	if l.Len() > maxSessionsPerAccount {
+		p.evictSession(l.Back().Value.(*session), now)
+		p.ctr.sessEvictedAcct++
+	}
 	for len(p.sessions) > maxSessions {
-		el := p.lru.Back()
-		old := el.Value.(*session)
-		p.summary(old, now, true, "evicted")
-		p.removeSession(old.key)
+		old := p.largestAccountsOldest(s)
+		if old == nil {
+			break
+		}
+		p.evictSession(old, now)
+		p.ctr.sessEvictedFull++
 	}
 	if ev.Type != event.TypeSessionStart {
 		// The SessionStart hook does not fire in every mode (--bare), so a
@@ -247,13 +277,44 @@ func (p *Pipeline) synthesizeStart(ev *event.Event, s *session, now time.Time) {
 	p.evaluate(st, s, now)
 }
 
+// evictSession ends a live session to make room: its summary is final,
+// labelled end_reason=evicted.
+func (p *Pipeline) evictSession(s *session, now time.Time) {
+	p.summary(s, now, true, "evicted")
+	p.removeSession(s.key)
+}
+
+// largestAccountsOldest returns the least recently used session of the
+// account that holds the most live sessions (of accounts that hold as many,
+// the one whose least recently used session is oldest), never keep.
+func (p *Pipeline) largestAccountsOldest(keep *session) *session {
+	var old *session
+	most := 0
+	for _, l := range p.accts {
+		back := l.Back().Value.(*session)
+		if back == keep {
+			// keep is at the front of its list: it is its account's only one.
+			continue
+		}
+		if n := l.Len(); n > most || n == most && back.used < old.used {
+			old, most = back, n
+		}
+	}
+	return old
+}
+
 func (p *Pipeline) removeSession(key string) {
 	if el, ok := p.sessions[key]; ok {
 		s := el.Value.(*session)
 		p.unindexSession(s)
 		p.ringBytes -= s.ringHeld
 		s.ringHeld = 0
-		p.lru.Remove(el)
+		if l := p.accts[s.acct]; l != nil {
+			l.Remove(el)
+			if l.Len() == 0 {
+				delete(p.accts, s.acct)
+			}
+		}
 		delete(p.sessions, key)
 	}
 }

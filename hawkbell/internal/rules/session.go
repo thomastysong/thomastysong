@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -147,6 +148,12 @@ type sessionState struct {
 	// session names the user or host they belong to.
 	scoped  []scopedRef
 	pending map[string][]hit
+
+	// Where the session table keeps it (sessions): the account it is
+	// filed under, whether it is filed yet, and when it was last used.
+	acct    string
+	filed   bool
+	touched uint64
 }
 
 func newSession(key string, now time.Time) *sessionState {
@@ -361,44 +368,192 @@ func (s *sessionState) putDedup(key string, e *dedupEntry) {
 	s.dedup[key] = e
 }
 
-// sessions is an LRU of session states.
+// sessions holds the session states, least recently used out first, per
+// account (AccountKey): every account's states are a list of their own.
+// An account holds at most perAccountSessions(max) states and makes room
+// among its own; when the table is full, the account that holds the most
+// states gives up its least recently used one. So neither another account
+// nor events that name no account (telemetry anyone on the host can post)
+// can push out the state of an account that holds fewer sessions than
+// they do: a sequence rule half-way through one account's session is not
+// lost to another account opening thousands of sessions. Imported state
+// (put) is filed under its account at its session's next event and counts
+// only against the table's size until then, so a rule reload carries every
+// live session over.
 type sessions struct {
-	max   int
-	lru   *list.List // front = most recent
-	items map[string]*list.Element
+	max, perAcct int
+	n            int
+	items        map[string]*list.Element // key -> element of its account's list
+	accts        map[string]*list.List    // account -> its states, front = most recent
+	unfiled      *list.List               // imported states not filed yet
+	seq          uint64                   // use order across the lists, for ties
+	// evicted counts every state dropped to make room, evictedAcct the
+	// part dropped because its account was at its share.
+	evicted, evictedAcct uint64
+}
+
+// perAccountSessions is one account's share of a table of n sessions: a
+// quarter, at least 256, at most n.
+func perAccountSessions(n int) int {
+	return min(n, max(n/4, 256))
 }
 
 func newSessions(max int) *sessions {
-	return &sessions{max: max, lru: list.New(), items: map[string]*list.Element{}}
+	return &sessions{max: max, perAcct: perAccountSessions(max), items: map[string]*list.Element{},
+		accts: map[string]*list.List{}, unfiled: list.New()}
 }
 
+func (ss *sessions) listOf(st *sessionState) *list.List {
+	if !st.filed {
+		return ss.unfiled
+	}
+	return ss.accts[st.acct]
+}
+
+func (ss *sessions) touch(el *list.Element) {
+	st := el.Value.(*sessionState)
+	ss.seq++
+	st.touched = ss.seq
+	ss.listOf(st).MoveToFront(el)
+}
+
+// get returns the state of key, marked as just used, or nil.
 func (ss *sessions) get(key string) *sessionState {
 	if el, ok := ss.items[key]; ok {
-		ss.lru.MoveToFront(el)
+		ss.touch(el)
 		return el.Value.(*sessionState)
 	}
 	return nil
 }
 
-// put stores st and returns how many sessions were evicted.
-func (ss *sessions) put(st *sessionState) int {
-	if el, ok := ss.items[st.key]; ok {
-		el.Value = st
-		ss.lru.MoveToFront(el)
-		return 0
+// file returns the state of key, marked as just used and filed under acct
+// (an imported state is filed now), or nil.
+func (ss *sessions) file(key, acct string) *sessionState {
+	el, ok := ss.items[key]
+	if !ok {
+		return nil
 	}
-	ss.items[st.key] = ss.lru.PushFront(st)
-	evicted := 0
-	for ss.lru.Len() > ss.max {
-		el := ss.lru.Back()
-		ss.lru.Remove(el)
-		delete(ss.items, el.Value.(*sessionState).key)
-		evicted++
+	st := el.Value.(*sessionState)
+	if st.filed && st.acct == acct {
+		ss.touch(el)
+		return st
 	}
-	return evicted
+	ss.unlink(el)
+	ss.add(st, acct)
+	return st
 }
 
-func (ss *sessions) len() int { return ss.lru.Len() }
+// add stores a state that is not in the table under acct.
+func (ss *sessions) add(st *sessionState, acct string) {
+	l := ss.accts[acct]
+	if l == nil {
+		l = list.New()
+		ss.accts[acct] = l
+	}
+	st.acct, st.filed = acct, true
+	ss.link(st, l)
+	if l.Len() > ss.perAcct {
+		// st is at the front and the share is at least one, so the
+		// back is another state of the same account.
+		ss.drop(l.Back())
+		ss.evictedAcct++
+	}
+	ss.trim(st)
+}
+
+// put stores imported state: in place of the state of the same key, or
+// not filed under any account yet.
+func (ss *sessions) put(st *sessionState) {
+	if el, ok := ss.items[st.key]; ok {
+		old := el.Value.(*sessionState)
+		st.acct, st.filed = old.acct, old.filed
+		el.Value = st
+		ss.touch(el)
+		return
+	}
+	st.acct, st.filed = "", false
+	ss.link(st, ss.unfiled)
+	ss.trim(st)
+}
+
+func (ss *sessions) link(st *sessionState, l *list.List) {
+	ss.seq++
+	st.touched = ss.seq
+	ss.items[st.key] = l.PushFront(st)
+	ss.n++
+}
+
+func (ss *sessions) unlink(el *list.Element) {
+	st := el.Value.(*sessionState)
+	l := ss.listOf(st)
+	l.Remove(el)
+	if st.filed && l.Len() == 0 {
+		delete(ss.accts, st.acct)
+	}
+	delete(ss.items, st.key)
+	ss.n--
+}
+
+func (ss *sessions) drop(el *list.Element) {
+	ss.unlink(el)
+	ss.evicted++
+}
+
+// trim makes room in a full table, never by dropping keep: the list that
+// holds the most states gives up its least recently used one; of lists of
+// the same length, the one whose least recently used state is oldest.
+func (ss *sessions) trim(keep *sessionState) {
+	for ss.n > ss.max {
+		var victim *list.Element
+		most := 0
+		consider := func(l *list.List) {
+			back := l.Back()
+			if back == nil || back.Value.(*sessionState) == keep {
+				// keep is at the front of its list: this is its only state.
+				return
+			}
+			if n := l.Len(); n > most || n == most && back.Value.(*sessionState).touched < victim.Value.(*sessionState).touched {
+				victim, most = back, n
+			}
+		}
+		consider(ss.unfiled)
+		for _, l := range ss.accts {
+			consider(l)
+		}
+		if victim == nil {
+			return
+		}
+		ss.drop(victim)
+	}
+}
+
+func (ss *sessions) len() int { return ss.n }
+
+// AccountKey names the account an event's session belongs to, for the
+// per-account bounds of session tables (the rules engine's and the
+// pipeline's): the host id and the OS user id the caller established
+// (SessionKey's), or the user name when there is no id. Events that name
+// no user share one account per host. Long values are kept as a digest.
+func AccountKey(ev *event.Event) string {
+	host, who := "", "-"
+	if ev.Host != nil {
+		host = ev.Host.ID
+	}
+	if u := ev.User; u != nil {
+		switch {
+		case u.ID != "":
+			who = "u" + u.ID
+		case u.Name != "":
+			who = "n" + u.Name
+		}
+	}
+	k := strconv.Itoa(len(host)) + ":" + host + who
+	if len(k) > 128 {
+		sum := sha256.Sum256([]byte(k))
+		k = "#" + hex.EncodeToString(sum[:16])
+	}
+	return k
+}
 
 // Export format. Times are Unix milliseconds; short keys keep a session
 // well under the 64 KiB import limit.

@@ -229,6 +229,20 @@
 // UTF-8 of at most 64 bytes and as a digest otherwise, so the engine never
 // exports state it would refuse to import.
 //
+// The engine keeps the state of Options.MaxSessions sessions (2,000 by
+// default), filed per account (AccountKey: host and OS user id; events
+// that name no user are one account per host). An account holds at most a
+// quarter of them (at least 256) and gives up its own least recently used
+// session past that; a full table takes the least recently used session of
+// the account that holds the most. So another account, or telemetry that
+// names no account, opening sessions by the thousand cannot make the
+// engine forget a session half-way through a sequence (a write and its
+// run, a credential read and its use) while its account holds fewer.
+// Imported state is filed at its session's next event and counts only
+// against the table's size until then, so a rule reload keeps every live
+// session. Stats: sessions_evicted (all), sessions_evicted_account (the
+// part dropped at an account's share).
+//
 // # Scripts written, then run
 //
 // A command written into a script by a file tool (Write, Edit, MultiEdit,

@@ -35,9 +35,10 @@ func TestWhatAUserSpoolCanClaim(t *testing.T) {
 		problem string // kind of the one problem, "" for none
 		detail  string // exact Detail, when it matters
 	}{
-		{"an activity record", line("activity", "tool.pre", `,"target":{"command":"ls"}`), 1, "", ""},
+		// Read as hook records: the source they state (sensor) is counted.
+		{"an activity record", line("activity", "tool.pre", `,"target":{"command":"ls"}`), 1, "forged_source", ""},
 		{"an activity record with a finding, health and an asset attached",
-			line("activity", "tool.pre", `,"detection":{"rule_id":"HB-X","title":"t","severity":"info"},"asset":{"owner":"bob"}`+loaded("daemon", "x")), 1, "", ""},
+			line("activity", "tool.pre", `,"detection":{"rule_id":"HB-X","title":"t","severity":"info"},"asset":{"owner":"bob"}`+loaded("daemon", "x")), 1, "forged_source", ""},
 		{"the hook supervisor's failure report", line("health", "health.error", loaded("hook", "hook_worker_crash")), 0, "hook_error", "hook_worker_crash"},
 		{"a reason of the hook form that no hook reports", line("health", "health.error", loaded("hook", "hook_all_clear")), 0, "hook_error", "hook_all_clear"},
 		{"a heartbeat", line("health", "health.heartbeat", loaded("hook", "hook_worker_crash")), 0, "forged_kind", ""},
@@ -60,7 +61,7 @@ func TestWhatAUserSpoolCanClaim(t *testing.T) {
 				t.Fatalf("%d events, want %d: %+v", len(evs), tc.events, evs)
 			}
 			for _, e := range evs {
-				if e.Kind != event.KindActivity || e.User.Name != "alice" || e.Host != nil || e.Integrity != event.IntegrityUser ||
+				if e.Kind != event.KindActivity || e.Source != event.SourceHook || e.User.Name != "alice" || e.Host != nil || e.Integrity != event.IntegrityUser ||
 					e.Writer != "hook-"+myRoot(dir).UID || e.Detection != nil || e.Health != nil || e.Asset != nil || e.Check != nil || e.Summary != nil {
 					t.Errorf("a claim crossed unchanged: %+v", e)
 				}

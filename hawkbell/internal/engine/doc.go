@@ -301,6 +301,19 @@
 //     record starts it again (a second synthesized session.start, a fresh
 //     summary series with the same session id; the state database folds
 //     summaries by session).
+//   - Live sessions are kept per account (host and OS user;
+//     rules.AccountKey): an account holds at most maxSessionsPerAccount
+//     (1,024) and ends its own least recently used one past that
+//     (engine.sessions_evicted.account); when all of them together reach
+//     maxSessions (4,096), the account that holds the most ends its
+//     least recently used one (engine.sessions_evicted.full). Records that
+//     name no account (telemetry no session claimed) count as one account.
+//     An evicted session gets its final summary (end_reason=evicted). The
+//     rules engine keeps its per-session state (flags, written paths,
+//     secret fingerprints) the same way within its 2,000 sessions (500 per
+//     account; rules.sessions_evicted, rules.sessions_evicted_account), so
+//     opening sessions by the thousand cannot end, or make the rules
+//     forget, the session of an account that holds fewer.
 //   - Without Options.Hooked, hooks count as expected for an agent and
 //     account once they have delivered before; Hooked is what makes a
 //     never-delivering managed hook visible.

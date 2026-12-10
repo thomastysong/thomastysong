@@ -103,7 +103,7 @@ type Engine struct {
 	ruleNS   map[string]uint64
 
 	evals, matches, detections, suppressed, suppressedOp atomic.Uint64
-	timeouts, panics, evicted, missingLists              atomic.Uint64
+	timeouts, panics, missingLists                       atomic.Uint64
 	imports, importsRejected, invalid                    atomic.Uint64
 }
 
@@ -278,7 +278,7 @@ func (e *Engine) evaluate(ev *event.Event, fired map[string]bool) (res Result) {
 	skey := ""
 	if isActivity(ev) {
 		skey = SessionKey(ev)
-		st = e.session(skey, now)
+		st = e.accountSession(skey, AccountKey(ev), now)
 		e.mergePending(st, ev)
 		// The session work (written-script analysis and the secret-flow
 		// scans) may use half of the event's budget at most, so the rules
@@ -470,14 +470,25 @@ func cutString(s string, n int) string {
 	return s[:n]
 }
 
+// session returns the state of key, creating it not filed under an
+// account yet (its next event files it).
 func (e *Engine) session(key string, now time.Time) *sessionState {
 	if st := e.sessions.get(key); st != nil {
 		return st
 	}
 	st := newSession(key, now)
-	if n := e.sessions.put(st); n > 0 {
-		e.evicted.Add(uint64(n))
+	e.sessions.put(st)
+	return st
+}
+
+// accountSession returns the state of key filed under acct, the account
+// of the event being evaluated, creating it.
+func (e *Engine) accountSession(key, acct string, now time.Time) *sessionState {
+	if st := e.sessions.file(key, acct); st != nil {
+		return st
 	}
+	st := newSession(key, now)
+	e.sessions.add(st, acct)
 	return st
 }
 
@@ -719,7 +730,9 @@ func (e *Engine) rulesHash() string {
 }
 
 // Stats returns counters: evals, matches, detections, suppressed,
-// suppressed_operator, timeouts, panics, sessions, sessions_evicted,
+// suppressed_operator, timeouts, panics, sessions, sessions_evicted (all
+// session states dropped to make room), sessions_evicted_account (the
+// part dropped because their account held its share of the table),
 // lists_missing, imports, imports_rejected, rules_invalid (evaluations of
 // a rule from the embedded cache whose body failed to compile; zero in a
 // build whose tests pass), and rule_ns.<id> (cumulative evaluation time)
@@ -733,7 +746,6 @@ func (e *Engine) Stats() map[string]uint64 {
 		"suppressed_operator": e.suppressedOp.Load(),
 		"timeouts":            e.timeouts.Load(),
 		"panics":              e.panics.Load(),
-		"sessions_evicted":    e.evicted.Load(),
 		"lists_missing":       e.missingLists.Load(),
 		"imports":             e.imports.Load(),
 		"imports_rejected":    e.importsRejected.Load(),
@@ -742,6 +754,8 @@ func (e *Engine) Stats() map[string]uint64 {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	out["sessions"] = uint64(e.sessions.len())
+	out["sessions_evicted"] = e.sessions.evicted
+	out["sessions_evicted_account"] = e.sessions.evictedAcct
 	type kv struct {
 		id string
 		ns uint64
@@ -800,9 +814,7 @@ func (e *Engine) ImportSession(key string, data []byte) error {
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if n := e.sessions.put(st); n > 0 {
-		e.evicted.Add(uint64(n))
-	}
+	e.sessions.put(st)
 	e.imports.Add(1)
 	return nil
 }

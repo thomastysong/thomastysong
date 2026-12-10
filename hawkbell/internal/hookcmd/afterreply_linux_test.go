@@ -17,10 +17,7 @@ import (
 func runHeld(t *testing.T, s *sandbox, agent string, payload []byte, fault string, limit time.Duration) hookResult {
 	t.Helper()
 	unlock := holdLock(t, filepath.Join(s.spool, ".lock"))
-	t.Setenv(envFault, fault)
-	done := runSupervisedAsync(t, s, agent, bytes.NewReader(payload))
-	// runSupervisedAsync clears the fault for its own callers.
-	t.Setenv(envFault, fault)
+	done := runSupervisedAsync(t, s, agent, bytes.NewReader(payload), fault)
 	var r hookResult
 	select {
 	case r = <-done:

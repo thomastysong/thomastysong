@@ -41,6 +41,13 @@ type Snapshot struct {
 	// Transcripts is the session-log reader as the last heartbeat in the
 	// outbox describes it.
 	Transcripts TranscriptStatus `json:"transcripts"`
+	// HookErrors and OTLP come from the same heartbeat, whose Found,
+	// Heartbeat and Error in Transcripts say whether one was read.
+	// HookErrors holds the hook supervisor's failures by reason
+	// (hook_errors.<reason>); OTLP is nil when that heartbeat shows no
+	// OTLP receiver.
+	HookErrors map[string]uint64 `json:"hook_errors,omitempty"`
+	OTLP       *OTLPStatus       `json:"otlp,omitempty"`
 
 	Problems []string `json:"problems,omitempty"`
 }
@@ -219,7 +226,10 @@ func status(cfg *config.Config, env statusEnv) (Snapshot, error) {
 	if s.Bundle.Error != "" {
 		s.problem("bundle: " + s.Bundle.Error)
 	}
-	s.Transcripts = transcriptStatus(cfg.OutboxDir(), cfg.Output.Format)
+	hb, why := daemonHeartbeat(cfg.OutboxDir(), cfg.Output.Format)
+	s.Transcripts = transcriptStatusOf(hb, why)
+	s.HookErrors = hookErrorsOf(hb)
+	s.OTLP = otlpStatusOf(hb)
 	return s, nil
 }
 

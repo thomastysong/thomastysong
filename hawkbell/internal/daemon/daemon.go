@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/thomastysong/thomastysong/hawkbell/internal/catalog"
@@ -151,6 +152,10 @@ type daemon struct {
 	scans  *scanner
 	trans  *transcriptRunner
 	notes  *exclusionNotes // the hooks' exclusion notes, for OTel records
+
+	// otelFailed is set once the OTLP receiver could not run, so that
+	// the refresh keeps its failed surface instead of the receiver's own.
+	otelFailed atomic.Bool
 
 	markMu   sync.Mutex
 	lastMark *outboxMark // the outbox mark last written (replay.go)
@@ -441,6 +446,8 @@ func (d *daemon) serve(ctx context.Context) error {
 		d.log.Error("collectors did not stop in time; flushing anyway")
 	}
 
+	// The heartbeat written at shutdown carries the receiver's final counts.
+	d.refreshOTel()
 	var errs []error
 	if err := d.pipe.Close(); err != nil {
 		errs = append(errs, fmt.Errorf("pipeline: %w", err))
@@ -531,6 +538,7 @@ func (d *daemon) tickLoop(ctx context.Context) error {
 	t := time.NewTicker(d.env.tick)
 	defer t.Stop()
 	d.refreshProcs()
+	d.refreshOTel()
 	d.pipe.Tick(d.env.now())
 	for {
 		select {
@@ -538,6 +546,7 @@ func (d *daemon) tickLoop(ctx context.Context) error {
 			return nil
 		case <-t.C:
 			d.refreshProcs()
+			d.refreshOTel()
 			d.pipe.Tick(d.env.now())
 		}
 	}
@@ -708,6 +717,7 @@ func (d *daemon) runMonitor(ctx context.Context) error {
 func (d *daemon) runOTel(ctx context.Context) error {
 	err := d.otel.Run(ctx)
 	if err != nil {
+		d.otelFailed.Store(true)
 		d.board.surface(event.SurfaceStatus{Name: "otel", Status: "failed", Reason: "listen"})
 		// A refused address does not get better by retrying every few
 		// seconds; wait for the configuration to change (restart).
@@ -754,12 +764,27 @@ func (d *daemon) refreshProcs() {
 	// and protected processes no privilege opens (procmon Stats).
 	d.board.set("procs_hidden", st.ProcsHidden)
 	d.board.set("procs_protected", st.ProcsProtected)
-	if d.otel != nil {
-		d.board.surface(d.otel.Surface())
-	}
 	for _, s := range d.shippers {
 		s.report(d.board)
 	}
+}
+
+// refreshOTel copies the OTLP receiver's state into the heartbeat: its
+// surface (protobuf exports, unknown event names), the log export requests
+// it converted, and how many of those came from a sender whose account it
+// could not establish (always outside Linux). Their records count as
+// unauthenticated: their hook-run counts can raise a signal, not the
+// hook-bypass finding (internal/otelrecv, internal/engine attribution.go).
+// It does not depend on the process monitor, which a deployment can turn
+// off.
+func (d *daemon) refreshOTel() {
+	if d.otel == nil || d.otelFailed.Load() {
+		return
+	}
+	st := d.otel.Stats()
+	d.board.surface(d.otel.Surface())
+	d.board.set("otlp.requests", st.Requests)
+	d.board.set("otlp.peer_unknown", st.PeerUnknown)
 }
 
 // selfExePaths are the installed locations of the hawkbell binary the

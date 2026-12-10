@@ -171,8 +171,8 @@ func distinctReason(i int) string {
 }
 
 // TestHookErrorCounterNamesAreAClosedSet: whatever reason a user writes into
-// their own spool, the reader's problem becomes one of eight counter names
-// (hookcmd's seven reasons and "other"), each raised by one per line. That
+// their own spool, the reader's problem becomes one of nine counter names
+// (hookcmd's eight reasons and "other"), each raised by one per line. That
 // bound is what makes the one health line a spool may carry tolerable.
 func TestHookErrorCounterNamesAreAClosedSet(t *testing.T) {
 	f := newFixture(t)
@@ -180,7 +180,7 @@ func TestHookErrorCounterNamesAreAClosedSet(t *testing.T) {
 	r := &spoolRunner{d: d, standing: map[string]time.Time{}}
 	reasons := []string{
 		hookcmd.ReasonWorkerStart, hookcmd.ReasonWorkerTimeout, hookcmd.ReasonWorkerCrash, hookcmd.ReasonBadReply,
-		hookcmd.ReasonSpool, hookcmd.ReasonRender, hookcmd.ReasonStdin,
+		hookcmd.ReasonSpool, hookcmd.ReasonRender, hookcmd.ReasonStdin, hookcmd.ReasonNoArguments,
 		"", "other", "hook_", "hook_all_clear", "hook_worker_crash ", "HOOK_WORKER_CRASH", "hook_worker_crash\n",
 		"detections", "outbox.dropped", "state.evicted.detections", "../hook_worker_crash", strings.Repeat("hook_", 2000),
 	}
@@ -198,8 +198,8 @@ func TestHookErrorCounterNamesAreAClosedSet(t *testing.T) {
 	for reason := range hookReasons {
 		allowed["hook_errors."+reason] = true
 	}
-	if len(allowed) != 8 {
-		t.Fatalf("the closed set has %d names, the documentation says 8: %v", len(allowed), allowed)
+	if len(allowed) != 9 {
+		t.Fatalf("the closed set has %d names, the documentation says 9: %v", len(allowed), allowed)
 	}
 	var total uint64
 	for name, v := range d.board.counters() {

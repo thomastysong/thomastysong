@@ -10,6 +10,7 @@ import (
 	"github.com/thomastysong/thomastysong/hawkbell/internal/gitremote"
 	"github.com/thomastysong/thomastysong/hawkbell/internal/hookio"
 	"github.com/thomastysong/thomastysong/hawkbell/internal/privacy"
+	"github.com/thomastysong/thomastysong/hawkbell/internal/spool"
 )
 
 // Privacy exclusions in the hook.
@@ -56,8 +57,11 @@ const (
 
 // excludedStateAgent is the first half of the spool state key of an
 // excluded session's note; the session id is the second. The spool hashes
-// both into the file name.
-func excludedStateAgent(agentID string) string { return "hawkbell-hook-excluded/" + agentID }
+// both into the file name. The daemon lists the note names of every
+// account's spools (spool.NoteNames) and drops the telemetry of a session
+// whose note it finds (spool.ExcludedNoteKey), so the key comes from the
+// one definition both sides use.
+func excludedStateAgent(agentID string) string { return spool.ExcludedNoteAgent(agentID) }
 
 // sessionID names one session of one agent.
 type sessionID struct{ agent, session string }

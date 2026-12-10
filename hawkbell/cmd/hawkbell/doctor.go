@@ -19,6 +19,7 @@ import (
 	"github.com/thomastysong/thomastysong/hawkbell/internal/config"
 	"github.com/thomastysong/thomastysong/hawkbell/internal/daemon"
 	"github.com/thomastysong/thomastysong/hawkbell/internal/event"
+	"github.com/thomastysong/thomastysong/hawkbell/internal/hookcmd"
 	"github.com/thomastysong/thomastysong/hawkbell/internal/hookinstall"
 	"github.com/thomastysong/thomastysong/hawkbell/internal/platform"
 	"github.com/thomastysong/thomastysong/hawkbell/internal/sink"
@@ -28,7 +29,9 @@ import (
 const doctorAbout = `One screen on the health of this installation: privilege, configuration,
 the kill switch, directories and their modes, host identity and its source,
 hook registrations per agent and user (shadowed and insecure included),
-rules and bundle versions, the last heartbeat in the state database, the
+rules and bundle versions, the last heartbeat in the state database, what
+the daemon's last heartbeat in the outbox says about the session-log
+reader, hook errors and the OTLP receiver, the
 outbox (and whether --as-user can read it, e.g. the Fluent Bit account),
 Fluent Bit's buffering and retry settings when output.fluent_bit.api (or
 --fluent-bit-config) is given, and the daemon's own status.
@@ -181,6 +184,8 @@ func (a *app) doctor(cf cfgFlags, asUser, fbConfig, home string) *doctorReport {
 	a.doctorBundle(r, cfg)
 	a.doctorHeartbeat(r, cfg)
 	a.doctorTranscripts(r, snap, snapErr)
+	a.doctorHookErrors(r, snap, snapErr)
+	a.doctorOTLP(r, cfg, snap, snapErr)
 	a.doctorOutbox(r, cfg, asUser)
 	a.doctorFluentBit(r, cfg, fbConfig)
 	a.doctorDaemon(r, snap, snapErr)
@@ -636,6 +641,109 @@ func (a *app) doctorTranscripts(r *doctorReport, snap daemon.Snapshot, snapErr e
 		return
 	}
 	r.add("transcripts", "ok", fmt.Sprintf("session-log reader: no unknown record types, %d error(s) since the daemon started", ts.Errors), strings.Join(details, "\n"))
+}
+
+// doctorHookErrors reports the hook supervisor's failures as the daemon's
+// last heartbeat counts them (hook_errors.<reason>, since the daemon
+// started). A hook registration whose arguments never reach hawkbell (an
+// agent release that ignores them) is a warning with its remedy; the other
+// reasons are detail. Any account can add to these counters from its own
+// spool, so they can say a hook is broken, never that one is not.
+func (a *app) doctorHookErrors(r *doctorReport, snap daemon.Snapshot, snapErr error) {
+	if snapErr != nil {
+		r.add("hook_errors", "skip", "hook errors not checked", "daemon status unavailable")
+		return
+	}
+	if !snap.Transcripts.Found {
+		detail := "the daemon has not written a heartbeat to the outbox yet"
+		if snap.Transcripts.Error != "" {
+			detail = snap.Transcripts.Error
+		}
+		r.add("hook_errors", "skip", "hook errors not checked: no daemon heartbeat read", detail)
+		return
+	}
+	details := []string{"since the daemon started, heartbeat of " + snap.Transcripts.Heartbeat.Format(time.RFC3339)}
+	var total uint64
+	for _, reason := range sortedKeys(snap.HookErrors) {
+		n := snap.HookErrors[reason]
+		total += n
+		details = append(details, fmt.Sprintf("%s: %d", reason, n))
+	}
+	if n := snap.HookErrors[hookcmd.ReasonNoArguments]; n > 0 {
+		r.add("hook_errors", "warn", fmt.Sprintf("a hook command runs hawkbell without arguments: re-run hawkbell hooks install (%d hook call(s))", n),
+			strings.Join(details, "\n"))
+		return
+	}
+	if total == 0 {
+		r.add("hook_errors", "ok", "no hook errors since the daemon started", details[0])
+		return
+	}
+	r.add("hook_errors", "ok", fmt.Sprintf("hook supervisor: %d failure(s) since the daemon started", total), strings.Join(details, "\n"))
+}
+
+// doctorOTLP reports the loopback OTel receiver (sources.otlp) as the
+// daemon's last heartbeat describes it. Its records carry the account of
+// their sender where the system can tell it (Linux); a record from a
+// sender that could not be established counts as unauthenticated, and its
+// hook-run counts can only raise the HB-COV-902 signal.
+func (a *app) doctorOTLP(r *doctorReport, cfg *config.Config, snap daemon.Snapshot, snapErr error) {
+	if snapErr != nil {
+		r.add("otlp", "skip", "OTLP receiver not checked", "daemon status unavailable")
+		return
+	}
+	o := snap.OTLP
+	if o == nil {
+		switch {
+		case !cfg.Sources.OTLP.Enabled:
+			r.add("otlp", "ok", "OTLP receiver off (sources.otlp.enabled is false)", "")
+		case !snap.Transcripts.Found:
+			detail := "the daemon has not written a heartbeat to the outbox yet"
+			if snap.Transcripts.Error != "" {
+				detail = snap.Transcripts.Error
+			}
+			r.add("otlp", "skip", "OTLP receiver not checked: no daemon heartbeat read", detail)
+		default:
+			r.add("otlp", "warn", "sources.otlp.enabled is set, but the daemon's last heartbeat shows no OTLP receiver",
+				"heartbeat of "+snap.Transcripts.Heartbeat.Format(time.RFC3339)+": restart the daemon after changing the configuration")
+		}
+		return
+	}
+	if o.Status == "disabled" {
+		r.add("otlp", "ok", "OTLP receiver idle ("+firstNonEmpty(o.Reason, "disabled")+")", "heartbeat of "+snap.Transcripts.Heartbeat.Format(time.RFC3339))
+		return
+	}
+	counts := fmt.Sprintf("%d event(s) from %d export request(s), %d refused", o.Events, o.Requests, o.Errors)
+	details := []string{"since the daemon started, heartbeat of " + snap.Transcripts.Heartbeat.Format(time.RFC3339), counts}
+	if o.PeerMismatch > 0 {
+		details = append(details, fmt.Sprintf("%d record(s) named a session of another account than their sender and were not attributed (correlate.otel_peer_mismatch)", o.PeerMismatch))
+	}
+	const unauth = "their hook-run counts can only raise the HB-COV-902 signal"
+	var warns []string
+	switch {
+	case o.Status == "failed":
+		warns = append(warns, "the receiver is not running ("+firstNonEmpty(o.Reason, "failed")+")")
+		details = append(details, "check sources.otlp.addr ("+firstNonEmpty(cfg.Sources.OTLP.Addr, "default")+") and the daemon log")
+	case o.Status != "" && o.Status != "ok":
+		warns = append(warns, "surface "+o.Status+" ("+firstNonEmpty(o.Reason, "no reason given")+")")
+		switch o.Reason {
+		case "otel.protobuf_rejected":
+			details = append(details, "an agent exports OTLP as protobuf: pin the http/json protocol where it is configured (Content-Type application/json)")
+		case "otel.schema_drift":
+			details = append(details, "records with event names the receiver does not know (a new agent release?) are not converted")
+		}
+	}
+	if snap.OS == "linux" {
+		if o.PeerUnknown > 0 {
+			warns = append(warns, fmt.Sprintf("%d of %d OTel export request(s) came from a sender whose account could not be established; %s", o.PeerUnknown, o.Requests, unauth))
+		}
+	} else if o.Requests > 0 {
+		details = append(details, "the sender of an export is not looked up on "+firstNonEmpty(snap.OS, runtime.GOOS)+": every record counts as unauthenticated, and "+unauth)
+	}
+	if len(warns) > 0 {
+		r.add("otlp", "warn", "OTLP receiver: "+strings.Join(warns, "; "), strings.Join(details, "\n"))
+		return
+	}
+	r.add("otlp", "ok", "OTLP receiver: "+counts, strings.Join(details, "\n"))
 }
 
 func (a *app) doctorOutbox(r *doctorReport, cfg *config.Config, asUser string) {

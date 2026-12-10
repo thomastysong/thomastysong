@@ -65,17 +65,29 @@ const (
 // transcriptStatus reads the last daemon heartbeat of the outbox in dir,
 // written in format (output.format).
 func transcriptStatus(dir, format string) TranscriptStatus {
-	var ts TranscriptStatus
+	return transcriptStatusOf(daemonHeartbeat(dir, format))
+}
+
+// daemonHeartbeat is the last daemon heartbeat of the outbox in dir,
+// written in format (output.format); nil with the reason when it cannot be
+// read, nil without one when there is none.
+func daemonHeartbeat(dir, format string) (*event.Event, string) {
 	if format != "" && format != "native" {
-		ts.Error = "the outbox is written in " + clipText(format, 16) + ": heartbeats are not read back"
-		return ts
+		return nil, "the outbox is written in " + clipText(format, 16) + ": heartbeats are not read back"
 	}
 	hb, err := lastHeartbeat(dir)
 	if err != nil {
-		ts.Error = err.Error()
-		return ts
+		return nil, err.Error()
 	}
+	return hb, ""
+}
+
+// transcriptStatusOf is what heartbeat hb says about the session-log
+// reader; why is daemonHeartbeat's reason when hb is nil.
+func transcriptStatusOf(hb *event.Event, why string) TranscriptStatus {
+	var ts TranscriptStatus
 	if hb == nil {
+		ts.Error = why
 		return ts
 	}
 	ts.Found, ts.Heartbeat = true, hb.TS.Time.UTC()

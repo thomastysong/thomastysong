@@ -17,8 +17,10 @@
 //     user's own fallback spool (platform.UserDirs(home).Spool), which hooks
 //     use when they cannot reach the system one. Identity comes from the file
 //     owner; reader problems are counted per kind, hook supervisor failures
-//     as hook_errors.<reason> for hookcmd's own reasons and hook_errors.other
-//     for anything else a spool claims (its user can write any code there).
+//     as hook_errors.<reason> for hookcmd's own reasons (among them
+//     hook_started_without_arguments: a hook registration whose arguments
+//     did not reach hawkbell) and hook_errors.other for anything else a
+//     spool claims (its user can write any code there).
 //     The readers' checkpoints are written only once the pipeline has
 //     processed the lines of a poll and written what they produced
 //     (Pipeline.Processed), so a kill in between makes the next start read

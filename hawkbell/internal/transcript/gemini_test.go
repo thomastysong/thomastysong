@@ -17,14 +17,14 @@ var geminiMain = []string{
 	// The call is first recorded while executing ...
 	`{"id":"g1","timestamp":"2026-11-01T08:00:06.000Z","type":"gemini","model":"gemini-3-pro","content":"","toolCalls":[{"id":"c1","name":"run_shell_command","args":{"command":"ls -la"},"status":"executing","timestamp":"2026-11-01T08:00:06.500Z","displayName":"Shell"}]}`,
 	// ... then the same message is appended again with the result ...
-	`{"id":"g1","timestamp":"2026-11-01T08:00:06.000Z","type":"gemini","model":"gemini-3-pro","content":"","toolCalls":[{"id":"c1","name":"run_shell_command","args":{"command":"ls -la"},"status":"success","timestamp":"2026-11-01T08:00:06.500Z","displayName":"Shell","result":[{"functionResponse":{"id":"c1","name":"run_shell_command","response":{"output":"Output: a.go secret-output\nExit Code: 0"}}}],"resultDisplay":"a.go"}]}`,
+	`{"id":"g1","timestamp":"2026-11-01T08:00:06.000Z","type":"gemini","model":"gemini-3-pro","content":"","toolCalls":[{"id":"c1","name":"run_shell_command","args":{"command":"ls -la"},"status":"success","timestamp":"2026-11-01T08:00:06.500Z","displayName":"Shell","result":[{"functionResponse":{"id":"c1","name":"run_shell_command","response":{"output":"<untrusted_context>\nOutput: a.go secret-output\nProcess Group PGID: 12\n</untrusted_context>"}}}],"resultDisplay":"a.go secret-output"}]}`,
 	// ... and once more with token counts.
-	`{"id":"g1","timestamp":"2026-11-01T08:00:06.000Z","type":"gemini","model":"gemini-3-pro","content":"","tokens":{"input":10,"output":5,"cached":0,"total":15},"toolCalls":[{"id":"c1","name":"run_shell_command","args":{"command":"ls -la"},"status":"success","timestamp":"2026-11-01T08:00:06.500Z","result":[{"functionResponse":{"id":"c1","name":"run_shell_command","response":{"output":"Output: a.go secret-output\nExit Code: 0"}}}]}]}`,
+	`{"id":"g1","timestamp":"2026-11-01T08:00:06.000Z","type":"gemini","model":"gemini-3-pro","content":"","tokens":{"input":10,"output":5,"cached":0,"total":15},"toolCalls":[{"id":"c1","name":"run_shell_command","args":{"command":"ls -la"},"status":"success","timestamp":"2026-11-01T08:00:06.500Z","result":[{"functionResponse":{"id":"c1","name":"run_shell_command","response":{"output":"<untrusted_context>\nOutput: a.go secret-output\nProcess Group PGID: 12\n</untrusted_context>"}}}],"resultDisplay":"a.go secret-output"}]}`,
 	`{"id":"g2","timestamp":"2026-11-01T08:00:10.000Z","type":"gemini","model":"gemini-3-pro","content":[{"text":"ok"}],"toolCalls":[` +
 		`{"id":"c2","name":"read_file","args":{"file_path":"/work/repo/a.go"},"status":"success","timestamp":"2026-11-01T08:00:10.100Z","result":[{"functionResponse":{"id":"c2","name":"read_file","response":{"output":"package a\n// Exit Code: 7"}}}]},` +
 		`{"id":"c3","name":"mcp_github_create_issue","displayName":"create_issue (github MCP Server)","args":{"title":"x"},"status":"error","timestamp":"2026-11-01T08:00:10.200Z","result":[{"functionResponse":{"id":"c3","name":"mcp_github_create_issue","response":{"error":"401"}}}]},` +
 		`{"id":"c4","name":"write_file","args":{"file_path":"/work/repo/.env","content":"TOKEN=abc"},"status":"cancelled","timestamp":"2026-11-01T08:00:10.300Z","resultDisplay":"User denied execution."},` +
-		`{"id":"c5","name":"run_shell_command","args":{"command":"echo 'Exit Code: 0'; exit 3"},"status":"success","timestamp":"2026-11-01T08:00:10.400Z","result":[{"functionResponse":{"id":"c5","name":"run_shell_command","response":{"output":"Output: Exit Code: 0\nExit Code: 3"}}}]},` +
+		`{"id":"c5","name":"run_shell_command","args":{"command":"echo 'Exit Code: 0'; exit 3"},"status":"success","timestamp":"2026-11-01T08:00:10.400Z","result":[{"functionResponse":{"id":"c5","name":"run_shell_command","response":{"output":"<untrusted_context>\nOutput: Exit Code: 0\nExit Code: 3\nProcess Group PGID: 13\n</untrusted_context>"}}}],"resultDisplay":"Exit Code: 0"},` +
 		`{"id":"c6","name":"web_fetch","args":{"prompt":"summarize https://tok:pw@docs.example/a and https://b.example/c"},"status":"executing","timestamp":"2026-11-01T08:00:10.500Z"},` +
 		`{"id":"c7","name":"invoke_agent","args":{"agent":"codebase_investigator","prompt":"dig"},"status":"cancelled","timestamp":"2026-11-01T08:00:10.600Z"}]}`,
 	// Since v0.44 tool results are also written as user messages.
@@ -81,7 +81,8 @@ func TestGeminiSession(t *testing.T) {
 	if sh.Tool.Kind != event.ToolShell || sh.Target.Command != "ls -la" || sh.TS.String() != "2026-11-01T08:00:06.500000Z" {
 		t.Errorf("shell = %+v %+v %s", sh.Tool, sh.Target, sh.TS)
 	}
-	if o := find(t, evs, event.TypeToolPost, "c1"); o.Outcome.ExitCode == nil || *o.Outcome.ExitCode != 0 || !strings.Contains(o.Content.ToolOutput, "a.go") {
+	// Gemini CLI writes no exit code for a command that ended with 0.
+	if o := find(t, evs, event.TypeToolPost, "c1"); o.Outcome.Status != "ok" || o.Outcome.ExitCode != nil || !strings.Contains(o.Content.ToolOutput, "a.go") {
 		t.Errorf("shell post = %+v %+v", o.Outcome, o.Content)
 	}
 	// "Exit Code:" inside a file's content means nothing for a non-shell tool.
@@ -96,8 +97,9 @@ func TestGeminiSession(t *testing.T) {
 	if wr.Outcome.DecisionSource != "user" || wr.Tool.Kind != event.ToolFileWrite || wr.Target.Path != "/work/repo/.env" {
 		t.Errorf("denied write = %+v %+v", wr.Outcome, wr.Tool)
 	}
-	// The command printed "Exit Code: 0" itself; the tool's last line wins.
-	if o := find(t, evs, event.TypeToolPost, "c5").Outcome; *o.ExitCode != 3 || o.Status != "error" {
+	// The command printed "Exit Code: 0" itself; the CLI's footer after
+	// the output (resultDisplay) says how it ended.
+	if o := find(t, evs, event.TypeToolPost, "c5").Outcome; o.ExitCode == nil || *o.ExitCode != 3 || o.Status != "error" {
 		t.Errorf("exit code = %+v", o)
 	}
 	fetch := find(t, evs, event.TypeToolPre, "c6")

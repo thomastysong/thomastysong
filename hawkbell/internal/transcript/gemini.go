@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/thomastysong/thomastysong/hawkbell/internal/event"
+	"github.com/thomastysong/thomastysong/hawkbell/internal/geminishell"
 	"github.com/thomastysong/thomastysong/hawkbell/internal/toolmap"
 )
 
@@ -423,13 +424,12 @@ func geminiResponseHasError(result any) bool {
 	return false
 }
 
-const geminiShellTool = "run_shell_command"
+const geminiShellTool = geminishell.Tool
 
 // geminiOutcome maps a tool call's final status to an outcome. Failed shell
-// commands are recorded as successful; only the output says, and the shell
-// tool ends its output with the exit code. A command can print the same
-// words earlier, so the last occurrence counts, and for any other tool the
-// line means nothing. (Fleet ai_agent_sessions geminiDecision.)
+// commands are recorded as successful; only the footer of the text for the
+// model says how one ended (geminiShellOutcome), and for any other tool
+// that footer means nothing.
 func geminiOutcome(tc *geminiToolCall, output string) *event.Outcome {
 	switch tc.Status {
 	case "cancelled":
@@ -443,12 +443,57 @@ func geminiOutcome(tc *geminiToolCall, output string) *event.Outcome {
 		return &event.Outcome{Status: statusError, Error: "tool_error"}
 	}
 	if tc.Name == geminiShellTool {
-		if code, ok := exitCodeAfter(output, true, "Exit Code: "); ok {
-			if code != 0 {
-				return &event.Outcome{Status: statusError, Error: "exit_code", ExitCode: intPtr(code)}
-			}
-			return &event.Outcome{Status: statusOK, ExitCode: intPtr(code)}
-		}
+		return geminiShellOutcome(tc)
 	}
 	return &event.Outcome{Status: statusOK}
+}
+
+// geminiShellOutcome reads how a finished run_shell_command call ended. The
+// call's one function response output and its resultDisplay are the texts
+// the AfterTool hook gets as llmContent and returnDisplay, and are read the
+// same way (internal/geminishell): the footer only where the command's
+// output ends is known, since the output can print the same lines. A
+// command can then neither make itself look failed nor hide a failure;
+// any other shape is unknown.
+func geminiShellOutcome(tc *geminiToolCall) *event.Outcome {
+	llm, ok := geminiShellText(tc.Result)
+	display, isText := tc.ResultDisplay.(string)
+	if !ok || !isText {
+		return &event.Outcome{Status: statusUnknown}
+	}
+	end, ok := geminishell.Read(llm, display)
+	if !ok {
+		return &event.Outcome{Status: statusUnknown}
+	}
+	switch end.Failure {
+	case geminishell.FailExitCode:
+		return &event.Outcome{Status: statusError, Error: "exit_code", ExitCode: intPtr(end.ExitCode)}
+	case geminishell.FailSignal:
+		return &event.Outcome{Status: statusError, Error: "signal"}
+	case geminishell.FailError:
+		return &event.Outcome{Status: statusError, Error: "process_error"}
+	}
+	return &event.Outcome{Status: statusOK}
+}
+
+// geminiShellText is the output of a shell call's one function response.
+// Several parts, a part that is not a function response, or a response
+// with an error are not what the CLI writes for a finished command.
+func geminiShellText(result any) (string, bool) {
+	var part map[string]any
+	switch t := result.(type) {
+	case map[string]any:
+		part = t
+	case []any:
+		if len(t) != 1 {
+			return "", false
+		}
+		part = anyObject(t[0])
+	}
+	resp := geminiResponse(part)
+	if resp == nil || resp["error"] != nil {
+		return "", false
+	}
+	s, ok := resp["output"].(string)
+	return s, ok
 }

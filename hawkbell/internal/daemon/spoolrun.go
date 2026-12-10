@@ -246,6 +246,9 @@ var hookReasons = map[string]bool{
 	hookcmd.ReasonSpool:         true,
 	hookcmd.ReasonRender:        true,
 	hookcmd.ReasonStdin:         true,
+	// A hook registration whose arguments never reach hawkbell (an agent
+	// release that ignores them): doctor names it with the remedy.
+	hookcmd.ReasonNoArguments: true,
 }
 
 // hookReasonKey is the counter name component for a hook error reason.

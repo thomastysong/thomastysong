@@ -17,11 +17,14 @@ import (
 )
 
 // runSupervisedAsync runs the supervisor in a goroutine (the worker is this
-// test binary) and returns a channel with its result.
-func runSupervisedAsync(t *testing.T, s *sandbox, agent string, stdin io.Reader) <-chan hookResult {
+// test binary, with fault injected) and returns a channel with its result.
+// The worker takes this process's environment when the goroutine starts
+// it, so the fault is set here, before the goroutine exists, and must not
+// be changed by the caller while the supervisor runs.
+func runSupervisedAsync(t *testing.T, s *sandbox, agent string, stdin io.Reader, fault string) <-chan hookResult {
 	t.Helper()
 	t.Setenv(envRole, "hook")
-	t.Setenv(envFault, "")
+	t.Setenv(envFault, fault)
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -75,7 +78,7 @@ func TestHeldSpoolLockDoesNotHangSupervisor(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			s := newSandbox(t, c.cfg)
 			unlock := holdLock(t, filepath.Join(s.spool, ".lock"))
-			done := runSupervisedAsync(t, s, "claude-code", bytes.NewReader(dialects[0].payload(c.cmd)))
+			done := runSupervisedAsync(t, s, "claude-code", bytes.NewReader(dialects[0].payload(c.cmd)), "")
 			limit := (c.deadline + 250*time.Millisecond + healthWait + time.Second) * raceSlowdown
 			var r hookResult
 			select {

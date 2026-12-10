@@ -63,6 +63,11 @@ type FileState struct {
 	// unknownKinds are the types of the records counted in Unknown since
 	// the tailer last collected them, for its first-seen notes.
 	unknownKinds []string
+	// typed holds, per process that text was typed into (Codex
+	// write_stdin), the line typed so far that no line end has submitted
+	// yet, the most recent last (codexTyped). Memory only: never stored
+	// with the state, since typed text can be a password.
+	typed []typedLine
 }
 
 type callHint struct {

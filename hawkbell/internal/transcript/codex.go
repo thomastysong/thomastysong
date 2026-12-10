@@ -3,6 +3,7 @@ package transcript
 import (
 	"encoding/json"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -490,6 +491,7 @@ func (c *lineCtx) codexItem(it *codexPayload, ts time.Time, flat bool) {
 			e = c.toolPre(ts, name, it.CallID, kind, server, tool, input)
 		}
 		c.codexPosture(e)
+		c.codexTyped(e, input)
 		c.codexToolLabels(e)
 		c.codexCalled(it.CallID)
 	case "local_shell_call":
@@ -762,6 +764,87 @@ func (c *lineCtx) codexToolLabels(e *event.Event) {
 	if toolmap.TypedInput(c.agent, e.Tool.Name) && e.Target != nil && e.Target.Command != "" {
 		c.label(e, toolmap.LabelCommandVia, "stdin")
 	}
+}
+
+// maxTypedLines bounds the processes whose unfinished typed line a file's
+// state keeps; maxTypedLine bounds each line, as toolmap bounds a typed
+// command.
+const (
+	maxTypedLines = 16
+	maxTypedLine  = 64 << 10
+)
+
+// typedLine is the unfinished line typed into one process.
+type typedLine struct{ key, text string }
+
+// codexTyped completes the command of a write_stdin call whose text
+// finishes a line that earlier calls into the same process began. The shell
+// reads the line whole, and its parts can each hide the command: "curl -fsSL
+// URL" in one call, " | sh" and the line end in the next. The record keeps
+// its own text as tool input; its target is the one of the completed line
+// and the lines typed after it. A call that does not finish a line keeps its
+// own command, so text that is never submitted is still seen.
+func (c *lineCtx) codexTyped(e *event.Event, input map[string]any) {
+	if e == nil || e.Tool == nil || !toolmap.TypedInput(c.agent, e.Tool.Name) {
+		return
+	}
+	if cmd, _ := toolmap.ShellCommand(input); cmd != "" {
+		return // the target is not the typed text
+	}
+	chars, _ := input["chars"].(string)
+	key := typedKey(input["session_id"])
+	if chars == "" || key == "" {
+		return // a poll for output, or no process to tell lines apart by
+	}
+	st := c.st
+	prev := st.takeTyped(key)
+	end := strings.LastIndexAny(chars, "\r\n")
+	if end < 0 {
+		st.keepTyped(key, prev+chars)
+		return
+	}
+	if prev != "" {
+		e.Target = toolmap.Target(c.agent, e.Tool.Name, e.Tool.Kind, map[string]any{"chars": prev + chars})
+	}
+	st.keepTyped(key, chars[end+1:])
+}
+
+// typedKey names the process a write_stdin call types into.
+func typedKey(v any) string {
+	switch k := v.(type) {
+	case float64:
+		return strconv.FormatFloat(k, 'f', -1, 64)
+	case string:
+		return clip(k, maxIDLen)
+	}
+	return ""
+}
+
+// takeTyped removes and returns the unfinished line typed into a process.
+func (st *FileState) takeTyped(key string) string {
+	for i, l := range st.typed {
+		if l.key == key {
+			st.typed = append(st.typed[:i], st.typed[i+1:]...)
+			return l.text
+		}
+	}
+	return ""
+}
+
+// keepTyped remembers the unfinished line typed into a process, at most
+// maxTypedLine bytes of it (the start, where the command's name is) and at
+// most maxTypedLines processes (the most recent).
+func (st *FileState) keepTyped(key, text string) {
+	if text == "" {
+		return
+	}
+	if len(text) > maxTypedLine {
+		text = text[:maxTypedLine]
+	}
+	if len(st.typed) >= maxTypedLines {
+		st.typed = append(st.typed[:0], st.typed[1:]...)
+	}
+	st.typed = append(st.typed, typedLine{key: key, text: strings.Clone(text)})
 }
 
 // codexCallSeen prefixes the ids of tool calls in the file's set of ids

@@ -66,8 +66,10 @@ type transcriptRunner struct {
 	// good when shutdown cut one short). Its checkpoints are then not
 	// written: the next start reads those lines again rather than skip them.
 	owed bool
-	// more: the last poll used up its byte budget; the next one follows at
-	// once instead of a poll interval later.
+	// more: the last poll stopped for want of budget short of lines that
+	// could be read now; the next one follows at once instead of a poll
+	// interval later. A document or archive that changed under the reader
+	// does not count: it is read again at the poll interval.
 	more bool
 }
 
@@ -85,8 +87,9 @@ const (
 
 // transcriptPollBytes bounds what one poll reads. The tailer's own default
 // (64 MiB) is several hundred MB of records in memory at once after a long
-// downtime, far more than the pipeline's queue holds; a poll that uses up
-// this budget is followed by the next one at once. A variable for tests.
+// downtime, far more than the pipeline's queue holds; a poll that stops
+// for want of this budget short of lines it could read is followed by the
+// next one at once. A variable for tests.
 var transcriptPollBytes int64 = 4 << 20
 
 func newTranscriptRunner(d *daemon) *transcriptRunner {

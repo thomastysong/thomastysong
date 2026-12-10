@@ -97,9 +97,14 @@
 // records the engine must read differently: no_hook "true" on the wrapper
 // and on write_stdin, for which Codex runs no hook, and command_via
 // "stdin" on a write_stdin record, whose target.command is the text typed
-// into a process that was already running. In code mode a write_stdin call
-// is not recorded at all (it is a line of the wrapper's JavaScript), so
-// text typed into a running process is invisible there.
+// into a process that was already running. A line typed over several
+// write_stdin calls to the same process (session_id) is joined: the call
+// that ends it carries the whole line, and every call carries at least the
+// text it typed. The unfinished part is held in memory only (up to 64 KiB
+// for each of 16 processes), so a restart between the calls loses the join.
+// In code mode a write_stdin call is not recorded at all (it is a line of
+// the wrapper's JavaScript), so text typed into a running process is
+// invisible there.
 //
 // Event ids are UUIDv7-shaped: the record timestamp, then a digest of what
 // identifies the event, never of its content (the id is serialized, and a
@@ -131,6 +136,12 @@
 //     MaxPollBytes by what it expands to, so a large one is read over
 //     several polls, one archive at a time. One that expands to more than
 //     512 MiB is read up to there and then given up (ProblemArchiveAbandoned).
+//     Archives take turns by account, so one account's archives cannot keep
+//     another's unread. An archive that changes while it is read stops its
+//     run and gives up its turn; it is read again from the start once it has
+//     held still for a poll. One that changes 4 times before it is read to
+//     the end is given up (ProblemArchiveAbandoned): what was read stands and
+//     the rest is not read until another file takes its place.
 //   - Claude Code tool outputs spilled to <session>/tool-results/ are not
 //     followed; the transcript line holds the truncated text.
 //   - Gemini CLI's logs.json prompt history is not read.

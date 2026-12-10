@@ -4,11 +4,19 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sort"
 	"strings"
 	"time"
 
 	"github.com/klauspost/compress/zstd"
+	"github.com/thomastysong/thomastysong/hawkbell/internal/event"
 )
+
+// maxArchiveRestarts bounds how often an archive that changes while it is
+// being read is read again from its start. An archive is written once, after
+// its session went idle; one that keeps changing under the reader is not a
+// session being archived, and every new start spends a poll's budget again.
+const maxArchiveRestarts = 4
 
 func modeOf(parser Parser, path string) fileMode {
 	if m, ok := parser.(moder); ok {
@@ -37,6 +45,7 @@ func (t *Tailer) process(p *pass, w *work) {
 	nowUnix := p.now.Unix()
 	if tr != nil {
 		tr.lastSeen = nowUnix
+		tr.acct = acctOf(w.user)
 		if tr.st != nil {
 			u := w.user
 			tr.st.user = &u
@@ -91,9 +100,15 @@ func (t *Tailer) process(p *pass, w *work) {
 	if tr == nil {
 		u := w.user
 		tr = &tracked{
-			path: w.path, format: formatOf(w.parser), lastSeen: nowUnix,
+			path: w.path, format: formatOf(w.parser), lastSeen: nowUnix, acct: acctOf(w.user),
 			cp: Checkpoint{FileID: meta.id},
 			st: t.newState(w.path, &u),
+		}
+		if mode == modeZstd {
+			// What it looks like now: its first run may start at once
+			// (archive starts a run only on a file that held still since
+			// it was last looked at).
+			tr.cp.Size, tr.cp.MTime = meta.size, meta.mtime
 		}
 		t.files[w.path] = tr
 		t.dirty = true
@@ -108,30 +123,89 @@ func (t *Tailer) process(p *pass, w *work) {
 		}
 	}
 
-	if mode != modeTail && p.budget <= 0 {
-		// Whole-file formats cannot stop halfway; when this poll's byte
-		// budget is spent they wait for the next one.
-		tr.more = true
-		t.dirty = true
+	if mode == modeZstd {
+		kept = t.archive(p, tr, w.parser, f, meta)
 		return
 	}
-	if mode == modeZstd && t.arch != nil && t.arch.path != w.path {
-		// One archive is read at a time: only one file and one decoder
-		// are ever held open between polls. This one waits its turn.
-		if !tr.more {
-			tr.more = true
-			t.dirty = true
-		}
+	if mode != modeTail && p.budget <= 0 {
+		// A whole document cannot be read halfway; when this poll's byte
+		// budget is spent it waits for the next poll. It does not make
+		// that poll come at once (More).
+		tr.more = true
+		t.dirty = true
 		return
 	}
 	switch mode {
 	case modeTail:
 		t.tail(p, tr, w.parser, f, meta)
-	case modeZstd:
-		kept = t.archive(p, tr, w.parser, f, meta)
 	case modeDocument:
 		t.document(p, tr, w.parser, f, meta)
 	}
+}
+
+// acctOf names the account a root belongs to, for the archives' turns.
+func acctOf(u event.User) string {
+	if u.ID != "" {
+		return u.ID
+	}
+	return u.Name
+}
+
+// archives processes the compressed archives of a poll. Only one archive is
+// read at a time, so that only one file and one decoder are held open
+// between polls. The run in progress goes on first; the slot it leaves, or
+// found free, goes to the others in the order of archiveTurns, so that one
+// account's archives, many or changing, do not keep another account's
+// waiting for more than one archive's run.
+func (t *Tailer) archives(p *pass, todo []work, idx []int) {
+	held := ""
+	if t.arch != nil {
+		held = t.arch.path
+		for _, i := range idx {
+			if todo[i].path == held {
+				t.process(p, &todo[i])
+				break
+			}
+		}
+	}
+	for _, i := range t.archiveTurns(todo, idx) {
+		if p.ctx.Err() != nil {
+			return
+		}
+		if todo[i].path != held {
+			t.process(p, &todo[i])
+		}
+	}
+}
+
+// archiveTurns orders archives for the slot: first the accounts after the
+// one whose archive began the last run, then those before it, each in path
+// order, and that account's own archives last, starting after the one it
+// last read.
+func (t *Tailer) archiveTurns(todo []work, idx []int) []int {
+	out := append([]int(nil), idx...)
+	rank := func(i int) int {
+		switch a := acctOf(todo[i].user); {
+		case a > t.turnAcct:
+			return 0
+		case a < t.turnAcct:
+			return 1
+		case todo[i].path > t.turnPath:
+			return 2
+		}
+		return 3
+	}
+	sort.SliceStable(out, func(x, y int) bool {
+		wx, wy := &todo[out[x]], &todo[out[y]]
+		if rx, ry := rank(out[x]), rank(out[y]); rx != ry {
+			return rx < ry
+		}
+		if ax, ay := acctOf(wx.user), acctOf(wy.user); ax != ay {
+			return ax < ay
+		}
+		return wx.path < wy.path
+	})
+	return out
 }
 
 func sessionOf(tr *tracked) string {
@@ -233,7 +307,7 @@ func (t *Tailer) prime(tr *tracked, parser Parser, f *os.File, upTo int64) {
 // timestamp" that belongs to old records.
 func quiesce(st *FileState) {
 	st.Lines, st.Unknown, st.Malformed, st.Oversize = 0, 0, 0, 0
-	st.Pending, st.pendOrder, st.hints, st.unknownKinds = nil, nil, nil, nil
+	st.Pending, st.pendOrder, st.hints, st.unknownKinds, st.typed = nil, nil, nil, nil, nil
 	st.lastTS = time.Time{}
 }
 
@@ -286,6 +360,9 @@ func (t *Tailer) tail(p *pass, tr *tracked, parser Parser, f *os.File, meta file
 		evs, _ := parser.ParseLine(line, tr.st)
 		p.evs = append(p.evs, evs...)
 	})
+	if res.more {
+		p.left = true
+	}
 	if res.offset != tr.cp.Offset || res.oversize > 0 {
 		tr.lastRead = p.now.Unix()
 	}
@@ -324,6 +401,50 @@ func (t *Tailer) closeArchive() {
 	t.arch = nil
 }
 
+// What note finds of an archive that is not being read.
+const (
+	archiveDone    = iota // read to its end, or given up, and nothing new since
+	archiveChanged        // changed since it was last looked at
+	archiveReady          // unread content, and unchanged since it was last looked at
+)
+
+// note compares an archive that is not being read with the checkpoint of
+// what was last seen of it. One that changed is noted and read again from
+// its start, but only once it has held still for a poll: a file that
+// changes before every poll is never expanded. Another file in its place
+// starts its count of restarts afresh; one given up after too many
+// restarts stays given up while it is the same file. An archive that is
+// ready is marked as having content to read.
+func (t *Tailer) note(tr *tracked, meta fileMeta) int {
+	if tr.cp.FileID != meta.id {
+		tr.restarts = 0
+	}
+	same := tr.cp.FileID == meta.id && tr.cp.Size == meta.size && tr.cp.MTime == meta.mtime
+	switch {
+	case tr.restarts >= maxArchiveRestarts:
+		if !same || tr.more || tr.cp.Offset != meta.size {
+			tr.cp = Checkpoint{Offset: meta.size, Size: meta.size, FileID: meta.id, MTime: meta.mtime}
+			tr.more, tr.lazy = false, false
+			t.dirty = true
+		}
+		return archiveDone
+	case !same:
+		tr.cp = Checkpoint{FileID: meta.id, Size: meta.size, MTime: meta.mtime}
+		tr.more, tr.lazy = true, false
+		t.dirty = true
+		return archiveChanged
+	case !tr.more && tr.cp.Offset == meta.size:
+		// This very file has been read to its end. It is looked at again
+		// only where metadata lags (statLazy), and there is nothing to do.
+		return archiveDone
+	}
+	if !tr.more {
+		tr.more = true
+		t.dirty = true
+	}
+	return archiveReady
+}
+
 // archive reads a compressed rollout. There is nothing to tail: the archive
 // is written once, after the session went idle. It is read as a stream and
 // charged to the poll's byte budget by what it expands to, so a small file
@@ -334,19 +455,47 @@ func (t *Tailer) closeArchive() {
 // reports whether it kept f.
 func (t *Tailer) archive(p *pass, tr *tracked, parser Parser, f *os.File, meta fileMeta) (kept bool) {
 	run := t.arch
-	same := func(id string, size, mtime int64) bool {
-		return id == meta.id && size == meta.size && mtime == meta.mtime
+	if run != nil && run.path != tr.path {
+		// Another archive holds the slot; this one waits its turn
+		// (archives).
+		t.note(tr, meta)
+		return false
 	}
-	if run != nil && !same(run.id, run.size, run.mtime) {
+	if run != nil && (run.id != meta.id || run.size != meta.size || run.mtime != meta.mtime) {
 		// Rewritten or replaced while it was being read: what follows in
-		// the old file no longer exists. Start over on the new one.
+		// the old file no longer exists. The run ends and the slot goes
+		// to the next archive in turn; this one is read again from its
+		// start once it has held still for a poll (note), so an archive
+		// that keeps changing neither keeps the others waiting nor makes
+		// every poll expand it again.
 		t.closeArchive()
-		run = nil
-		tr.more = false
+		if run.id != meta.id {
+			tr.restarts = 0 // another file in its place
+		}
+		tr.restarts++
+		tr.more, tr.lazy = true, false
+		t.dirty = true
+		if tr.restarts >= maxArchiveRestarts {
+			// Not read again while it is this file: what was read
+			// stands, and that is said once.
+			tr.cp = Checkpoint{Offset: meta.size, Size: meta.size, FileID: meta.id, MTime: meta.mtime}
+			tr.more, tr.lastRead = false, p.now.Unix()
+			p.problem(ProblemArchiveAbandoned, tr.path, sessionOf(tr),
+				fmt.Sprintf("archive changed %d times while it was being read; what was read stands, the rest is not read until another file takes its place", tr.restarts))
+			return false
+		}
+		tr.cp = Checkpoint{FileID: meta.id, Size: meta.size, MTime: meta.mtime}
+		return false
 	}
-	if run == nil && !tr.more && tr.cp.Offset == meta.size && same(tr.cp.FileID, tr.cp.Size, tr.cp.MTime) {
-		// This very file has been read to its end. It is looked at again
-		// only where metadata lags (statLazy), and there is nothing to do.
+	if run == nil && t.note(tr, meta) != archiveReady {
+		return false
+	}
+	if p.budget <= 0 {
+		// An archive whose turn it is, or the run in progress, waits
+		// for the next poll's budget, and that poll may come at once.
+		tr.more = true
+		t.dirty = true
+		p.left = true
 		return false
 	}
 	if run == nil {
@@ -359,15 +508,17 @@ func (t *Tailer) archive(p *pass, tr *tracked, parser Parser, f *os.File, meta f
 			return false
 		}
 		run = &archiveRun{path: tr.path, f: f, dec: dec, sc: newLineScanner(dec, t.o.MaxLine), id: meta.id, size: meta.size, mtime: meta.mtime}
-		if tr.more && tr.cp.Offset > 0 && same(tr.cp.FileID, tr.cp.Size, tr.cp.MTime) {
+		if tr.more && tr.cp.Offset > 0 {
 			// A run of this same file was cut short (restart, or its
 			// file was out of reach for a poll): the parser state is the
 			// one of the checkpoint, and the lines before it are skipped.
+			// (note has reset the checkpoint of a file that changed.)
 			run.sc.skip = tr.cp.Offset
 		} else {
 			tr.st = t.newState(tr.path, tr.st.user)
 		}
 		t.arch, kept = run, true
+		t.turnAcct, t.turnPath = tr.acct, tr.path
 		p.archSeen = true
 	}
 
@@ -385,6 +536,9 @@ func (t *Tailer) archive(p *pass, tr *tracked, parser Parser, f *os.File, meta f
 		tr.lastRead = p.now.Unix()
 	}
 	if errors.Is(err, errStopped) || errors.Is(err, errPaused) {
+		if errors.Is(err, errPaused) {
+			p.left = true
+		}
 		// More to read: the next poll goes on from here. Should the run be
 		// lost first, the records after the checkpoint are read again;
 		// they have no log ids (Codex), so the repeated events carry the
@@ -399,6 +553,7 @@ func (t *Tailer) archive(p *pass, tr *tracked, parser Parser, f *os.File, meta f
 	t.closeArchive()
 	tr.cp = Checkpoint{Offset: meta.size, Size: meta.size, FileID: meta.id, MTime: meta.mtime}
 	tr.more, tr.lazy, tr.lastRead = false, false, p.now.Unix()
+	tr.restarts = 0
 	switch {
 	case errors.Is(err, errTooLarge):
 		// Not read again until it changes: what was read stands, the

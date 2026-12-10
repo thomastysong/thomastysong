@@ -86,7 +86,8 @@ const (
 	// most of a file is unknown (schema_drift).
 	ProblemUnknownRecord = "unknown_record"
 	// ProblemArchiveAbandoned: a compressed archive expanded past the
-	// bound on one archive. What was read up to there was handed on; the
+	// bound on one archive, or changed too often while it was being read
+	// (maxArchiveRestarts). What was read up to there was handed on; the
 	// rest of the archive is not read.
 	ProblemArchiveAbandoned = "archive_abandoned"
 )
@@ -141,6 +142,12 @@ type tracked struct {
 	lastSeen int64  // Unix seconds, last discovery
 	lastRead int64  // Unix seconds, last time bytes were consumed
 	st       *FileState
+	// restarts counts how often an archive changed while it was being
+	// read, since it was last read to its end (maxArchiveRestarts).
+	restarts int
+	// acct is the account of the root the file was last found under, for
+	// the archives' turns (archiveTurns).
+	acct string
 }
 
 // Tailer follows session logs across polls.
@@ -162,8 +169,12 @@ type Tailer struct {
 	// arch is the compressed archive whose reading a poll's byte budget
 	// cut short; the next poll continues it (archive).
 	arch *archiveRun
-	// spent: the last poll used up its byte budget (More).
-	spent bool
+	// turnAcct and turnPath are the account and path of the archive whose
+	// run began last; the next run goes to another account (archiveTurns).
+	turnAcct, turnPath string
+	// left: the last poll stopped, for want of byte budget, short of
+	// content it could have read (More).
+	left bool
 }
 
 // NewTailer returns a Tailer. Nothing is read until the first Poll, which
@@ -203,6 +214,9 @@ type pass struct {
 	// archSeen: the archive being read across polls was found again,
 	// readable, in this pass.
 	archSeen bool
+	// left: the byte budget ran out before a file whose content can be
+	// read now was read to its end.
+	left bool
 }
 
 func (p *pass) problem(kind, path, session, detail string) {
@@ -249,12 +263,30 @@ func (t *Tailer) Poll(ctx context.Context) (evs []*event.Event, probs []Problem,
 	t.adoptRenames(todo, found)
 
 	// Rotate the starting point so a file that eats the byte budget cannot
-	// starve the ones sorted after it poll after poll.
-	if n := len(todo); n > 0 {
-		start := t.rr % n
+	// starve the ones sorted after it poll after poll. The compressed
+	// archives share one place in the rotation: only one of them is read
+	// at a time, and archives decides whose turn it is.
+	var plain, archs []int
+	for i := range todo {
+		if modeOf(todo[i].parser, todo[i].path) == modeZstd {
+			archs = append(archs, i)
+		} else {
+			plain = append(plain, i)
+		}
+	}
+	places := len(plain)
+	if len(archs) > 0 {
+		places++
+	}
+	if places > 0 {
+		start := t.rr % places
 		t.rr++
-		for i := 0; i < n && ctx.Err() == nil; i++ {
-			t.process(p, &todo[(start+i)%n])
+		for i := 0; i < places && ctx.Err() == nil; i++ {
+			if k := (start + i) % places; k < len(plain) {
+				t.process(p, &todo[plain[k]])
+			} else {
+				t.archives(p, todo, archs)
+			}
 		}
 	}
 	// A partial listing proves nothing about what is missing.
@@ -271,7 +303,7 @@ func (t *Tailer) Poll(ctx context.Context) (evs []*event.Event, probs []Problem,
 	}
 
 	evs, probs = p.evs, p.probs
-	t.spent = p.budget <= 0
+	t.left = p.left
 	if t.dirty && !t.o.DeferCommit {
 		if serr := t.save(); serr != nil {
 			return evs, probs, fmt.Errorf("transcript: saving checkpoints: %w", serr)
@@ -280,15 +312,21 @@ func (t *Tailer) Poll(ctx context.Context) (evs []*event.Event, probs []Problem,
 	return evs, probs, ctx.Err()
 }
 
-// More reports whether the last Poll used up MaxPollBytes, so that there
-// may be more to read right now: a caller that is catching up polls again
-// at once instead of waiting for its next interval. It is true only after
-// a poll that read at least MaxPollBytes, so polling while it is true
-// always makes progress.
+// More reports whether the last Poll ran out of MaxPollBytes before it had
+// read content that can be read right now: complete lines appended to a log,
+// the rest of an archive being read, or an archive whose turn it is. A
+// caller that is catching up polls again at once instead of waiting for its
+// next interval. A budget spent on reading a whole document again, which
+// every change of the document asks for, or on an archive that changed
+// under the reader, does not count: those are read again at the caller's
+// own pace, however often their owner changes them. A whole document that
+// waits for budget waits for the next interval too, since two documents
+// that keep changing would otherwise keep each other waiting at full
+// speed. So polling while More is true reads what had to wait.
 func (t *Tailer) More() bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return t.spent
+	return t.left
 }
 
 // Close releases what the Tailer holds between polls: the file and decoder
@@ -377,7 +415,7 @@ func (t *Tailer) load(p *pass) {
 		t.files[path] = &tracked{
 			path: path, format: e.Format, cp: e.Checkpoint, tail: e.Tail,
 			skipping: e.Skipping, more: e.More, drift: e.Drift, lazy: e.State == nil && e.Offset > 0,
-			lastSeen: e.LastSeen, lastRead: e.LastRead, st: loadState(e.State, path),
+			lastSeen: e.LastSeen, lastRead: e.LastRead, st: loadState(e.State, path), restarts: e.Restarts,
 		}
 		t.files[path].st.key = t.key
 	}
@@ -389,6 +427,7 @@ func (t *Tailer) save() error {
 		e := &savedEntry{
 			Checkpoint: tr.cp, Format: tr.format, Tail: tr.tail, Skipping: tr.skipping,
 			More: tr.more, Drift: tr.drift, LastSeen: tr.lastSeen, LastRead: tr.lastRead,
+			Restarts: tr.restarts,
 		}
 		if !tr.lazy {
 			e.State = saveState(tr.st)

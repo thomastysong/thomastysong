@@ -189,6 +189,14 @@
 // every directory; Users read and execute on the bundle; the user modify on
 // their own spool directory). The data directory itself keeps the ACL the
 // installer gave it, because the hook reads its configuration there.
+// Status (and so `hawkbell doctor`) judges its owner and access list, and
+// those of hawkbell.yaml and the kill switch, with internal/platform/winacl
+// (dirstat_windows.go). The running daemon makes the same judgement at
+// start and again at the scan interval (permhealth.go): the heartbeat
+// counts the objects an account other than SYSTEM and Administrators can
+// change (permissions.insecure) and those it could not confirm as
+// administrator-only (permissions.unconfirmed), and each problem is logged
+// as a warning once, naming the path. Elsewhere these counters are absent.
 // UNVERIFIED: the Windows code is compiled and vetted only; it has not run
 // on Windows hardware.
 //

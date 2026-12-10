@@ -219,10 +219,13 @@ func ShellCommand(input map[string]any) (string, shellx.Dialect) {
 // command it amounts to when that process is a shell: the lines as typed,
 // without the line end that submits the last one. Carriage returns are line
 // ends on a terminal. Other control characters drive the terminal (Ctrl-C,
-// Ctrl-U, escape sequences) and are not part of any word; they are dropped
-// so that one of them in front of a command cannot hide its first word from
-// the shell rules. Line editing (backspace, history recall) is not
-// modelled.
+// Ctrl-U) and are not part of any word; they are dropped so that one of them
+// in front of a command cannot hide its first word from the shell rules. A
+// key that a terminal sends as an escape sequence (a cursor key, the
+// bracketed-paste markers around pasted text) is dropped whole, as the
+// shell's line editor reads it as one key (escapeEnd). Line editing is not
+// modelled: backspace, a cursor key that moves where the next characters
+// go, history recall.
 //
 // A line that is one bare word is left out. Target.Command is serialized,
 // and one word typed into a running process is far more often the answer
@@ -257,12 +260,49 @@ func typedCommand(v any) string {
 		switch c := s[i]; {
 		case c == '\r' || c == '\n':
 			flush()
+		case c == 0x1b:
+			i = escapeEnd(s, i)
 		case c == '\t' || c >= 0x20 && c != 0x7f:
 			line = append(line, c)
 		}
 	}
 	flush()
 	return cut(b.String(), maxTyped)
+}
+
+// escapeEnd returns the index of the last byte of the escape sequence that
+// starts with the ESC at s[i], in the forms readline reads as one key: CSI,
+// ESC [ then parameter bytes (0x30-0x3f) and a final byte (0x40-0x7e), as in
+// a cursor key or the bracketed-paste markers ESC [ 200 ~ and ESC [ 201 ~;
+// and SS3, ESC O and one printable byte. A CSI with no final byte where one
+// is due ends after its parameters: readline then takes what follows (a
+// blank, a tab) as typed text and runs the line, so it is kept. Intermediate
+// bytes are not taken for the same reason. Any other ESC is dropped alone:
+// readline reads ESC and a printable byte as Meta and that byte, and keeping
+// the byte errs toward detection. A line end is never part of a sequence.
+// Only the 7-bit forms exist here: in UTF-8 text the byte 0x9b is part of a
+// character, not a CSI.
+func escapeEnd(s string, i int) int {
+	if i+1 >= len(s) {
+		return i
+	}
+	switch s[i+1] {
+	case '[':
+		j := i + 2
+		for j < len(s) && s[j] >= 0x30 && s[j] <= 0x3f {
+			j++
+		}
+		if j < len(s) && s[j] >= 0x40 && s[j] <= 0x7e {
+			return j
+		}
+		return j - 1
+	case 'O':
+		if i+2 < len(s) && s[i+2] >= 0x20 && s[i+2] <= 0x7e {
+			return i + 2
+		}
+		return i + 1
+	}
+	return i
 }
 
 // bareWord reports whether w, a line without surrounding blanks, is a

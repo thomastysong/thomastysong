@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -188,31 +189,63 @@ func checkFluentBitAPI(ctx context.Context, c *http.Client, api string) ([]fbFin
 	return out, root.FluentBit.Version
 }
 
-// fbSection is one [INPUT]/[OUTPUT]/[SERVICE] block or YAML list entry,
-// with lower-cased keys.
+// fbSection is one [SERVICE]/[INPUT]/[FILTER]/[OUTPUT] block or YAML list
+// entry, with lower-cased keys.
 type fbSection struct {
-	kind  string // service | input | output
+	kind  string // service | input | filter | output (classic: any [NAME])
 	props map[string]string
 }
 
+// What one read of a configuration takes in, includes and all. Includes
+// can multiply: a file that includes another one many times, 8 levels
+// deep, would otherwise be read an exponential number of times.
+const (
+	maxFBFiles    = 64
+	maxFBBytes    = 16 << 20
+	maxFBSections = 4096
+)
+
+// fbBudget is what is left of those limits during one read.
+type fbBudget struct {
+	files, sections int
+	bytes           int64
+}
+
+// section takes one section from the budget.
+func (b *fbBudget) section(path string) error {
+	if b.sections--; b.sections < 0 {
+		return fmt.Errorf("%s: more than %d sections in the configuration and its includes", path, maxFBSections)
+	}
+	return nil
+}
+
 // readFluentBitConfig reads a YAML or classic configuration with its
-// includes (depth-limited, relative to the including file).
+// includes (depth-limited, relative to the including file), within the
+// limits above.
 func readFluentBitConfig(path string, depth int) ([]fbSection, error) {
+	return readFluentBitFile(path, depth, &fbBudget{files: maxFBFiles, sections: maxFBSections, bytes: maxFBBytes})
+}
+
+func readFluentBitFile(path string, depth int, bud *fbBudget) ([]fbSection, error) {
 	if depth > 8 {
 		return nil, fmt.Errorf("%s: includes nested too deeply", path)
 	}
-	b, err := readSmall(path, 4<<20)
+	if bud.files--; bud.files < 0 {
+		return nil, fmt.Errorf("%s: more than %d files in the configuration and its includes", path, maxFBFiles)
+	}
+	b, err := readSmall(path, min(4<<20, bud.bytes))
 	if err != nil {
 		return nil, err
 	}
+	bud.bytes -= int64(len(b))
 	ext := strings.ToLower(filepath.Ext(path))
 	if ext == ".yaml" || ext == ".yml" {
-		return readFluentBitYAML(path, b, depth)
+		return readFluentBitYAML(path, b, depth, bud)
 	}
-	return readFluentBitClassic(path, b, depth)
+	return readFluentBitClassic(path, b, depth, bud)
 }
 
-func readFluentBitYAML(path string, b []byte, depth int) ([]fbSection, error) {
+func readFluentBitYAML(path string, b []byte, depth int, bud *fbBudget) ([]fbSection, error) {
 	var doc struct {
 		Includes []string         `yaml:"includes"`
 		Service  map[string]any   `yaml:"service"`
@@ -223,13 +256,19 @@ func readFluentBitYAML(path string, b []byte, depth int) ([]fbSection, error) {
 	}
 	var out []fbSection
 	if doc.Service != nil {
+		if err := bud.section(path); err != nil {
+			return out, err
+		}
 		out = append(out, fbSection{kind: "service", props: lowerProps(doc.Service)})
 	}
-	for _, kind := range []string{"inputs", "outputs"} {
+	for _, kind := range []string{"inputs", "filters", "outputs"} {
 		for _, it := range doc.Pipeline[kind] {
 			m, ok := it.(map[string]any)
 			if !ok {
 				continue
+			}
+			if err := bud.section(path); err != nil {
+				return out, err
 			}
 			out = append(out, fbSection{kind: strings.TrimSuffix(kind, "s"), props: lowerProps(m)})
 		}
@@ -239,7 +278,7 @@ func readFluentBitYAML(path string, b []byte, depth int) ([]fbSection, error) {
 		if !filepath.IsAbs(p) {
 			p = filepath.Join(filepath.Dir(path), p)
 		}
-		more, err := readFluentBitConfig(p, depth+1)
+		more, err := readFluentBitFile(p, depth+1, bud)
 		if err != nil {
 			return out, err
 		}
@@ -270,7 +309,7 @@ func lowerProps(m map[string]any) map[string]string {
 	return out
 }
 
-func readFluentBitClassic(path string, b []byte, depth int) ([]fbSection, error) {
+func readFluentBitClassic(path string, b []byte, depth int, bud *fbBudget) ([]fbSection, error) {
 	var out []fbSection
 	var cur *fbSection
 	sc := bufio.NewScanner(bytes.NewReader(b))
@@ -287,7 +326,7 @@ func readFluentBitClassic(path string, b []byte, depth int) ([]fbSection, error)
 			}
 			matches, _ := filepath.Glob(p)
 			for _, m := range matches {
-				more, err := readFluentBitConfig(m, depth+1)
+				more, err := readFluentBitFile(m, depth+1, bud)
 				if err != nil {
 					return out, err
 				}
@@ -295,6 +334,9 @@ func readFluentBitClassic(path string, b []byte, depth int) ([]fbSection, error)
 			}
 		case strings.HasPrefix(l, "[") && strings.HasSuffix(l, "]"):
 			kind := strings.ToLower(strings.Trim(l, "[]"))
+			if err := bud.section(path); err != nil {
+				return out, err
+			}
 			out = append(out, fbSection{kind: kind, props: map[string]string{}})
 			cur = &out[len(out)-1]
 		case cur != nil:
@@ -306,8 +348,9 @@ func readFluentBitClassic(path string, b []byte, depth int) ([]fbSection, error)
 }
 
 // checkFluentBitConfig applies the transport contract to a configuration:
-// every tail input that reads the outbox buffers on the filesystem and
-// every output retries without limit.
+// every tail input that reads the outbox buffers on the filesystem, so
+// does every rewrite_tag filter that re-emits records shipped from this
+// host, and every output retries without limit.
 func checkFluentBitConfig(secs []fbSection, outbox string) []fbFinding {
 	var out []fbFinding
 	storagePath := ""
@@ -342,6 +385,25 @@ func checkFluentBitConfig(secs []fbSection, outbox string) []fbFinding {
 	if tails > 0 && storagePath == "" {
 		out = append(out, fbFinding{Code: "shipper.unsafe_config", Status: "warn", Detail: "service storage.path is not set: filesystem buffering is impossible"})
 	}
+	// rewrite_tag re-emits the records it matches from a buffer of its
+	// own, in memory unless emitter_storage.type says otherwise: records
+	// read while the destination was unreachable were lost at a restart
+	// although the input buffered them on the file system (0 of 300
+	// delivered; deploy/fluent-bit/VERIFIED.md, "File-system emitters").
+	// The emitter can use the file system only when storage.path is set;
+	// without it the inputs are reported instead.
+	if storagePath != "" {
+		for _, s := range secs {
+			if s.kind != "filter" || !strings.EqualFold(s.props["name"], "rewrite_tag") ||
+				strings.EqualFold(s.props["emitter_storage.type"], "filesystem") ||
+				!coversShippedTags(s.props["match"], s.props["match_regex"]) {
+				continue
+			}
+			name := firstNonEmpty(s.props["alias"], s.props["emitter_name"], s.props["match"], s.props["match_regex"])
+			out = append(out, fbFinding{Code: "shipper.unsafe_config", Status: "warn",
+				Detail: fmt.Sprintf("rewrite_tag %s buffers in memory: records it holds are lost at a restart (0 of 300 in testing); set emitter_storage.type: filesystem", clip(name, 200))})
+		}
+	}
 	for _, s := range secs {
 		if s.kind != "output" {
 			continue
@@ -358,6 +420,68 @@ func checkFluentBitConfig(secs []fbSection, outbox string) []fbFinding {
 		}
 	}
 	return out
+}
+
+// shippedTagSpaces are the tag prefixes of the records the shipped
+// fragments read: hawkbell's outbox, its OpenTelemetry and Kubernetes
+// inputs, and the numbat and osquery results beside them.
+var shippedTagSpaces = []string{"hawkbell.", "numbat.", "osquery."}
+
+// shippedTagSamples stand for those tags where a filter matches by regular
+// expression (match_regex), which cannot be compared with a prefix: the
+// tags the fragments route to, and one a tail input's "hawkbell.*" gives a
+// file of the outbox.
+var shippedTagSamples = []string{
+	"hawkbell.activity", "hawkbell.detection", "hawkbell.inventory", "hawkbell.posture",
+	"hawkbell.health", "hawkbell.summary", "hawkbell.parse_error", "hawkbell.otel", "hawkbell.k8s",
+	"hawkbell.var.lib.hawkbell.outbox.activity-2026120100.ndjson",
+	"numbat.event", "numbat.finding", "osquery.results", "osquery.hawkbell",
+}
+
+// coversShippedTags reports whether a filter's match (a pattern in which
+// '*' stands for any run of characters) or match_regex takes records from
+// those tag spaces. A regular expression that is too long or that Go's
+// engine does not accept counts as covering them: the advice that follows
+// is safe whatever it matches.
+func coversShippedTags(match, matchRegex string) bool {
+	for _, ns := range shippedTagSpaces {
+		if match != "" && globCoversPrefix(match, ns) {
+			return true
+		}
+	}
+	if matchRegex == "" {
+		return false
+	}
+	if len(matchRegex) > 1024 {
+		return true
+	}
+	re, err := regexp.Compile(matchRegex)
+	if err != nil {
+		return true
+	}
+	for _, tag := range shippedTagSamples {
+		if re.MatchString(tag) {
+			return true
+		}
+	}
+	return false
+}
+
+// globCoversPrefix reports whether pattern p ('*' matches any run of
+// characters, everything else itself) matches some tag that starts with
+// prefix. One pass over the prefix.
+func globCoversPrefix(p, prefix string) bool {
+	for i := 0; i < len(prefix); i++ {
+		switch {
+		case i >= len(p):
+			return false
+		case p[i] == '*':
+			return true
+		case p[i] != prefix[i]:
+			return false
+		}
+	}
+	return true
 }
 
 // checkTailDB checks output.fluent_bit.tail_db as the daemon reads it: the

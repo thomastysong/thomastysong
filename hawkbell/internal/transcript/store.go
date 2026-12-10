@@ -48,7 +48,9 @@ type savedEntry struct {
 	Drift    bool   `json:"drift,omitempty"`
 	LastSeen int64  `json:"last_seen,omitempty"` // Unix seconds
 	// LastRead is when new bytes were last consumed, Unix seconds.
-	LastRead int64       `json:"last_read,omitempty"`
+	LastRead int64 `json:"last_read,omitempty"`
+	// Restarts: how often an archive changed while it was being read.
+	Restarts int         `json:"restarts,omitempty"`
 	State    *savedState `json:"state,omitempty"`
 }
 

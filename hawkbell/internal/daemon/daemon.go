@@ -66,6 +66,9 @@ type runEnv struct {
 	stdout        io.Writer
 	tick          time.Duration
 	maint         time.Duration
+	// perms judges who can change the data directory and the
+	// configuration files (permhealth.go); nil judges nothing.
+	perms func(cfg *config.Config) []DirStatus
 
 	// Test hooks; nil in production.
 	onTranscriptPrimed func()
@@ -84,6 +87,7 @@ func defaultEnv() runEnv {
 		stdout:        os.Stdout,
 		tick:          tickEvery,
 		maint:         maintenanceEvery,
+		perms:         permStatuses,
 	}
 }
 
@@ -165,6 +169,10 @@ type daemon struct {
 	earlyMu sync.Mutex
 	early   []*event.Event // health records produced before the pipeline existed
 
+	// permProblems: the permission problems last logged, by name and
+	// path (reportPermissions), so that each is logged once.
+	permProblems map[string]string
+
 	wg sync.WaitGroup
 }
 
@@ -219,6 +227,7 @@ func newDaemon(cfg *config.Config, log *slog.Logger, env runEnv) (_ *daemon, err
 	if d.layout, err = prepareLayout(cfg, env.admin, log); err != nil {
 		return nil, err
 	}
+	d.reportPermissions()
 	if err := d.refreshUsers(); err != nil {
 		log.Warn("account list unavailable", "error", err)
 	}
@@ -558,6 +567,7 @@ func (d *daemon) maintenanceLoop(ctx context.Context) error {
 	t := time.NewTicker(d.env.maint)
 	defer t.Stop()
 	var lastUsers, lastStatePrune, lastBundle time.Time
+	lastPerms := d.started // judged at start (newDaemon)
 	d.pruneOutbox(d.env.now())
 	for {
 		select {
@@ -595,6 +605,10 @@ func (d *daemon) maintenanceLoop(ctx context.Context) error {
 		if now.Sub(lastBundle) >= bundleCheckEvery {
 			lastBundle = now
 			d.bundle.check()
+		}
+		if now.Sub(lastPerms) >= permsEvery(d.cfg) {
+			lastPerms = now
+			d.reportPermissions()
 		}
 	}
 }

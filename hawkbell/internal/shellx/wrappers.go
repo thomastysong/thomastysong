@@ -225,6 +225,7 @@ func wrapXargs(a *analyzer, c *simple, in flow) (flow, int) {
 		a.xargsDeletes(o, in)
 	}
 	pos := o.pos
+	run := c
 	if in.piped && in.t != 0 {
 		// xargs builds arguments from its input, and they carry the
 		// input's taint: "curl u | xargs -I{} sh -c {}" is a download that
@@ -244,24 +245,25 @@ func wrapXargs(a *analyzer, c *simple, in flow) (flow, int) {
 					pos[i].dyn, pos[i].exp = true, true
 				}
 			}
-		} else if n := len(pos); n >= 2 && interpFor(commandName(pos[0])) != nil && codeOption(pos[n-1].s) {
-			// "xargs sh -c", "xargs -0 python3 -c": the interpreter's code
-			// argument is missing, so the first input word is the code.
-			// It is recorded here and no argument is added: a placeholder
-			// would be parsed as code by the interpreter's handler, and
-			// after any other command it would show up among that
-			// command's paths and packages.
-			a.interpreter(commandName(pos[0]))
-			if in.t&tDownload != 0 {
-				a.f.DownloadAndExecute = true
-			}
-			a.obfTaint(in.t)
+		} else {
+			// Without a placeholder the input words follow the last
+			// argument. When the command, behind any wrapper ("xargs
+			// sudo env sh -c"), is an interpreter whose code option is
+			// the last word ("xargs sh -c --", "xargs pwsh -co"), the
+			// first input word is its code. The interpreter's handler
+			// decides that from its own option syntax (tailCode). No
+			// argument is added: a placeholder would be parsed as code
+			// by the handler, and after any other command it would show
+			// up among that command's paths and packages.
+			cp := *c
+			cp.tailT = in.t
+			run = &cp
 		}
 	}
 	// The wrapped command gets its remaining arguments from xargs' input, so
 	// its argument list is incomplete: mark it dynamic.
 	n0 := len(a.f.Commands)
-	out := a.runInner(c, pos, in, false, true)
+	out := a.runInner(run, pos, in, false, true)
 	if fromFind && (findDel || a.deleterSince(n0)) {
 		prev := a.f.Commands[in.rep].Args
 		args := make([]arg, len(prev))
@@ -353,17 +355,6 @@ func (a *analyzer) xargsDeletes(o opts, in flow) {
 		}
 		a.del(strings.Trim(p, "'\""))
 	}
-}
-
-// codeOption reports an interpreter option that takes the program text as
-// its next argument: -c (also at the end of a cluster such as -lc), -e, -r,
-// --eval, -Command.
-func codeOption(s string) bool {
-	switch s {
-	case "-c", "-e", "-r", "--eval", "-Command", "-command":
-		return true
-	}
-	return len(s) > 2 && s[0] == '-' && s[1] != '-' && s[len(s)-1] == 'c'
 }
 
 // wrapFind runs every -exec/-execdir/-ok command and derives find's own

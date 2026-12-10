@@ -144,19 +144,26 @@ func isDevicePath(norm string) bool {
 	if !ok {
 		return false
 	}
-	for _, p := range []string{"mapper/", "md/", "disk/by-id/", "disk/by-uuid/", "disk/by-label/", "disk/by-path/",
-		"disk/by-partuuid/", "disk/by-partlabel/", "disk/by-diskseq/"} {
+	for _, p := range []string{"mapper/", "md/"} {
 		if rest, ok := strings.CutPrefix(d, p); ok {
 			// /dev/mapper/control is the device-mapper control node.
 			return rest != "" && !strings.Contains(rest, "/") && (p != "mapper/" || rest != "control")
 		}
 	}
+	if rest, ok := strings.CutPrefix(d, "disk/by-"); ok {
+		// Every /dev/disk/by-* directory (by-id, by-uuid, by-path,
+		// by-designator, by-loop-ref ...) holds links to block devices,
+		// one name each.
+		dir, name, ok := strings.Cut(rest, "/")
+		return ok && dir != "" && name != "" && !strings.Contains(name, "/")
+	}
 	return !strings.Contains(d, "/") && devNode(d)
 }
 
 // devNode reports a block-device node name: sda, sdb1, hda, vdb, xvdf1,
-// nvme0, nvme0n1, nvme0n1p2, mmcblk0p1, dm-0, md0, loop3, sr0, disk2,
-// disk2s1, rdisk2.
+// nvme0, nvme0n1, nvme0n1p2, nvme0c0n1 (a controller path), mmcblk0p1,
+// mmcblk0boot0, mmcblk0rpmb, mmcblk0gp1 (eMMC hardware partitions), dm-0,
+// md0, loop3, sr0, disk2, disk2s1, rdisk2.
 func devNode(d string) bool {
 	// digits cuts a run of digits off the front of s.
 	digits := func(s string) (rest string, ok bool) {
@@ -199,13 +206,24 @@ func devNode(d string) bool {
 	for _, f := range []struct {
 		prefix string
 		seps   string // separators of the numbered parts that may follow
-	}{{"nvme", "np"}, {"mmcblk", "p"}, {"dm-", ""}, {"md", "p"}, {"loop", "p"}, {"sr", ""}, {"rdisk", "s"}, {"disk", "s"}} {
+	}{{"nvme", "cnp"}, {"mmcblk", "p"}, {"dm-", ""}, {"md", "p"}, {"loop", "p"}, {"sr", ""}, {"rdisk", "s"}, {"disk", "s"}} {
 		rest, ok := strings.CutPrefix(d, f.prefix)
 		if !ok {
 			continue
 		}
 		if rest, ok = digits(rest); !ok {
 			return false
+		}
+		if f.prefix == "mmcblk" {
+			if rest == "rpmb" {
+				return true
+			}
+			for _, hw := range []string{"boot", "gp"} {
+				if r, ok := strings.CutPrefix(rest, hw); ok {
+					r, ok = digits(r)
+					return ok && r == ""
+				}
+			}
 		}
 		for i := 0; i < len(f.seps); i++ {
 			rest = parts(rest, f.seps[i])

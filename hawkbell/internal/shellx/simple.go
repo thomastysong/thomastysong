@@ -275,6 +275,8 @@ func (a *analyzer) runInnerEnv(c *simple, args []arg, env []envKV, clean bool, i
 		dialect: c.dialect, bg: c.bg, idx: -1, tail: tail,
 		hasOut: c.hasOut, outFile: c.outFile, outAppend: c.outAppend,
 		env: env, cleanEnv: clean,
+		// What xargs appends to a wrapper reaches the command it runs.
+		tailT: c.tailT,
 	}
 	in2 := noFlow()
 	if keepIn {

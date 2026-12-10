@@ -167,6 +167,20 @@ func (a *analyzer) interp(c *simple, d *interpDef, in flow, out *flow) (flow, bo
 	return noFlow(), false
 }
 
+// tailCode records an interpreter whose code option is the last word
+// written while xargs appends its input ("curl u | xargs sh -c", "xargs
+// -0 pwsh -co"): the first input word is the program text.
+func (a *analyzer) tailCode(c *simple) {
+	if c.tailT == 0 {
+		return
+	}
+	a.interpreter(c.name)
+	if c.tailT&tDownload != 0 {
+		a.f.DownloadAndExecute = true
+	}
+	a.obfTaint(c.tailT)
+}
+
 // stdinCode handles an interpreter that reads its program from stdin.
 func (a *analyzer) stdinCode(c *simple, d *interpDef, in flow) {
 	static, t, has := c.input(a, in)
@@ -211,8 +225,11 @@ func (a *analyzer) scriptArg(c *simple, script arg) {
 func (a *analyzer) shellInterp(c *simple, d *interpDef, in flow) {
 	args := c.rest()
 	var code *arg
-	stdinFlag := false
+	stdinFlag, hasC := false, false
 	i := 0
+	// sh, bash and dash read every option first; the code of -c is the
+	// first word after them, so "sh -c -- CODE", "sh -c -e CODE" and
+	// "sh -c -o errexit CODE" run CODE as "sh -c CODE" does.
 	for i < len(args) {
 		s := args[i].s
 		if s == "--" {
@@ -220,6 +237,8 @@ func (a *analyzer) shellInterp(c *simple, d *interpDef, in flow) {
 			break
 		}
 		if s == "-" {
+			// "-" ends the options as "--" does; without -c the program
+			// then comes from stdin.
 			stdinFlag = true
 			i++
 			break
@@ -237,7 +256,6 @@ func (a *analyzer) shellInterp(c *simple, d *interpDef, in flow) {
 			i++
 			continue
 		}
-		hasC := false
 		takes := 0
 		for j := 1; j < len(s); j++ {
 			switch s[j] {
@@ -250,16 +268,17 @@ func (a *analyzer) shellInterp(c *simple, d *interpDef, in flow) {
 			}
 		}
 		i += 1 + takes
-		if hasC {
-			if i < len(args) {
-				code = &args[i]
-				i++
-			}
-			break
-		}
 	}
 	if i > len(args) {
 		i = len(args)
+	}
+	if hasC {
+		if i < len(args) {
+			code = &args[i]
+			i++
+		} else {
+			a.tailCode(c)
+		}
 	}
 	switch {
 	case code != nil:
@@ -341,6 +360,8 @@ func (a *analyzer) scriptInterp(c *simple, d *interpDef, in flow) (flow, bool) {
 	// program's own arguments.
 	fileOps := d.lang == "perl" || d.lang == "ruby"
 	inPlace, loops := false, false
+	// tail: a code option is the last word, its code is still to come.
+	tail := false
 loop:
 	for i < len(args) {
 		s := args[i].s
@@ -368,6 +389,8 @@ loop:
 		case isCode(s):
 			if i+1 < len(args) {
 				codes = append(codes, args[i+1])
+			} else {
+				tail = true
 			}
 			i += 2
 			if !d.cluster {
@@ -407,6 +430,8 @@ loop:
 					} else if i+1 < len(args) {
 						codes = append(codes, args[i+1])
 						i++
+					} else {
+						tail = true
 					}
 					consumed = true
 					break
@@ -422,6 +447,8 @@ loop:
 					if i+1 < len(args) {
 						codes = append(codes, args[i+1])
 						i++
+					} else {
+						tail = true
 					}
 					consumed = true
 					break
@@ -430,6 +457,9 @@ loop:
 			_ = consumed
 			i++
 		}
+	}
+	if tail {
+		a.tailCode(c)
 	}
 	if len(codes) > 0 {
 		lang := d.lang
@@ -493,6 +523,11 @@ func (a *analyzer) awkInterp(c *simple, d *interpDef) {
 		inPlace = inPlace || v.s == "inplace" || v.s == "inplace.awk"
 	}
 	pos := o.pos
+	if !o.has("-f", "--file") && len(pos) == 0 {
+		// The program is awk's first operand (or gawk's -e): with none
+		// written, it is the first word xargs appends.
+		a.tailCode(c)
+	}
 	if !o.has("-f", "--file") && len(pos) > 0 {
 		prog := pos[0].s
 		pos = pos[1:]
@@ -594,6 +629,8 @@ func (a *analyzer) denoInterp(c *simple, d *interpDef, in flow) {
 		case s == "eval" && c.name == "deno" || s == "-e" || s == "--eval" || s == "-p" || s == "--print":
 			if i+1 < len(args) {
 				a.runCode(c, d, args[i+1].s, args[i+1].t, args[i+1].dyn, in)
+			} else {
+				a.tailCode(c)
 			}
 			return
 		case s == "run" || s == "x" && c.name == "bun":
@@ -671,8 +708,12 @@ func (a *analyzer) pwshLaunch(c *simple, d *interpDef, in flow) {
 		}
 		// Split at the colon before lower-casing: lower-casing changes the
 		// byte length of some runes, so an offset in the lower-cased name is
-		// not one in s.
+		// not one in s. pwsh also takes "--" ("--command"), and an MSYS
+		// shell hands "//c" to a native program as "/c".
 		p, val := s[1:], ""
+		if strings.HasPrefix(s, "--") || strings.HasPrefix(s, "//") {
+			p = s[2:]
+		}
 		if j := strings.IndexByte(p, ':'); j > 0 {
 			p, val = p[:j], p[j+1:]
 		}
@@ -683,6 +724,8 @@ func (a *analyzer) pwshLaunch(c *simple, d *interpDef, in flow) {
 			var t taint
 			if enc == "" && i+1 < len(args) {
 				enc, t = args[i+1].s, args[i+1].t
+			} else if enc == "" {
+				a.tailCode(c)
 			}
 			a.obf("encoded_command")
 			a.interpreter(c.name)
@@ -712,6 +755,8 @@ func (a *analyzer) pwshLaunch(c *simple, d *interpDef, in flow) {
 			}
 			if len(rest) > 0 {
 				a.runCode(c, d, joinArgs(rest), anyTaint(rest), anyDyn(rest), in)
+			} else {
+				a.tailCode(c)
 			}
 			return
 		case psPrefix(p, "file", 1):
@@ -736,6 +781,11 @@ func (a *analyzer) pwshLaunch(c *simple, d *interpDef, in flow) {
 			}
 		}
 	}
+	if c.name == "powershell" || c.name == "powershell_ise" {
+		// Windows PowerShell runs its first bare argument as -Command
+		// (pwsh runs it as -File), so what xargs appends is the command.
+		a.tailCode(c)
+	}
 	if in.piped || c.stdin != nil {
 		a.stdinCode(c, d, in)
 	}
@@ -751,10 +801,13 @@ func (a *analyzer) cmdLaunch(c *simple, d *interpDef, in flow) {
 	args := c.rest()
 	for i := 0; i < len(args); i++ {
 		l := strings.ToLower(args[i].s)
-		if l == "/c" || l == "/k" || l == "/r" || l == "-c" {
+		// "//c" is how an MSYS shell (Git Bash) passes "/c" to cmd.
+		if l == "/c" || l == "/k" || l == "/r" || l == "-c" || l == "//c" || l == "//k" || l == "//r" {
 			rest := args[i+1:]
 			if len(rest) > 0 {
 				a.runCode(c, d, cmdTail(rest), anyTaint(rest), anyDyn(rest), in)
+			} else {
+				a.tailCode(c)
 			}
 			return
 		}

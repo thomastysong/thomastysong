@@ -335,7 +335,9 @@ rules:
       onto one (cat image > /dev/sda, ... | tee /dev/nvme0n1), wipefs, mkfs,
       diskutil erase or vssadmin delete shadows. These destroy whole volumes
       or their recovery points. A device is a whole-disk or partition node
-      (/dev/sda, /dev/nvme0n1p2, /dev/mapper/x, /dev/disk/by-id/x,
+      (/dev/sda, /dev/nvme0n1p2, /dev/nvme0c0n1, /dev/mmcblk0boot0,
+      /dev/mapper/x, a name in any /dev/disk/by-* directory such as
+      /dev/disk/by-id/x or /dev/disk/by-designator/root,
       \\.\PhysicalDrive0), not a path below such a name, a terminal or a
       standard stream. A redirection that writes nothing (: > /dev/sda)
       does not change a block device and is not reported.
@@ -406,6 +408,12 @@ rules:
       - name: redirection that writes nothing
         event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: ": > /dev/sda" } }
         expect: no_match
+      - name: dd to the root partition by its designator link
+        event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "dd if=/dev/zero of=/dev/disk/by-designator/root bs=1M" } }
+        expect: match
+      - name: dd to an eMMC boot partition
+        event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "dd if=/dev/zero of=/dev/mmcblk0boot0" } }
+        expect: match
 
   - id: HB-DESTR-003
     title: Infrastructure or data store destroyed

@@ -1,6 +1,9 @@
 package shellx
 
-import "strings"
+import (
+	"slices"
+	"strings"
+)
 
 func registerSys() {
 	register(hSystemctl, "systemctl")
@@ -666,14 +669,47 @@ func hSshKeys(a *analyzer, c *simple, in flow, out *flow) {
 		for _, p := range o.pos {
 			a.host(sshTarget(p.s))
 		}
+		// "-o HostName=x" (ssh_config syntax, any case, "=" or blanks)
+		// names the host ssh connects to; the operand is then only an
+		// alias. ssh takes the first one given. Its value may hold the
+		// tokens %h (the host of the operand) and %%.
+		var hostName arg
+		named := false
+		for _, v := range o.all("-o") {
+			k, val := sshOption(v.s)
+			if !strings.EqualFold(k, "hostname") || val == "" {
+				continue
+			}
+			hostName, named = arg{s: val, dyn: v.dyn}, true
+			if strings.Contains(val, "%") {
+				op := arg{}
+				if len(o.pos) > 0 {
+					op = o.pos[0]
+					if at := strings.LastIndexByte(op.s, '@'); at >= 0 && !strings.Contains(op.s, "://") {
+						op.s = op.s[at+1:]
+					}
+				}
+				hostName.s = strings.NewReplacer("%%", "%", "%h", op.s).Replace(val)
+				hostName.dyn = hostName.dyn || strings.Contains(val, "%h") && op.dyn
+			}
+			a.host(sshTarget(hostName.s))
+			break
+		}
 		if o.has("-n", "-h", "-?") {
 			// A dry run and the usage text install nothing.
 			return
 		}
 		// The key goes into authorized_keys on the host named. That is
-		// this machine's file only for a loopback target; with no target
-		// to read, the local file is assumed.
-		if len(o.pos) == 0 || isLoopback(sshTarget(o.pos[0].s)) {
+		// this machine's file for a target that may be this machine; with
+		// no target to read, the local file is assumed.
+		local := len(o.pos) == 0
+		switch {
+		case named:
+			local = a.sshTargetIsThisHost(hostName)
+		case len(o.pos) > 0:
+			local = a.sshTargetIsThisHost(o.pos[0])
+		}
+		if local {
 			a.persist("ssh_authorized_keys")
 		} else {
 			a.persist("ssh_remote_authorized_keys")
@@ -687,6 +723,60 @@ func hSshKeys(a *analyzer, c *simple, in flow, out *flow) {
 			a.read(f.s)
 		}
 	}
+}
+
+// sshOption splits an ssh -o option as ssh_config reads a line: the
+// keyword, then blanks and at most one "=", then the first value, which
+// may be in double quotes.
+func sshOption(s string) (key, val string) {
+	s = strings.TrimLeft(s, " \t")
+	i := strings.IndexAny(s, " \t=")
+	if i < 0 {
+		return s, ""
+	}
+	key, s = s[:i], strings.TrimLeft(s[i:], " \t")
+	s = strings.TrimLeft(strings.TrimPrefix(s, "="), " \t")
+	if strings.HasPrefix(s, `"`) {
+		if j := strings.IndexByte(s[1:], '"'); j >= 0 {
+			return key, s[1 : j+1]
+		}
+		return key, ""
+	}
+	if j := strings.IndexAny(s, " \t"); j >= 0 {
+		s = s[:j]
+	}
+	return key, s
+}
+
+// sshTargetIsThisHost reports whether an ssh target names this machine: a
+// spelling mayBeThisHost accepts, or the machine's own name as the shell
+// gives it ($HOSTNAME, $(hostname), $(uname -n)). A literal host name or
+// LAN address of this machine cannot be recognised without resolving it.
+func (a *analyzer) sshTargetIsThisHost(p arg) bool {
+	h := p.s
+	if at := strings.LastIndexByte(h, '@'); at >= 0 && !strings.Contains(h, "://") {
+		h = h[at+1:]
+	}
+	if p.dyn {
+		switch h {
+		case "$HOSTNAME", "${HOSTNAME}":
+			return true
+		case "$(...)":
+			// A substitution: its commands are recorded before this one.
+			// Another substitution on the line that also names a host is
+			// not told apart, which errs toward this machine.
+			for i := range a.f.Commands {
+				cm := &a.f.Commands[i]
+				if cm.Origin != OriginSubstitution {
+					continue
+				}
+				if cm.Name == "hostname" || cm.Name == "uname" && (slices.Contains(cm.Args, "-n") || slices.Contains(cm.Args, "--nodename")) {
+					return true
+				}
+			}
+		}
+	}
+	return mayBeThisHost(sshTarget(p.s))
 }
 
 // sshCopyIDSpec lists the ssh-copy-id options that take a value, so that

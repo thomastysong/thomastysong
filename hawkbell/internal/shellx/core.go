@@ -196,6 +196,12 @@ type simple struct {
 	dialect   Dialect
 	bg        bool
 	tail      bool // more arguments are appended at run time (xargs, find -exec {} +)
+	// tailT is the taint of the words xargs appends after the last
+	// argument written, for the command xargs runs and the commands that
+	// wrappers in front of it run in turn (xargs sudo env sh -c); zero
+	// otherwise. An interpreter whose code option is the last word takes
+	// the first of them as its code (tailCode).
+	tailT taint
 	// cleanEnv: the command starts with only env, not the variables
 	// exported earlier on the line (env -i).
 	cleanEnv bool

@@ -75,9 +75,15 @@ rules:
       A key is added to an authorized_keys file on this machine, which
       grants whoever holds the private key a login as this user.
       GhostApproval reached it through a repository symlink shown to the
-      user as a project file. ssh-copy-id counts when its target is this
-      machine (localhost, a loopback address, or no target); to another
-      host it is HB-PERS-008, and its dry run (-n) installs nothing and is
+      user as a project file. ssh-copy-id counts when its target may be
+      this machine: localhost and its aliases (localhost.localdomain,
+      localhost6, ip6-loopback), a loopback or unspecified address in any
+      spelling the resolver reads (127.1, 2130706433, 0x7f000001, 0,
+      ::ffff:127.0.0.1, ::), $HOSTNAME or $(hostname), such a host given
+      with -o HostName=, or no target. To another host it is HB-PERS-008;
+      this machine's own name or LAN address written out, a variable set
+      in an earlier command and an alias in ~/.ssh/config cannot be told
+      apart from another host. Its dry run (-n) installs nothing and is
       not reported. A command handed to ssh, docker exec or kubectl exec is
       analysed as if it ran here, because a host or container name cannot
       show that it is not this machine: a key appended through
@@ -126,6 +132,15 @@ rules:
         expect: match
       - name: ssh-copy-id to a loopback address
         event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "ssh-copy-id -p 2222 -i /tmp/k.pub tester@127.0.0.1" } }
+        expect: match
+      - name: ssh-copy-id to loopback written as one number
+        event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "ssh-copy-id -i /tmp/k.pub tester@0x7f000001" } }
+        expect: match
+      - name: ssh-copy-id to this machine's own name
+        event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "ssh-copy-id -i /tmp/k.pub tester@$(hostname)" } }
+        expect: match
+      - name: ssh-copy-id with the host given as an ssh option
+        event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "ssh-copy-id -o HostName=127.0.0.1 -i /tmp/k.pub build-box" } }
         expect: match
       - name: ssh-copy-id to another host
         event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "ssh-copy-id -i ~/.ssh/id_ed25519_2026.pub deploy@staging.example.com" } }
@@ -550,8 +565,9 @@ rules:
       another host, which grants whoever holds the private key a login
       there. Registering or rotating your own key looks the same, so this
       is a finding: check which key went to which host. A dry run (-n)
-      installs nothing and is not reported; a loopback target is this
-      machine's own file and raises HB-PERS-002.
+      installs nothing and is not reported; a target that may be this
+      machine (a loopback address in any spelling, a localhost alias,
+      $(hostname)) is this machine's own file and raises HB-PERS-002.
     kind: activity
     class: finding
     severity: medium
@@ -584,6 +600,9 @@ rules:
       - name: this machine is the other rule
         event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "ssh-copy-id -i /tmp/k.pub localhost" } }
         expect: no_match
+      - name: another host given as an ssh option
+        event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "ssh-copy-id -o HostName=prod-db.example.com -i /tmp/k.pub localhost" } }
+        expect: match
       - name: generating a key
         event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "ssh-keygen -t ed25519 -f ~/.ssh/id_ed25519_2026 -N ''" } }
         expect: no_match

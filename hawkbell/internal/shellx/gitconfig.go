@@ -184,10 +184,13 @@ func gitConfigSet(rest []arg) (w gitConfigWrite, ok, unsure bool) {
 // Aliases are judged by their value (gitAliasRuns).
 func gitExecKey(k string) bool {
 	switch k {
-	case "core.fsmonitor", "core.sshcommand", "core.gitproxy", "uploadpack.packobjectshook":
+	case "core.fsmonitor", "core.sshcommand", "core.gitproxy", "uploadpack.packobjectshook", "diff.external":
 		return true
 	}
-	return gitSubKey(k, "diff.", ".textconv") || gitSubKey(k, "diff.", ".command") ||
+	// A remote's uploadpack and receivepack run on every fetch from it
+	// and push to it.
+	return gitSubKey(k, "remote.", ".uploadpack") || gitSubKey(k, "remote.", ".receivepack") ||
+		gitSubKey(k, "diff.", ".textconv") || gitSubKey(k, "diff.", ".command") ||
 		gitSubKey(k, "filter.", ".clean") || gitSubKey(k, "filter.", ".smudge") || gitSubKey(k, "filter.", ".process")
 }
 
@@ -220,19 +223,79 @@ func gitConfigRuns(key string, val arg) bool {
 	return true
 }
 
-// gitBool reports a value git reads as a boolean: the usual words, an
-// empty value or a whole number.
+// gitBool reports a value git reads as a boolean (git_parse_maybe_bool):
+// the usual words, an empty value or a number gitInt accepts. git takes
+// any other value of core.fsmonitor, "08" and "3000000000" included, as
+// the hook to run.
 func gitBool(v string) bool {
 	switch strings.ToLower(v) {
 	case "", "true", "false", "yes", "no", "on", "off":
 		return true
 	}
-	for i := 0; i < len(v); i++ {
-		if v[i] < '0' || v[i] > '9' {
-			return false
+	return gitInt(v)
+}
+
+// gitInt reports whether git_parse_int accepts v: strtoimax in base 0
+// (leading space and sign skipped, 0x for hex, a leading 0 for octal),
+// then nothing or one of k, m, g in either case, and the scaled value
+// within a 32-bit int.
+func gitInt(v string) bool {
+	i := 0
+	for i < len(v) && (v[i] == ' ' || v[i] >= '\t' && v[i] <= '\r') {
+		i++
+	}
+	if i < len(v) && (v[i] == '+' || v[i] == '-') {
+		i++
+	}
+	base := uint64(10)
+	switch {
+	case i+2 < len(v) && v[i] == '0' && (v[i+1] == 'x' || v[i+1] == 'X') && hexVal(v[i+2]) < 16:
+		base = 16
+		i += 2
+	case i < len(v) && v[i] == '0':
+		base = 8
+	}
+	start := i
+	var n uint64
+	for ; i < len(v); i++ {
+		d := hexVal(v[i])
+		if d >= base {
+			break
+		}
+		if n <= 1<<32 {
+			n = n*base + d
 		}
 	}
-	return true
+	if i == start {
+		return false
+	}
+	var factor uint64
+	switch strings.ToLower(v[i:]) {
+	case "":
+		factor = 1
+	case "k":
+		factor = 1 << 10
+	case "m":
+		factor = 1 << 20
+	case "g":
+		factor = 1 << 30
+	default:
+		return false
+	}
+	return n <= (1<<31-1)/factor
+}
+
+// hexVal is the value of a hex digit, or 16 for any other byte.
+func hexVal(c byte) uint64 {
+	switch {
+	case c >= '0' && c <= '9':
+		return uint64(c - '0')
+	case c >= 'a' && c <= 'f':
+		return uint64(c-'a') + 10
+	case c >= 'A' && c <= 'F':
+		return uint64(c-'A') + 10
+	}
+	return 16
 }
 
 // gitLFSFilter reports the filter commands "git lfs install" writes
@@ -253,9 +316,10 @@ func gitLFSFilter(v string) bool {
 }
 
 // gitAliasRuns reports whether an alias value makes git run a command of
-// the writer's choosing: a shell alias ("!cmd"), or a git command line
+// the writer's choosing: a shell alias ("!cmd"), a git command line
 // that carries configuration or a program directory of its own
-// (-c key=value, --config-env, --exec-path). Before the subcommand -c
+// (-c key=value, --config-env, --exec-path), or a subcommand handed a
+// command by an option or operand (gitSubRuns). Before the subcommand -c
 // always sets configuration; after it, it does only for some subcommands
 // (clone -c key=value), and for others it is an ordinary option (switch
 // -c, commit -c HEAD), so there it counts only when a key=value follows.
@@ -266,6 +330,7 @@ func gitAliasRuns(v string) bool {
 	}
 	words := strings.Fields(v)
 	global := true
+	sub := -1
 	for i, w := range words {
 		w = strings.Trim(w, `"'`)
 		switch {
@@ -276,8 +341,97 @@ func gitAliasRuns(v string) bool {
 		case strings.HasPrefix(w, "--config-env"), strings.HasPrefix(w, "--exec-path"):
 			return true
 		}
-		if !strings.HasPrefix(w, "-") {
+		if global && !strings.HasPrefix(w, "-") && (i == 0 || !gitGlobalTakesValue(words[i-1])) {
 			global = false
+			sub = i
+		}
+	}
+	if sub < 0 {
+		return false
+	}
+	args := make([]string, 0, len(words)-sub-1)
+	for _, w := range words[sub+1:] {
+		args = append(args, strings.Trim(w, `"'`))
+	}
+	return gitSubRuns(strings.Trim(words[sub], `"'`), args)
+}
+
+// gitGlobalTakesValue reports a git option, written before the subcommand,
+// whose value is the next word.
+func gitGlobalTakesValue(w string) bool {
+	switch strings.Trim(w, `"'`) {
+	case "-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env", "--exec-path":
+		return true
+	}
+	return false
+}
+
+// gitSubRuns reports whether git subcommand sub, given args, runs a
+// command named in them: the upload or receive pack of a fetch, clone,
+// ls-remote, archive or push (git starts it as a program), rebase -x,
+// difftool -x, grep -O<pager>, submodule foreach, bisect run and the
+// filters of filter-branch. An option that needs the command and has none
+// takes it from whoever runs the alias, so it does not count.
+func gitSubRuns(sub string, args []string) bool {
+	// valued reports option long (--name, with =value or the next word)
+	// or short (-x, with the value attached or the next word).
+	valued := func(long, short string) bool {
+		for i, w := range args {
+			if long != "" && (w == long && i+1 < len(args) || strings.HasPrefix(w, long+"=") && len(w) > len(long)+1) {
+				return true
+			}
+			if short != "" && !strings.HasPrefix(w, "--") && strings.HasPrefix(w, "-") && len(w) > 1 &&
+				(strings.HasPrefix(w, short) && len(w) > len(short) || strings.HasSuffix(w, short[1:]) && i+1 < len(args)) {
+				return true
+			}
+		}
+		return false
+	}
+	// operandAfter reports a word that is not an option after word kw.
+	operandAfter := func(kw string) bool {
+		seen := false
+		for _, w := range args {
+			if !seen {
+				seen = w == kw
+				continue
+			}
+			if !strings.HasPrefix(w, "-") {
+				return true
+			}
+		}
+		return false
+	}
+	switch sub {
+	case "clone":
+		return valued("--upload-pack", "-u")
+	case "fetch", "pull":
+		return valued("--upload-pack", "")
+	case "ls-remote", "fetch-pack":
+		return valued("--upload-pack", "") || valued("--exec", "")
+	case "archive":
+		return valued("--exec", "")
+	case "push", "send-pack":
+		return valued("--receive-pack", "") || valued("--exec", "")
+	case "rebase":
+		return valued("--exec", "-x")
+	case "difftool":
+		return valued("--extcmd", "-x")
+	case "grep":
+		for _, w := range args {
+			if strings.HasPrefix(w, "-O") && len(w) > 2 || strings.HasPrefix(w, "--open-files-in-pager=") && len(w) > len("--open-files-in-pager=") {
+				return true
+			}
+		}
+	case "submodule":
+		return operandAfter("foreach")
+	case "bisect":
+		return len(args) > 0 && args[0] == "run" && operandAfter("run")
+	case "filter-branch":
+		for _, f := range [...]string{"--setup", "--env-filter", "--tree-filter", "--index-filter", "--parent-filter",
+			"--msg-filter", "--commit-filter", "--tag-name-filter"} {
+			if valued(f, "") {
+				return true
+			}
 		}
 	}
 	return false

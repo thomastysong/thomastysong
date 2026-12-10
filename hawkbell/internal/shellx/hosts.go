@@ -3,6 +3,7 @@ package shellx
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"net/netip"
 	"strings"
 )
 
@@ -269,6 +270,88 @@ func isLoopback(h string) bool {
 		return true
 	}
 	return strings.HasPrefix(h, "127.") || strings.HasSuffix(h, ".localhost")
+}
+
+// mayBeThisHost reports whether a host an ssh client is given may be this
+// machine: a loopback name, a localhost alias of /etc/hosts, or an address
+// that getaddrinfo reads as 127/8, 0.0.0.0, ::1 or :: in any spelling it
+// accepts ("0", "2130706433", "0x7f000001", "0177.0.0.1", "0x7f.1",
+// "::ffff:127.0.0.1", "0:0:0:0:0:0:0:1"). It is wider than isLoopback on
+// purpose: it decides that a key lands in this machine's authorized_keys,
+// where a wrong yes only raises the class. isLoopback, which exempts
+// traffic from the exfiltration rules, stays literal.
+func mayBeThisHost(h string) bool {
+	if isLoopback(h) {
+		return true
+	}
+	switch h {
+	case "localhost.localdomain", "localhost4", "localhost6", "localhost4.localdomain4",
+		"localhost6.localdomain6", "ip6-loopback":
+		return true
+	}
+	if strings.Contains(h, ":") {
+		ip, err := netip.ParseAddr(h)
+		if err != nil {
+			return false
+		}
+		ip = ip.Unmap()
+		return ip.IsLoopback() || ip.IsUnspecified()
+	}
+	if v, ok := inetAton(h); ok {
+		return v>>24 == 127 || v == 0
+	}
+	return false
+}
+
+// inetAton parses an IPv4 address as glibc's inet_aton does: one to four
+// parts separated by dots, each decimal, octal (a leading 0) or hex (a
+// leading 0x), the last part filling the bytes that remain.
+func inetAton(s string) (uint32, bool) {
+	if s == "" || len(s) > 64 {
+		return 0, false
+	}
+	var parts [4]uint64
+	n := 0
+	for {
+		if n == len(parts) || s == "" || s[0] < '0' || s[0] > '9' {
+			return 0, false
+		}
+		base := uint64(10)
+		if s[0] == '0' {
+			base, s = 8, s[1:]
+			if s != "" && (s[0] == 'x' || s[0] == 'X') {
+				base, s = 16, s[1:]
+			}
+		}
+		var v uint64
+		for s != "" && s[0] != '.' {
+			d := hexVal(s[0])
+			if d >= base {
+				return 0, false
+			}
+			if v = v*base + d; v > 0xffffffff {
+				return 0, false
+			}
+			s = s[1:]
+		}
+		parts[n] = v
+		n++
+		if s == "" {
+			break
+		}
+		s = s[1:] // the dot
+	}
+	var out uint64
+	for i := 0; i < n-1; i++ {
+		if parts[i] > 0xff {
+			return 0, false
+		}
+		out |= parts[i] << (24 - 8*uint(i))
+	}
+	if parts[n-1] > 0xffffffff>>(8*uint(n-1)) {
+		return 0, false
+	}
+	return uint32(out | parts[n-1]), true
 }
 
 // allLoopback reports whether every destination is the local machine. Posting

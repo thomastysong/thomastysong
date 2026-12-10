@@ -15,6 +15,12 @@ import (
 // keeps its own copy of the names (it cannot import this package). This
 // test holds the two together: a flag added to a policy here must also be
 // added to internal/state/evict.go, and the other way round.
+func sorted(in []string) []string {
+	out := append([]string(nil), in...)
+	sort.Strings(out)
+	return out
+}
+
 func TestStateEvictionKnowsPolicyFlags(t *testing.T) {
 	keys := func(m map[string]string) []string {
 		out := make([]string, 0, len(m))
@@ -42,6 +48,16 @@ func TestStateEvictionKnowsPolicyFlags(t *testing.T) {
 			t.Errorf("%s: internal/state/evict.go protects\n  %q\nthe policy in this package fails on\n  %q\nmake the two lists equal",
 				table, g, w)
 		}
+	}
+
+	// The hooks policy covers the agents state keeps ahead of eviction.
+	if g, w := state.HookAgents(), vocabularyOf(loadCatalog(t)).hookAgents; !reflect.DeepEqual(sorted(g), sorted(w)) {
+		t.Errorf("agents: internal/state/evict.go protects unmanaged hooks of\n  %q\nthe hooks policy covers\n  %q\nmake the two lists equal", g, w)
+	}
+	// Both sides use one window: state protects rows for as long as the
+	// policies here look back, never shorter.
+	if DetectionLookback != state.PolicyLookback {
+		t.Errorf("DetectionLookback %v, state.PolicyLookback %v", DetectionLookback, state.PolicyLookback)
 	}
 
 	// The policies still filter on the columns the eviction order reads.

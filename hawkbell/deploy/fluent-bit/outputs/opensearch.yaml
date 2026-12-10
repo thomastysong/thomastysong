@@ -24,6 +24,16 @@
 # names itself (health.counters, summary.tool_calls, asset.detail) stay
 # with dynamic mapping, so their numbers stay numbers.
 #
+# The template also turns date detection off and maps the record's
+# timestamps (ts, emitted, @timestamp and the other times of the schema)
+# as dates. With date detection on, the first value an index sees in a
+# string field fixes its type. On Elasticsearch, an agent's shell command
+# "2026-12-10" made target.command a date, and every later record with an
+# ordinary command there, a finding included, was refused and sent again
+# for good (VERIFIED.md, "Date detection"). An index created under an
+# earlier version of this template keeps date detection on: install this
+# one, then recreate or reindex the index, or write to a new name.
+#
 # NOT RUN AGAINST OPENSEARCH. The template is the Elasticsearch one with
 # `flattened` replaced by OpenSearch's `flat_object` (OpenSearch 2.7 and
 # later) and without ignore_above; before relying on it, install it and

@@ -205,7 +205,14 @@ collects them.
   (default 1) to see that, and does not watch the daemon afterwards.
   `HAWKBELL_DISABLE=1` runs the command without hawkbell.
 - `in-image/devcontainer-feature/`: the same as a devcontainer Feature
-  (SKETCH, not run with the devcontainer CLI).
+  (SKETCH, not run with the devcontainer CLI). **The Feature does not fail
+  closed**: the devcontainer tooling runs a Feature's entrypoint as one line
+  of its own start script and keeps the container running whatever it
+  returns, so a daemon that stops while starting leaves the container
+  running without the sensor. The wrapper says exactly that in the
+  container log (a test runs it inside the start script the devcontainer
+  CLI 0.80.0 composes). Check the log, or `pgrep -f 'hawkbell run'` in the
+  container, after a rebuild.
 
 **The daemon runs only if the wrapper does.** A pod that sets `command:`,
 or `docker run --entrypoint`, replaces the image's ENTRYPOINT: no daemon
@@ -216,7 +223,7 @@ finding). Three ways to keep it:
 - set `args:` only (it replaces the image's CMD; the wrapper still runs.
   Under a kubelet at commit 1e07b36 such a pod ran the daemon);
 - put the wrapper first in `command:`:
-  `["/usr/local/bin/hawkbell-entrypoint.sh", "your", "command"]`;
+  `["/usr/local/share/hawkbell/hawkbell-entrypoint.sh", "your", "command"]`;
 - or do without a daemon: `sources.hooks.detect_in_hook: true` makes each
   hook evaluate the rules itself and append its findings to the spool
   (`go doc ./internal/hookcmd`, "Modes"), and `hawkbell ci exec`

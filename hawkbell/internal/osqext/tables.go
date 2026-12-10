@@ -91,7 +91,7 @@ func generator(src *source, def state.TableDef) table.GenerateFunc {
 			}
 			if attempt > 0 {
 				// Opened, but could not be read on two handles in a row.
-				return src.unusable(cause(err)), nil
+				return src.failed(ctx, def, h, err)
 			}
 		}
 	}
@@ -191,13 +191,25 @@ type source struct {
 	// What was last logged about an unusable database, and when.
 	logged   string
 	loggedAt time.Time
+
+	// damaged is the file a table could not be read from because it is
+	// damaged, and why; checkedAt is when that was last confirmed.
+	damaged    os.FileInfo
+	damagedErr error
+	checkedAt  time.Time
 }
 
 type handle struct {
 	st      *state.Store
+	fi      os.FileInfo
 	refs    int
 	retired bool
 }
+
+// damagedRecheckEvery is how often a file remembered as damaged is checked
+// again (SQLite's quick_check reads every page), in case it was repaired
+// in place.
+var damagedRecheckEvery = 10 * time.Minute
 
 func newSource(path string) *source { return &source{path: path} }
 
@@ -214,6 +226,13 @@ func (s *source) acquire() (*handle, error) {
 		}
 		return nil, err
 	}
+	if s.damaged != nil {
+		if !os.SameFile(s.damaged, fi) {
+			s.damaged, s.damagedErr = nil, nil // replaced: judged afresh
+		} else if err := s.recheckLocked(fi); err != nil {
+			return nil, err
+		}
+	}
 	// Same file, same mode: a file made writable for others after it was
 	// opened goes through the open checks again and is refused there.
 	if s.cur != nil && os.SameFile(s.fi, fi) && s.fi.Mode() == fi.Mode() {
@@ -228,8 +247,74 @@ func (s *source) acquire() (*handle, error) {
 		}
 		return nil, err
 	}
-	s.cur, s.fi = &handle{st: st, refs: 1}, fi
+	s.cur, s.fi = &handle{st: st, fi: fi, refs: 1}, fi
 	return s.cur, nil
+}
+
+// recheckLocked keeps refusing a file remembered as damaged (fi is the
+// same file now). When the file has changed since, or every
+// damagedRecheckEvery when it has not, it runs quick_check over it on a
+// fresh handle: once that passes, the file is served again.
+func (s *source) recheckLocked(fi os.FileInfo) error {
+	s.retireLocked()
+	same := fi.Size() == s.damaged.Size() && fi.ModTime().Equal(s.damaged.ModTime())
+	if same && time.Since(s.checkedAt) < damagedRecheckEvery {
+		return s.damagedErr
+	}
+	s.damaged, s.checkedAt = fi, time.Now()
+	st, err := state.OpenReadOnly(s.path)
+	if err == nil {
+		err = st.QuickCheck(context.Background())
+		st.Close()
+	}
+	if err != nil {
+		return s.damagedErr
+	}
+	s.damaged, s.damagedErr = nil, nil
+	return nil
+}
+
+// failed answers a query whose table could not be read on two handles in
+// a row (h is the second).
+//
+// Only a damaged file is ever answered with empty rows, and only when its
+// health table cannot vouch for it: while health still answers, a policy
+// may read a fresh heartbeat there in the same statement, and an empty
+// table here would pass it on a host that may hold the very row it looks
+// for. Such a query gets an error instead (Fleet shows no response, never
+// a pass), and the file is remembered as damaged, so that every later
+// query, health included, reads it as unusable: empty tables, every policy
+// fails and the host joins "sensor unhealthy". Anything else (a lock held
+// too long, a time-out) says nothing about the file: an error, never empty
+// rows, and nothing is remembered.
+func (s *source) failed(ctx context.Context, def state.TableDef, h *handle, err error) ([]map[string]string, error) {
+	if !state.Damaged(err) {
+		return nil, fmt.Errorf("%s: %w", def.OsqueryName(), err)
+	}
+	vouched := def.Name != "health" && s.healthAnswers(ctx)
+	why := fmt.Errorf("damaged: %w", cause(err))
+	s.mu.Lock()
+	if h.fi != nil {
+		s.damaged, s.damagedErr, s.checkedAt = h.fi, why, time.Now()
+	}
+	s.mu.Unlock()
+	rows := s.unusable(why)
+	if vouched {
+		return nil, fmt.Errorf("%s: %w", def.OsqueryName(), err)
+	}
+	return rows, nil
+}
+
+// healthAnswers reports whether the health table of the current file can
+// be read.
+func (s *source) healthAnswers(ctx context.Context) bool {
+	h, err := s.acquire()
+	if err != nil || h == nil {
+		return false
+	}
+	defer s.release(h)
+	_, err = h.st.QueryWhere(ctx, "health", nil, nil)
+	return err == nil
 }
 
 // unusableLogEvery is how often one reason for an unusable database is

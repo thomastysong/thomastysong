@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -50,6 +51,38 @@ func freeFormObjects(t reflect.Type, prefix string, seen map[reflect.Type]bool, 
 			}
 			freeFormObjects(f.Type, p, seen, out)
 		}
+	}
+}
+
+// timeFields lists the JSON paths of every event.Time in a record: the
+// values the sensor writes as timestamps.
+func timeFields(t reflect.Type, prefix string, seen map[reflect.Type]bool, out *[]string) {
+	for t.Kind() == reflect.Pointer || t.Kind() == reflect.Slice || t.Kind() == reflect.Array || t.Kind() == reflect.Map {
+		t = t.Elem()
+	}
+	if t == reflect.TypeOf(event.Time{}) {
+		*out = append(*out, prefix)
+		return
+	}
+	if t.Kind() != reflect.Struct || seen[t] {
+		return
+	}
+	seen[t] = true
+	defer delete(seen, t)
+	for i := 0; i < t.NumField(); i++ {
+		f := t.Field(i)
+		name, _, _ := strings.Cut(f.Tag.Get("json"), ",")
+		if !f.IsExported() || name == "-" {
+			continue
+		}
+		p := prefix
+		if !f.Anonymous || name != "" {
+			if name == "" {
+				name = f.Name
+			}
+			p = strings.TrimPrefix(prefix+"."+name, ".")
+		}
+		timeFields(f.Type, p, seen, out)
 	}
 }
 
@@ -99,6 +132,19 @@ func TestSearchIndexTemplates(t *testing.T) {
 			t.Errorf("%s is listed as sensor-keyed but is not a map in the record schema any more", p)
 		}
 	}
+	// Every timestamp is mapped as a date, so that with date detection
+	// off they still answer time ranges. @timestamp is the event time
+	// the es and opensearch outputs add (Logstash_Format off, which
+	// still writes Time_Key).
+	var dates []string
+	timeFields(reflect.TypeOf(event.Event{}), "", map[reflect.Type]bool{}, &dates)
+	for _, p := range []string{"ts", "emitted", "summary.started", "health.surfaces.last_event"} {
+		if !slices.Contains(dates, p) {
+			t.Fatalf("the schema walk found the timestamps %v, without %s", dates, p)
+		}
+	}
+	dates = append(dates, "@timestamp")
+	sort.Strings(dates)
 	dir := filepath.Join(root(t), "deploy", "fluent-bit", "outputs")
 	for _, tc := range []struct{ name, plugin, flat string }{
 		{"elasticsearch", "es", "flattened"},
@@ -115,7 +161,8 @@ func TestSearchIndexTemplates(t *testing.T) {
 				Template      struct {
 					Settings map[string]any `json:"settings"`
 					Mappings struct {
-						Properties map[string]any `json:"properties"`
+						DateDetection *bool          `json:"date_detection"`
+						Properties    map[string]any `json:"properties"`
 					} `json:"mappings"`
 				} `json:"template"`
 			}
@@ -129,11 +176,27 @@ func TestSearchIndexTemplates(t *testing.T) {
 					t.Errorf("%s: %s is mapped as %q, want %s: its key names would become index fields", file, p, got[p], tc.flat)
 				}
 			}
+			// With date detection on (the default), the first value a
+			// string field gets fixes its type for the life of the
+			// index: an agent's command "2026-12-10" makes
+			// target.command a date, and every later record with an
+			// ordinary command there is refused, and retried for ever.
+			if dd := tmpl.Template.Mappings.DateDetection; dd == nil || *dd {
+				t.Errorf("%s: mappings.date_detection is not false: a date-shaped first value makes a string field a date and the index refuses every later record with an ordinary value there", file)
+			}
+			for _, p := range dates {
+				if got[p] != "date" {
+					t.Errorf("%s: %s is mapped as %q, want date: with date detection off it would be a string and time ranges on it would not work", file, p, got[p])
+				}
+			}
 			// Nothing else is typed by the template: the rest of the
 			// schema is left to the destination's dynamic mapping.
 			for p, typ := range got {
+				if slices.Contains(dates, p) {
+					continue
+				}
 				if i := sort.SearchStrings(want, p); i == len(want) || want[i] != p {
-					t.Errorf("%s: %s is mapped as %s but is not a free-form object of the record", file, p, typ)
+					t.Errorf("%s: %s is mapped as %s but is not a free-form object or a timestamp of the record", file, p, typ)
 				}
 			}
 

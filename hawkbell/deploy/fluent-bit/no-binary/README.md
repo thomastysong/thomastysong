@@ -37,6 +37,22 @@ cited, from the design review in `docs/ASSUMPTIONS.md` or hawkbell's code):
   need `service.storage.path`.
 - The receiver is unauthenticated loopback: anything on the host can post
   events. Treat this stream as advisory.
+- What leaves the host is the normalized record, plus the export's
+  resource and scope attributes. `normalize.lua` returns no metadata, so
+  the raw attributes of each event (the whole `tool_parameters`, the
+  user's identity, prompts if the agent logs them) are not sent; until
+  that change the `http` and `s3` outputs sent them in an `__internal__`
+  object, `splunk` as indexed fields and `opentelemetry` as log
+  attributes. The resource and scope attributes (`service.name` and
+  whatever else the agent's OpenTelemetry SDK, or `OTEL_RESOURCE_ATTRIBUTES`
+  on the developer's machine, puts there) stay with each record: Fluent
+  Bit 5.2.0 gives a processor no way to drop them. `http` and `s3` send
+  them in `__internal__.group_attributes`, `splunk` as indexed fields
+  (with `host.name` as the event's host) and `opentelemetry` as the
+  resource. `es`, `opensearch`, `loki`, `file`, `azure_logs_ingestion`
+  (Sentinel) and `chronicle` sent the record alone; `kafka` was not run
+  (`deploy/fluent-bit/VERIFIED.md`, "No-binary records and the raw
+  OpenTelemetry attributes").
 
 Tested on Fluent Bit 5.2.0 with seven records shaped like Claude Code's
 `tool_result` and `permission_mode_changed` events, posted to the input

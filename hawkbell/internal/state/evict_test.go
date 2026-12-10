@@ -77,8 +77,10 @@ func TestDetectionFloodCannotHideHighFinding(t *testing.T) {
 	}{
 		{"another account floods medium findings", "high", dev, "medium", true, true},
 		{"the same account floods low findings", "critical", victim, "low", true, true},
-		{"a flood of forged high findings keeps the policy failing", "high", dev, "high", false, true},
-		{"a medium finding is ordinary and goes with the oldest", "medium", dev, "medium", false, false},
+		{"another account's forged high findings keep the policy failing and the finding", "high", dev, "high", true, true},
+		{"the same account's forged high findings keep the policy failing", "high", victim, "high", false, true},
+		{"another account's flood leaves a medium finding alone", "medium", dev, "medium", true, false},
+		{"a medium finding is ordinary and goes with the oldest", "medium", victim, "medium", false, false},
 		{"nothing to hide: the flood alone is not a violation", "", dev, "info", false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

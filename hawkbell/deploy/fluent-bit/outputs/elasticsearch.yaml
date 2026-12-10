@@ -25,6 +25,16 @@
 # names itself (health.counters, summary.tool_calls, asset.detail) stay
 # with dynamic mapping, so their numbers stay numbers.
 #
+# The template also turns date detection off and maps the record's
+# timestamps (ts, emitted, @timestamp, which this output adds, and the
+# other times of the schema) as dates. With date detection on, the first
+# value an index sees in a string field fixes its type: an agent's shell
+# command "2026-12-10" made target.command a date, and every later record
+# with an ordinary command there, a finding included, was refused and sent
+# again for good (VERIFIED.md, "Date detection"). An index created under
+# an earlier version of this template keeps date detection on: install
+# this one, then recreate or reindex the index, or write to a new name.
+#
 # Measured with this fragment, Fluent Bit 5.2.0 and Elasticsearch 8.15.3
 # (deploy/fluent-bit/VERIFIED.md, "Elasticsearch"): 367 records, of which
 # 120 activity records carried 16 new label keys and 16 new tool-input keys

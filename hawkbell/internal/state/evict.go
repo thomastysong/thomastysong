@@ -9,9 +9,18 @@ import "strings"
 // out with harmless ones and turn the policy green: an account that floods
 // findings, a home directory with thousands of MCP declarations, a burst of
 // agent processes. Every table a shipped policy reads therefore evicts the
-// rows that policy fails on last, and only then by age. A flood of rows the
-// policy does fail on can still displace an older one, but then the policy
-// keeps failing, which is the signal.
+// rows that policy fails on last, and only then by age.
+//
+// A policy that looks back over a window (no high finding, no bypass
+// session in PolicyLookback) protects its rows only while they are inside
+// that window: an account can date the records of its own spool in the
+// past, and rows no policy can see any more would otherwise fill the table
+// and push every newer finding out while the policy stays green. And since
+// any account can add findings, the detections table keeps each account's
+// newest share ahead of the others: a flood of forged findings, even of
+// ones the policy fails on, displaces the flooder's own rows first. Only
+// accounts that each fill their share together can still displace an
+// older violation, and then the policy keeps failing on theirs.
 //
 // For four tables the policy matches names from other packages' vocabulary
 // (catalog switches and setting flags, MCP risk flags, project control-file
@@ -45,6 +54,10 @@ var (
 	}
 	// riskyMCPFlags: mcp_servers.risk_flags values of the MCP policy.
 	riskyMCPFlags = []string{"unpinned_package", "inline_secret", "token_in_url"}
+	// hookAgents: agents.catalog_id values the hooks policy covers (the
+	// catalog products with a hook dialect hawkbell speaks); it fails on
+	// any of them whose hooks are not 'managed', '' included.
+	hookAgents = []string{"claude-code", "codex", "copilot-cli", "cursor", "cursor-agent", "gemini-cli"}
 	// autorunFlags: extensions.risk_flags values of the planted auto-run
 	// file policy, which looks at project control files only.
 	autorunFlags = []string{
@@ -65,6 +78,19 @@ func PolicyFlags() map[string][]string {
 		"mcp_servers":     append([]string(nil), riskyMCPFlags...),
 		"extensions":      append([]string(nil), autorunFlags...),
 	}
+}
+
+// HookAgents returns the catalog ids whose rows with hooks other than
+// 'managed' are evicted last from the agents table (see above).
+func HookAgents() []string { return append([]string(nil), hookAgents...) }
+
+// inList is a SQL predicate that is true when col equals one of vals.
+func inList(col string, vals []string) string {
+	parts := make([]string, len(vals))
+	for i, v := range vals {
+		parts[i] = quoteLiteral(v)
+	}
+	return col + " IN (" + strings.Join(parts, ", ") + ")"
 }
 
 // listHasAny is a SQL predicate that is true when the comma-separated list

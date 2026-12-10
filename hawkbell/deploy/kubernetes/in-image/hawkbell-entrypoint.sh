@@ -14,7 +14,8 @@
 # stdout is the agent's control channel, so hooks never write records there.
 #
 # A daemon that stops while it starts (a data directory it can not use, a
-# configuration that does not load) stops the container here, with the
+# configuration that does not load) stops the container here (the
+# ENTRYPOINT form; see below for the devcontainer Feature), with the
 # reason on stderr: without the daemon the hooks would spool to a directory
 # nobody reads while the container looks healthy. The wrapper watches the
 # daemon for HAWKBELL_START_WAIT seconds (default 1; start-up errors show
@@ -25,6 +26,13 @@
 # sets `command:` (or `docker run --entrypoint`) replaces it: no daemon
 # starts and nothing says so. Use `args:` there, or name this script first
 # in the command.
+#
+# The devcontainer Feature runs it differently (through
+# hawkbell-feature-entrypoint.sh, HAWKBELL_ENTRYPOINT_FORM=feature): the
+# devcontainer tooling starts each Feature entrypoint with no arguments as
+# one line of its own start script and keeps the container running whatever
+# it returns. There a daemon that stops while starting is reported, and the
+# container goes on without the sensor.
 #
 # This is telemetry, not a tamper-proof control: anyone who can run commands
 # in the container as its user can stop the daemon or edit what it reads.
@@ -41,6 +49,10 @@ if [ "${HAWKBELL_DISABLE:-0}" != 1 ] && [ -x "$HAWKBELL" ]; then
 	if ! kill -0 "$pid" 2>/dev/null || grep -q '^[0-9]* (.*) Z ' "/proc/$pid/stat" 2>/dev/null; then
 		code=0
 		wait "$pid" || code=$?
+		if [ "${HAWKBELL_ENTRYPOINT_FORM:-}" = feature ]; then
+			echo "hawkbell-entrypoint: the hawkbell daemon stopped while starting (exit $code); its own message is above. The container keeps running WITHOUT the sensor (a devcontainer Feature cannot stop it): the agents' hooks spool to a directory nothing reads. Fix the cause and restart the container; HAWKBELL_DISABLE=1 starts it without hawkbell." >&2
+			exit 1
+		fi
 		echo "hawkbell-entrypoint: the hawkbell daemon stopped while starting (exit $code); its own message is above. Stopping the container instead of running it without the sensor. HAWKBELL_DISABLE=1 runs the command without hawkbell." >&2
 		exit 1
 	fi

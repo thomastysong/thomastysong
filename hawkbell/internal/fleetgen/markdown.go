@@ -34,10 +34,13 @@ func (c *Content) renderMarkdown() []byte {
 	w("What auto table construction does not check: under ATC osquery opens the state database itself and reads " +
 		"whatever is at the path. The extension and the daemon refuse, on Linux and macOS, a database that is not a " +
 		"regular file, is not owned by the account they run as, or is writable by group or others (or lies in a " +
-		"directory like that); under the extension such a file, like a damaged one, reads as empty tables, so the " +
-		"host fails the policies and joins \"hawkbell sensor unhealthy\". Under ATC a damaged file also reads as " +
-		"empty, but a file that other accounts can write is read as it is. Where that matters, use the extension " +
-		"tier.\n\n")
+		"directory like that); under the extension such a file, like one that is not a database or one with " +
+		"damaged pages, reads as empty tables, so the host fails the policies and joins \"hawkbell sensor " +
+		"unhealthy\" (a damaged file from the query that first meets the damage on: that one query gets no " +
+		"response). Under ATC a file that is not a database also reads as empty, but a file with some damaged " +
+		"tables is read as osquery reads it: the damaged tables are empty while the health table still answers, " +
+		"so a policy over a damaged table can pass. A file that other accounts can write is read as it is. Where " +
+		"that matters, use the extension tier.\n\n")
 
 	w("## State database paths\n\n| OS | state database | binary |\n|---|---|---|\n")
 	for _, p := range Platforms {

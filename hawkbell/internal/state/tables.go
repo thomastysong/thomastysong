@@ -48,6 +48,12 @@ type TableDef struct {
 	rowCap   int
 	extra    string
 	indexes  []string
+
+	// share, when set, is how many rows one account (the column shareBy)
+	// keeps ahead of everyone else's once the table is full: an account's
+	// rows beyond its newest share go first, in evict order.
+	share   int
+	shareBy string
 }
 
 // OsqueryName is the table name inside osquery.
@@ -155,7 +161,8 @@ var Tables = []TableDef{
 		},
 		key:      []string{"asset_id"},
 		internal: assetInternal,
-		evict: "(removed_at = '') ASC, (hooks NOT IN ('', 'managed', 'unsupported') OR " +
+		evict: "(removed_at = '') ASC, (hooks NOT IN ('', 'managed', 'unsupported') OR (" +
+			inList("catalog_id", hookAgents) + " AND hooks != 'managed') OR " +
 			listHasAny("risk_flags", bypassSettingFlags) + ") ASC, last_seen ASC",
 		rowCap: 2000,
 	},
@@ -264,8 +271,13 @@ var Tables = []TableDef{
 		},
 		key:      []string{"event_id"},
 		internal: []ColumnDef{text("user_id", "")},
-		evict:    "(severity IN ('high', 'critical')) ASC, ts ASC",
+		evict:    "(severity IN ('high', 'critical') AND ts >= " + policySince + ") ASC, ts ASC",
 		rowCap:   5000,
+		// Any account can add findings through its own spool, dated as it
+		// likes; a quarter of the table is what one account keeps ahead of
+		// the others, so its flood cannot push their findings out.
+		share:   1250,
+		shareBy: "user_id",
 		indexes: []string{
 			"CREATE INDEX IF NOT EXISTS detections_dedup ON detections (dedup_key, rule_id, user)",
 		},
@@ -288,7 +300,7 @@ var Tables = []TableDef{
 		},
 		key:      []string{"session_ref"},
 		internal: []ColumnDef{text("user_id", "")},
-		evict:    "(permission_mode = 'bypass') ASC, last_event ASC",
+		evict:    "(permission_mode = 'bypass' AND last_event >= " + policySince + ") ASC, last_event ASC",
 		rowCap:   2000,
 	},
 	{

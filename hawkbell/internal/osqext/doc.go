@@ -29,13 +29,27 @@
 //     sensor that is not installed must make "is the sensor healthy" policies
 //     fail rather than leave the host without a policy result. Policies must
 //     therefore include the heartbeat guard (state.PolicySQL).
-//   - A database that is there but cannot be used (damaged, not a regular
-//     file, or writable by an account other than its owner) also yields zero
-//     rows, for the same reason: Fleet records an errored policy query as no
-//     response and an errored label query as non-membership, so an error
-//     would keep the host out of every problem label. The reason is logged
-//     through Logf, at most once per ten minutes per reason. Only a query
-//     the caller cancelled, or a fault inside the extension, is an error.
+//   - A database that is there but cannot be used at all (not a SQLite file,
+//     not a regular file, or writable by an account other than its owner)
+//     also yields zero rows in every table, for the same reason: Fleet
+//     records an errored policy query as no response and an errored label
+//     query as non-membership, so an error would keep the host out of every
+//     problem label. The reason is logged through Logf, at most once per ten
+//     minutes per reason.
+//   - A database in which one table has damaged pages is different: its
+//     health table may still answer, and a policy that finds a fresh
+//     heartbeat there and an empty damaged table would pass. The query that
+//     meets the damage therefore gets an error (no response for that run,
+//     never a pass), and the file is remembered as damaged: from then on
+//     every table, health included, reads as empty, so every policy fails
+//     and the host joins "sensor unhealthy". A damaged file is checked again
+//     with SQLite's quick_check as soon as it changes and every ten minutes
+//     otherwise, and served again once it passes; a replaced file is judged
+//     afresh. Under ATC osquery reads the file itself and none of this
+//     applies.
+//   - Any other failed read (a lock held past the busy timeout, a time-out,
+//     a query the caller cancelled, a fault inside the extension) is an
+//     error, never empty rows.
 //   - A database written by an older or newer hawkbell is served as far as it
 //     goes: unknown columns read as empty.
 //   - Once per start the extension asks osquery for system_info.uuid and

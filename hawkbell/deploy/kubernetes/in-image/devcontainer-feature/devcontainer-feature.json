@@ -2,7 +2,7 @@
   "id": "hawkbell",
   "version": "0.1.0",
   "name": "hawkbell AI agent sensor (in-image hook mode)",
-  "description": "SKETCH, UNTESTED with the devcontainer CLI: installs the hawkbell binary (SHA-256 verified), registers managed hooks for the AI agents in the image and starts the hawkbell daemon at container start so its records reach the container log. See deploy/kubernetes/README.md.",
+  "description": "SKETCH, UNTESTED with the devcontainer CLI: installs the hawkbell binary (SHA-256 verified), registers managed hooks for the AI agents in the image and starts the hawkbell daemon at container start so its records reach the container log. If the daemon fails to start, the container keeps running without it (the reason is in the container log). See deploy/kubernetes/README.md.",
   "options": {
     "version": {
       "type": "string",
@@ -25,7 +25,7 @@
       "description": "Agents to register managed hooks for (catalog ids)"
     }
   },
-  "entrypoint": "/usr/local/share/hawkbell/hawkbell-entrypoint.sh",
+  "entrypoint": "/usr/local/share/hawkbell/hawkbell-feature-entrypoint.sh",
   "installsAfter": [
     "ghcr.io/devcontainers/features/common-utils"
   ]

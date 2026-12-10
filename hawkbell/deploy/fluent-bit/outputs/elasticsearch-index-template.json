@@ -9,6 +9,7 @@
       "index.mapping.total_fields.limit": 2000
     },
     "mappings": {
+      "date_detection": false,
       "properties": {
         "labels": {
           "type": "flattened",
@@ -29,11 +30,61 @@
               "ignore_above": 8191
             }
           }
+        },
+        "@timestamp": {
+          "type": "date"
+        },
+        "ts": {
+          "type": "date"
+        },
+        "emitted": {
+          "type": "date"
+        },
+        "process": {
+          "properties": {
+            "start_time": {
+              "type": "date"
+            }
+          }
+        },
+        "asset": {
+          "properties": {
+            "first_seen": {
+              "type": "date"
+            },
+            "last_seen": {
+              "type": "date"
+            }
+          }
+        },
+        "health": {
+          "properties": {
+            "last_scan": {
+              "type": "date"
+            },
+            "surfaces": {
+              "properties": {
+                "last_event": {
+                  "type": "date"
+                }
+              }
+            }
+          }
+        },
+        "summary": {
+          "properties": {
+            "started": {
+              "type": "date"
+            },
+            "ended": {
+              "type": "date"
+            }
+          }
         }
       }
     }
   },
   "_meta": {
-    "description": "hawkbell records: the objects whose key names come from agents, operators or rules are stored as one field each (see elasticsearch.yaml)"
+    "description": "hawkbell records: the objects whose key names come from agents, operators or rules are stored as one field each, timestamps are dates and no other string becomes a date (see elasticsearch.yaml)"
   }
 }

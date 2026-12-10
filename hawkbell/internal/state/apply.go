@@ -210,9 +210,19 @@ func (b *batch) enforceCap(t TableDef) error {
 		return nil
 	}
 	name := quoteIdent(t.Name)
-	gone, err := b.exec(fmt.Sprintf(
-		"DELETE FROM %s WHERE rowid IN (SELECT rowid FROM %s ORDER BY %s LIMIT ?)", name, name, t.evict),
-		n-t.rowCap)
+	// A row protected for a time-bounded policy is protected only while
+	// that policy can still see it, measured on the store's own clock.
+	order := strings.ReplaceAll(t.evict, policySince, quoteLiteral(FormatTime(b.s.now().Add(-PolicyLookback))))
+	pick := fmt.Sprintf("SELECT rowid FROM %s ORDER BY %s LIMIT ?", name, order)
+	if t.share > 0 {
+		// Each account's rows beyond its newest share go before anyone
+		// else's; within that and the rest, the plain order holds.
+		by := quoteIdent(t.shareBy)
+		pick = fmt.Sprintf("SELECT rid FROM (SELECT rowid AS rid, *, "+
+			"row_number() OVER (PARTITION BY %s ORDER BY %s) <= count(*) OVER (PARTITION BY %s) - %d AS over_share "+
+			"FROM %s) ORDER BY over_share DESC, %s LIMIT ?", by, order, by, t.share, name, order)
+	}
+	gone, err := b.exec(fmt.Sprintf("DELETE FROM %s WHERE rowid IN (%s)", name, pick), n-t.rowCap)
 	if err != nil {
 		return fmt.Errorf("state: evict from %s: %w", t.Name, err)
 	}

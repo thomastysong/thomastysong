@@ -59,6 +59,17 @@ const (
 	DefaultHeartbeatMaxAge = 24 * time.Hour
 )
 
+// PolicyLookback is the window of the policies over recent activity: no
+// high or critical detection, and no bypass session or process, in the last
+// day. Eviction protects the rows these policies fail on only while they
+// are inside this window (see evict.go), so a policy must never look back
+// further than it; fleetgen's DetectionLookback is this value.
+const PolicyLookback = 24 * time.Hour
+
+// policySince stands, in an eviction order, for the start of PolicyLookback
+// measured on the store's clock; enforceCap fills it in.
+const policySince = "@policy_since@"
+
 // HeartbeatMaxAhead is how far in the future a heartbeat may be dated and
 // still count as fresh (see HeartbeatGuard).
 const HeartbeatMaxAhead = futureSlack
@@ -140,7 +151,7 @@ var Policies = buildPolicies()
 
 func buildPolicies() []Policy {
 	p := TablePrefix
-	day := SQLTimeAgo(24 * time.Hour)
+	day := SQLTimeAgo(PolicyLookback)
 	list := []Policy{
 		{
 			Name:        "sensor_reporting",

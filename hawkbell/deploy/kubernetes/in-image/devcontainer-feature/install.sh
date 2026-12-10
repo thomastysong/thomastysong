@@ -62,6 +62,10 @@ if [ "${HAWKBELL_DISABLE:-0}" != 1 ] && [ -x "$HAWKBELL" ]; then
 	if ! kill -0 "$pid" 2>/dev/null || grep -q '^[0-9]* (.*) Z ' "/proc/$pid/stat" 2>/dev/null; then
 		code=0
 		wait "$pid" || code=$?
+		if [ "${HAWKBELL_ENTRYPOINT_FORM:-}" = feature ]; then
+			echo "hawkbell-entrypoint: the hawkbell daemon stopped while starting (exit $code); its own message is above. The container keeps running WITHOUT the sensor (a devcontainer Feature cannot stop it): the agents' hooks spool to a directory nothing reads. Fix the cause and restart the container; HAWKBELL_DISABLE=1 starts it without hawkbell." >&2
+			exit 1
+		fi
 		echo "hawkbell-entrypoint: the hawkbell daemon stopped while starting (exit $code); its own message is above. Stopping the container instead of running it without the sensor. HAWKBELL_DISABLE=1 runs the command without hawkbell." >&2
 		exit 1
 	fi
@@ -70,4 +74,13 @@ exec "$@"
 EOF
 	chmod 0755 /usr/local/share/hawkbell/hawkbell-entrypoint.sh
 fi
+# The Feature's entrypoint (devcontainer-feature.json). The devcontainer
+# tooling runs it with no arguments as one line of its own start script and
+# keeps the container running whatever it returns, so the wrapper is told
+# that it cannot stop the container and says so if the daemon fails.
+cat >/usr/local/share/hawkbell/hawkbell-feature-entrypoint.sh <<'FEATURE'
+#!/bin/sh
+HAWKBELL_ENTRYPOINT_FORM=feature exec "$(dirname "$0")/hawkbell-entrypoint.sh"
+FEATURE
+chmod 0755 /usr/local/share/hawkbell/hawkbell-feature-entrypoint.sh
 echo "hawkbell feature: installed hawkbell $VERSION; hooks registered for $AGENTS"

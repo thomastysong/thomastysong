@@ -175,9 +175,16 @@ A missing state database reads as zero rows, under ATC and under the
 extension alike, so a policy "no critical detection exists" would pass on a
 host where the sensor was never installed, has stopped, or had its database
 deleted. A database that is there but cannot be used reads as zero rows
-too: a damaged file in both tiers, and under the extension also a file or
-directory that another account could have written (the extension logs the
-reason, at most once per ten minutes). Every hawkbell policy therefore also
+too: a file that is not a database in both tiers, and under the extension
+also a file or directory that another account could have written and a
+file with damaged pages (the extension logs the reason, at most once per
+ten minutes). A file in which only some tables are damaged is the
+exception under ATC: osquery reads it itself, the damaged tables come back
+empty while the health table still answers, and a policy over a damaged
+table can pass. The extension answers the query that first meets such
+damage with an error (no response for that run, never a pass) and from
+then on reads every table of that file, health included, as empty; use
+the extension tier where that matters. Every hawkbell policy therefore also
 requires a fresh `hawkbell_health.heartbeat` (built with
 `state.PolicySQLWithin`), and two windows are used:
 
@@ -221,10 +228,12 @@ agent options not delivered) cannot run these queries; Fleet shows *no
 response*, which counts as neither pass nor fail. The label **"hawkbell tables
 unavailable"** catches those hosts using only osquery's own tables. A host
 whose tables are loaded but whose state database is damaged or untrusted
-is not in that label: its tables read as empty, its policies fail, and it
-is in **"hawkbell sensor unhealthy"**. One case is left to neither label:
-a query that osquery itself cancels or that fails inside the extension is
-an error, and Fleet shows no response for that one run.
+is not in that label: under the extension its tables read as empty, its
+policies fail, and it is in **"hawkbell sensor unhealthy"** (a file with
+damaged pages from the second evaluation on). Left to neither label, for
+one run each: a query that osquery itself cancels, one that fails inside
+the extension or waits on a lock past the busy timeout, and the query that
+first meets damaged pages. Each is an error, and Fleet shows no response.
 
 ## Agent options: merge, never replace
 

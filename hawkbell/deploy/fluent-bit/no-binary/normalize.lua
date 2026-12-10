@@ -92,5 +92,11 @@ function hawkbell_otel(tag, ts, group, metadata, record)
     out.type = "detection.finding"
     out.detection = { rule_id = h.id, title = h.title, severity = h.severity, class = "finding", maturity = "experimental" }
   end
-  return 1, ts, metadata, out
+  -- The record above is all that should leave the host. Fluent Bit keeps
+  -- the metadata returned here with the record, and some outputs send it:
+  -- the http and s3 outputs in an "__internal__" object, splunk as indexed
+  -- fields, opentelemetry as log attributes. Returned unchanged, that was
+  -- every raw attribute of the export (the full tool_parameters, user
+  -- identity, prompts when the agent logs them). Return none.
+  return 1, ts, {}, out
 end

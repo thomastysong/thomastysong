@@ -14,8 +14,10 @@ import (
 const (
 	// DetectionLookback is the window of the detection and bypass policies:
 	// Fleet evaluates policies about once an hour, so a policy over
-	// "running now" would miss a session that ended between two runs.
-	DetectionLookback = 24 * time.Hour
+	// "running now" would miss a session that ended between two runs. The
+	// state database protects the rows these policies fail on from its row
+	// caps for exactly this long, so it is the state package's value.
+	DetectionLookback = state.PolicyLookback
 	// detectionReportWindow bounds the differential detection report, so the
 	// first run on a host sends a bounded backlog to the log destination.
 	detectionReportWindow = 7 * 24 * time.Hour

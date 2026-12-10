@@ -6,7 +6,9 @@
 # framing (containerd and CRI-O's CRI format, or Docker's json-file), drops
 # the daemon's own log lines (stderr), parses each record and gives it the
 # tag hawkbell.<kind>, as the outbox inputs do (hawkbell-inputs.yaml). A
-# stdout line that is not a record arrives as hawkbell.parse_error. Merge
+# stdout line that is not a JSON object arrives as hawkbell.parse_error; a
+# JSON object without a hawkbell kind keeps the input tag hawkbell.k8s
+# (the sensor writes only records to stdout, so neither is expected). Merge
 # it into the Fluent Bit Helm chart's config (config.inputs /
 # config.filters) or a ConfigMap you mount, with service.storage.path set.
 #

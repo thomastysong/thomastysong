@@ -41,6 +41,12 @@
 #    default. 300 unparsable lines read while the destination was down
 #    were all lost at a restart (SIGKILL); with this setting all 300
 #    arrived (deploy/fluent-bit/VERIFIED.md, "File-system emitters").
+#  * the parse_error filter matches the six stream tags by name: the
+#    emitter's records pass through the filters again, and with
+#    'hawkbell.*' the filter took its own hawkbell.parse_error, so Fluent
+#    Bit logged "[error] ... emitter cycle detected" at every start that
+#    read such a line. No line was lost (deploy/fluent-bit/VERIFIED.md,
+#    "Emitter cycle").
 
 parsers:
   - name: hawkbell_ndjson
@@ -104,7 +110,9 @@ pipeline:
     # records never have a top-level "log" key. Make such lines visible on
     # their own tag instead of letting them mix into the SIEM.
     - name: rewrite_tag
-      match: 'hawkbell.*'
+      # The two inputs' tags by name: 'hawkbell.*' also takes the tag this
+      # filter gives, hawkbell.parse_error (see the header).
+      match_regex: '^hawkbell\.(detection|summary|health|posture|inventory|activity)$'
       rule: '$log ^.*$ hawkbell.parse_error false'
       # On the file system, so that a restart does not lose these lines
       # (see the header).

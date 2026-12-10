@@ -1071,3 +1071,61 @@ gives them none. The sink answered Chronicle's ingestion requests with
 Not run: `kafka.yaml` (no broker at hand); a running agent's export (the
 records were posted by a script); what a real destination indexes from
 `__internal__`.
+
+## Added 2026-12-10: Emitter cycle
+
+The `parse_error` filter of `hawkbell-inputs.yaml` matched `hawkbell.*`,
+which includes `hawkbell.parse_error`, the tag the filter gives. The
+emitter's records pass through the filters again, so the filter took its
+own output, and Fluent Bit 5.2.0 logged this once at every start that
+read a line the parser could not read (with the memory emitter of earlier
+versions under the name `emitter_for_rewrite_tag.0`):
+
+```
+[error] [input:emitter:hawkbell_parse_error] emitter cycle detected: the filter attached to this emitter matches the records it emits (tag=hawkbell.parse_error), the emission is rejected. Adjust the filter 'Match' or its rules so emitted records are not processed again
+```
+
+Nothing was lost: Fluent Bit refused the second emission and the line
+stayed on `hawkbell.parse_error`. The filter now matches the six stream
+tags of the fragment's two inputs by name,
+`match_regex: '^hawkbell\.(detection|summary|health|posture|inventory|activity)$'`,
+so it no longer applies to `hawkbell.*` tags of other inputs in the same
+Fluent Bit either (`hawkbell.k8s` has its own `parse_error` filter in
+`kubernetes.yaml`). The other shipped `rewrite_tag` filters each match one
+input tag their rules do not give (`hawkbell.k8s`, `hawkbell.otel`,
+`numbat.raw`, `osquery.results`). `packaging/fluentbit_cycle_test.go`
+holds every `rewrite_tag` under `deploy/fluent-bit` to matching no tag its
+own rules give (6 filters in 5 files); it failed on the earlier
+`hawkbell-inputs.yaml` and passes now.
+
+Image `fluent/fluent-bit:5.2.0`, host networking, `hawkbell-inputs.yaml`
+included from a service section with `storage.path` and `flush: 1`, one
+`null` output per tag and one for any other tag. The outbox held one
+segment per stream, each with 2 lines that are not JSON and 2 records.
+
+| Filter match | `emitter cycle detected` lines | Records on `hawkbell.<stream>` | `hawkbell.parse_error` | Any other tag | Records through the filter |
+|---|---|---|---|---|---|
+| `hawkbell.*` (as before) | 1 | 2 of 2 for each of the six streams | 12 of 12 | 0 | 36 (24 read, 12 emitted and seen again) |
+| the six tags by name (now) | 0 | 2 of 2 for each of the six streams | 12 of 12 | 0 | 24 |
+
+A smaller run (5 lines that are not JSON and 3 records in one detection
+segment) gave 1 cycle line in each of 3 runs before and none in 2 runs
+now, with 5 of 5 on `hawkbell.parse_error` and 3 of 3 records every time. `kubernetes.yaml`
+(unchanged) over a CRI log with 2 records, a line of plain text, a JSON
+object without a kind and a stderr line logged no cycle line: 2 records
+on `hawkbell.<kind>`, 1 on `hawkbell.parse_error`, 1 on `hawkbell.k8s`.
+`fluent-bit --dry-run -c hawkbell.yaml` passed.
+
+```
+HAWKBELL_E2E_FLUENTBIT=1 go test -tags e2e ./test/e2e -run 'FluentBitStreamsTagsAndTime|FluentBitFragmentEmittersRestart|FluentBitKubernetes' -count=1 -v
+EVIDENCE hawkbell-inputs.yaml, lines that are not records: 200 delivered; 300 read with the destination down, then SIGKILL: 300 of 300 delivered after the restart (300 received); [input:emitter:hawkbell_parse_error] initializing, storage_strategy='filesystem' (memory + filesystem)
+--- PASS: TestFluentBitFragmentEmittersRestart (40.35s)
+--- PASS: TestFluentBitStreamsTagsAndTime (1.16s)
+--- PASS: TestFluentBitKubernetesFragment (8.05s)
+--- PASS: TestFluentBitKubernetesFragmentRestart (30.86s)
+```
+
+The emitter lines in that evidence held the cycle error before the change
+and only the two `info` lines now. A configuration copied from the
+earlier fragment keeps logging the line until its `match` is replaced
+with the `match_regex` above; it loses nothing.

@@ -379,7 +379,11 @@ MB in Docker, 10.4 MB in containerd) and loaded into the node with
    findings for pod A (2 critical alerts, 2 high findings), 0 for pod B.
    This is in the rule engine's suppression key for records without a
    session id, not in anything in this directory, and is not re-tested by
-   the record below.
+   the record below. Fixed after this run, in the rule engine: the session
+   key of a record without a session id now includes its container id, so
+   one container's findings and flags no longer hold back another's
+   (`internal/rules`, `TestContainersDoNotSuppressEachOther`,
+   `TestContainerFlagsAreSeparate`). Not re-run on a kubelet.
 6. **Ids change when the pod is replaced.** The same process with the
    same start time was reported after a rollout with a new `id` and
    `dedupe`: the key they are derived from is in the `emptyDir`. After a

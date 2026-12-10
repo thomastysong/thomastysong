@@ -225,15 +225,18 @@ func TestClaudeInstallNoteStatesOldestRelease(t *testing.T) {
 }
 
 // TestClaudeTooOld: a release from before the exec form runs a hook's
-// command without its arguments, so the hook fails and blocks what it was
-// called for. Install says so for every such installation, and writes
-// nothing where no installation could use the hooks.
+// command without its arguments, so hawkbell records only a health note
+// there, and a release before 2.1.89 ignores the whole file. Install says
+// so for every such installation, and writes nothing only where every
+// installation ignores the file.
 func TestClaudeTooOld(t *testing.T) {
 	c := testCatalog(t)
 	home := homeFor("linux")
-	old := Release{Version: "2.1.42", Home: home, Path: home + "/.npm-global/lib/node_modules/@anthropic-ai/claude-code"}
-	cur := Release{Version: "2.1.340", Home: home, Path: home + "/.local/share/claude/versions/2.1.340"}
-	sysOld := Release{Version: "2.1.138", Path: "/usr/lib/node_modules/@anthropic-ai/claude-code"}
+	// Each is run by a command the search found (Launched).
+	old := Release{Version: "2.1.42", Home: home, Path: home + "/.npm-global/lib/node_modules/@anthropic-ai/claude-code", Launched: true}
+	cur := Release{Version: "2.1.340", Home: home, Path: home + "/.local/share/claude/versions/2.1.340", Launched: true}
+	sysOld := Release{Version: "2.1.138", Path: "/usr/lib/node_modules/@anthropic-ai/claude-code", AdminOnly: true, Launched: true}
+	sysIgn := Release{Version: "2.1.88", Path: "/usr/lib/node_modules/@anthropic-ai/claude-code", AdminOnly: true, Launched: true}
 	cases := []struct {
 		name    string
 		scope   event.Scope
@@ -242,16 +245,20 @@ func TestClaudeTooOld(t *testing.T) {
 		warn    string // path the note must name as too old; "" for no warning
 	}{
 		{"user: the only installation is too old", event.ScopeUser, found(old), true, old.Path},
-		{"user: machine-wide and own installation too old", event.ScopeUser, found(old, sysOld), true, sysOld.Path},
+		{"user: machine-wide and own installation too old", event.ScopeUser, found(old, sysOld), false, sysOld.Path},
+		{"user: machine-wide and own installation ignore the file", event.ScopeUser, found(old, sysIgn), true, sysIgn.Path},
 		{"user: an old installation beside a current one", event.ScopeUser, found(old, cur), false, old.Path},
-		{"user: the first release with the exec form", event.ScopeUser, found(Release{Version: "2.1.139", Home: home, Path: home + "/.local/bin/claude"}), false, ""},
-		{"user: the release before it", event.ScopeUser, found(Release{Version: "2.1.138", Home: home, Path: home + "/.local/bin/claude"}), true, home + "/.local/bin/claude"},
+		{"user: the first release with the exec form", event.ScopeUser, found(Release{Version: "2.1.139", Home: home, Path: home + "/.local/bin/claude", Launched: true}), false, ""},
+		{"user: the release before it", event.ScopeUser, found(Release{Version: "2.1.138", Home: home, Path: home + "/.local/bin/claude", Launched: true}), false, home + "/.local/bin/claude"},
+		{"user: the release before 2.1.89", event.ScopeUser, found(Release{Version: "2.1.88", Home: home, Path: home + "/.local/bin/claude", Launched: true}), true, home + "/.local/bin/claude"},
 		{"user: too old, and one release unknown", event.ScopeUser, found(old, Release{Home: home, Path: home + "/bin/claude"}), false, old.Path},
 		{"user: too old, search incomplete", event.ScopeUser, map[string]Installed{claudeAgent: {Releases: []Release{old}, Incomplete: "deadline"}}, false, old.Path},
 		{"managed: only a user's installation is too old", event.ScopeManaged, found(old), false, old.Path},
-		{"managed: the machine-wide installation is too old", event.ScopeManaged, found(sysOld), true, sysOld.Path},
+		{"managed: the machine-wide installation is too old", event.ScopeManaged, found(sysOld), false, sysOld.Path},
+		{"managed: the machine-wide installation ignores the file", event.ScopeManaged, found(sysIgn), true, sysIgn.Path},
 		{"managed: machine-wide too old, a user's is current", event.ScopeManaged, found(sysOld, cur), false, sysOld.Path},
-		{"managed: every installation too old", event.ScopeManaged, found(sysOld, old), true, sysOld.Path},
+		{"managed: every installation too old", event.ScopeManaged, found(sysOld, old), false, sysOld.Path},
+		{"managed: every installation ignores the file", event.ScopeManaged, found(sysIgn, old), true, sysIgn.Path},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -265,8 +272,12 @@ func TestClaudeTooOld(t *testing.T) {
 			} else if p.Action != ActionCreate {
 				t.Fatalf("action %s (%s)", p.Action, p.Note)
 			}
-			if tc.warn != "" && (!strings.Contains(p.Note, tc.warn) || !strings.Contains(p.Note, claudeOldest)) {
-				t.Errorf("note does not name %s and %s:\n%s", tc.warn, claudeOldest, p.Note)
+			limit := claudeOldest
+			if tc.refused {
+				limit = claudeEventsSince
+			}
+			if tc.warn != "" && (!strings.Contains(p.Note, tc.warn) || !strings.Contains(p.Note, limit)) {
+				t.Errorf("note does not name %s and %s:\n%s", tc.warn, limit, p.Note)
 			}
 			if tc.warn == "" && strings.Contains(p.Note, "is older than") {
 				t.Errorf("unexpected warning:\n%s", p.Note)

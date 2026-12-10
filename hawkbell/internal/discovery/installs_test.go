@@ -35,7 +35,14 @@ func wantInstalls(t *testing.T, got []Installation, want ...Installation) {
 		t.Fatalf("got %d installations, want %d: %+v", len(got), len(want), got)
 	}
 	for i := range want {
-		if got[i] != want[i] {
+		// AdminOnly depends on who owns the fixture; the tests about it
+		// (TestInstallationsAdminOnly) check it themselves, as the ones
+		// about commands (installs_launcher_test.go) check Launched and
+		// Elsewhere.
+		g := got[i]
+		g.AdminOnly = want[i].AdminOnly
+		g.Launched, g.Elsewhere = want[i].Launched, want[i].Elsewhere
+		if g != want[i] {
 			t.Errorf("installation %d = %+v, want %+v", i, got[i], want[i])
 		}
 	}

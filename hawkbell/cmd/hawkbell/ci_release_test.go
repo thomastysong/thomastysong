@@ -18,14 +18,16 @@ func withClaudeRelease(t *testing.T, version string) {
 		if id != "claude-code" {
 			return nil, "", nil
 		}
-		return []discovery.Installation{{Version: version, Path: "/usr/lib/node_modules/@anthropic-ai/claude-code"}}, "", nil
+		return []discovery.Installation{{Version: version, Path: "/usr/lib/node_modules/@anthropic-ai/claude-code", Launched: true}}, "", nil
 	}
 	t.Cleanup(func() { installationsOf = saved })
 }
 
 // ci exec registers the hooks for the Claude Code release the runner has:
-// the event of skills' shell commands for a release that knows it, and no
-// file at all for a release that would ignore it or block every call.
+// the event of skills' shell commands for a release that knows it, the
+// file without it for a release before the exec form (whose bare hawkbell
+// calls record a health note and block nothing), and no file at all for a
+// release that would ignore it.
 func TestCIExecFollowsInstalledRelease(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("ci exec is unix only")
@@ -41,7 +43,9 @@ func TestCIExecFollowsInstalledRelease(t *testing.T) {
 			`grep -q PreSkillShellCommand ` + settings + ` || exit 9`, false},
 		{"release before the skill event", "2.1.200",
 			`grep -q PreToolUse ` + settings + ` || exit 9; ! grep -q PreSkillShellCommand ` + settings + ` || exit 9`, false},
-		{"release before the exec form", "2.1.42",
+		{"release before the exec form", "2.1.120",
+			`grep -q PreToolUse ` + settings + ` || exit 9; ! grep -q PreSkillShellCommand ` + settings + ` || exit 9`, false},
+		{"release that ignores the file", "2.1.42",
 			`test ! -e ` + settings + ` || exit 9`, true},
 		{"release not known", "",
 			`grep -q PreToolUse ` + settings + ` || exit 9; ! grep -q PreSkillShellCommand ` + settings + ` || exit 9`, false},
@@ -57,7 +61,7 @@ func TestCIExecFollowsInstalledRelease(t *testing.T) {
 			if got := strings.Contains(stderr, "claude-code not hooked"); got != c.warn {
 				t.Fatalf("warning about the unhooked agent: %v, want %v\nstderr:\n%s", got, c.warn, stderr)
 			}
-			if c.warn && !strings.Contains(stderr, "2.1.139") {
+			if c.warn && !strings.Contains(stderr, "2.1.89") {
 				t.Fatalf("the warning does not say why:\n%s", stderr)
 			}
 		})

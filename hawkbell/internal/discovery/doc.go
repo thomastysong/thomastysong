@@ -9,7 +9,8 @@
 //   - Agents, desktop apps, AI IDEs, model runtimes (catalog fingerprints):
 //     catalogued install paths, binaries in well-known bin directories
 //     (looked up by name, links read but not followed), npm global
-//     package.json files (system prefixes, nvm, fnm, volta, bun, pnpm, yarn),
+//     package.json files (system prefixes, /opt/*, nvm, fnm, volta, asdf,
+//     mise, nodenv, bun, pnpm, yarn, and the prefix an npmrc file sets),
 //     pipx venvs and uv tools, Homebrew Cellar and Caskroom, macOS
 //     /Applications and ~/Applications Info.plist (XML and binary plists),
 //     Linux .desktop files, Windows Uninstall registry keys, state
@@ -37,7 +38,12 @@
 //     shapes hookinstall writes; the words alone prove nothing. The two
 //     lines that first check that the binary is there are read by the
 //     package that renders them (internal/hookinstall/hookline) and count
-//     only with the checked and the run path the same file. For Gemini CLI
+//     only with the checked and the run path the same file and exactly
+//     " hook --agent <id>" after it; words elsewhere are split on spaces
+//     and tabs only, as a shell splits them. The binary is recognised by
+//     its file name, not by its location: a line naming a hawkbell that
+//     does not exist still counts here (doctor reports a missing hook
+//     binary). For Gemini CLI
 //     "disabled" follows the agent's own rules: hooksConfig.enabled as the
 //     highest file that sets it says (the system file outranks the user's,
 //     so a user's false is void where a managed install set it to true),
@@ -116,6 +122,31 @@
 // place, at most 32 per owner, and says when its list may be partial. A
 // place that does not state a release (a plain binary, a link out of its
 // tree) is listed without one: no program is run to ask it.
+//
+// Installation.Launched says that a command the search found leads to the
+// place: a link in a bin directory or on the searched PATH, or the link
+// npm made for a package (<prefix>/bin/<name> for a global one,
+// node_modules/.bin/<name> for a local one; on Windows npm writes command
+// files, which are not read, so no package there counts as launched by
+// them). An npm package whose own command leads somewhere else is left
+// over from an earlier install and is not listed: the command is followed
+// instead, as a bin directory entry would be, and when what it leads to
+// states no release it is listed as Installation.Elsewhere, a place
+// outside the layouts searched. Links are read, never followed further.
+//
+// A prefix set in an account's ~/.npmrc, and the directories of
+// Options.SearchPath (the caller's PATH, when one account is searched),
+// are that account's places wherever they lie; a prefix set in a global
+// npmrc (/etc/npmrc, <prefix>/etc/npmrc) is machine-wide. A machine-wide
+// place is Installation.AdminOnly when it, its manifest and every
+// directory above it belong to root and nobody else can write them: a
+// Homebrew or Linuxbrew prefix owned by an account is machine-wide but not
+// the administrator's alone. Under Options.HostRoot the accounts are those
+// of the root's /etc/passwd plus every directory under /home and /Users
+// that it does not list (the owner stands for the account, as on a live
+// host); without a readable /etc/passwd /root is added and the list counts
+// as partial (HostUsers gives the same accounts to a caller). Layouts not
+// listed here are not searched; SearchedLayouts says so in words.
 //
 // # Differential inventory
 //

@@ -60,6 +60,12 @@ type Options struct {
 	// apply and a relocated state directory is reported as not found. The
 	// values are used to build paths only, never emitted.
 	Env func(u platform.UserHome) map[string]string
+	// SearchPath, for Installations with one account in Users, lists the
+	// directories of that account's command search path (PATH). They are
+	// searched as that account's places, never as machine-wide ones: a
+	// PATH entry is the account's to choose. Only a caller acting on its
+	// own home has the account's PATH to give.
+	SearchPath []string
 	// Now is the clock; nil means time.Now.
 	Now func() time.Time
 

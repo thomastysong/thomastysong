@@ -135,6 +135,9 @@ func (a *app) relocationEnv(cat *catalog.Catalog) map[string]string {
 // keep the search to their fixtures instead of the machine they run on.
 var installationsOf = discovery.Installations
 
+// hostUsersOf is discovery.HostUsers, for the same reason.
+var hostUsersOf = discovery.HostUsers
+
 // releaseSearchTime bounds the search for installed agent releases, so a
 // slow home cannot hold an install up. What the time did not cover counts
 // as not known.
@@ -147,6 +150,13 @@ const releaseSearchTime = 20 * time.Second
 // search for a user's own file; "" searches every home this process may
 // read, which a machine-wide file needs.
 func hookReleases(ctx context.Context, cat *catalog.Catalog, agents []string, root, home string) map[string]hookinstall.Installed {
+	return hookReleasesWith(ctx, cat, agents, root, home, nil)
+}
+
+// hookReleasesWith is hookReleases that also searches path, the PATH of
+// the account whose home is home (the caller's own: the agent the caller
+// starts by name is one of those found there).
+func hookReleasesWith(ctx context.Context, cat *catalog.Catalog, agents []string, root, home string, path []string) map[string]hookinstall.Installed {
 	ids := hookinstall.ReleaseAware(cat, agents)
 	if len(ids) == 0 {
 		return nil
@@ -159,6 +169,7 @@ func hookReleases(ctx context.Context, cat *catalog.Catalog, agents []string, ro
 	switch {
 	case home != "":
 		do.Users = []platform.UserHome{userOfHome(home, root)}
+		do.SearchPath = path
 		otherHomes = "only the home " + home + " was searched"
 	case root == "" && !platform.IsPrivileged():
 		otherHomes = "the homes of other users cannot be read without privilege"
@@ -166,16 +177,27 @@ func hookReleases(ctx context.Context, cat *catalog.Catalog, agents []string, ro
 	out := make(map[string]hookinstall.Installed, len(ids))
 	for _, id := range ids {
 		found, incomplete, err := installationsOf(ctx, do, id)
-		in := hookinstall.Installed{Incomplete: incomplete, OtherHomes: otherHomes}
+		in := hookinstall.Installed{Incomplete: incomplete, OtherHomes: otherHomes, Searched: discovery.SearchedLayouts(len(do.SearchPath) > 0)}
 		if err != nil {
 			in.Incomplete = "the search failed"
 		}
 		for _, f := range found {
-			in.Releases = append(in.Releases, hookinstall.Release{Version: f.Version, Path: f.Path, Home: f.Home})
+			in.Releases = append(in.Releases, hookinstall.Release{Version: f.Version, Path: f.Path, Home: f.Home, AdminOnly: f.AdminOnly,
+				Launched: f.Launched, Elsewhere: f.Elsewhere})
 		}
 		out[id] = in
 	}
 	return out
+}
+
+// callerPath is the caller's PATH, to search when the hooks go to the
+// caller's own home on this machine (not under --root, whose files the
+// caller's PATH does not name).
+func (a *app) callerPath(h *hookFlags, o hookinstall.Options) []string {
+	if h.home != "" || o.Root != "" || o.Scope != event.ScopeUser {
+		return nil
+	}
+	return filepath.SplitList(a.getenv("PATH"))
 }
 
 // userOfHome names the account a home belongs to, for the search's owner
@@ -213,9 +235,16 @@ type planJSON struct {
 	Scope  event.Scope `json:"scope"`
 	Path   string      `json:"path"`
 	Action string      `json:"action"`
-	Note   string      `json:"note,omitempty"`
-	Diff   []string    `json:"diff,omitempty"`
+	// Refused is refusedRelease when nothing is written only because
+	// every installation of the agent found is too old to read the file
+	// (--ignore-release writes it all the same).
+	Refused string   `json:"refused,omitempty"`
+	Note    string   `json:"note,omitempty"`
+	Diff    []string `json:"diff,omitempty"`
 }
+
+// refusedRelease marks a file not written because of the agent's release.
+const refusedRelease = "agent_release"
 
 type planResult struct {
 	DryRun bool       `json:"dry_run"`
@@ -250,6 +279,12 @@ back from its entries and kept unless given here; entries that no options
 reproduce (edited by hand) are listed and left alone. Nothing to do is not
 an error.
 
+Claude Code: what is registered follows the releases found (known install
+layouts only; the plan note lists them). A file every release found would
+ignore (before 2.1.89) is not written: that is said on stderr and as
+"refused": "agent_release" in --json, and --ignore-release writes it all
+the same.
+
 --guard: guard mode (rules with response ask or block answer the agent) is
 not part of the hook registration but the setting guard.mode in the
 configuration every hook reads on each call, ` + "`<system config dir>/hawkbell.yaml`" + `
@@ -264,7 +299,7 @@ allows --fail-closed.`
 func (a *app) hooksChange(verb string, args []string) int {
 	name := "hooks " + verb
 	about := hooksInstallAbout
-	usage := name + " [--scope managed|user|system] [--agents a,b] [--only-installed] [--guard [--fail-closed]] [--dry-run] [--json]"
+	usage := name + " [--scope managed|user|system] [--agents a,b] [--only-installed] [--guard [--fail-closed]] [--ignore-release] [--dry-run] [--json]"
 	if verb == "uninstall" {
 		about = `Removes hawkbell's registrations (and native telemetry settings hawkbell wrote)
 from each agent's hook file for the scope; foreign hooks and keys stay.
@@ -275,7 +310,7 @@ A file that held nothing but hawkbell's entries is removed (kept as a backup).`
 	var h hookFlags
 	h.register(fs, scopeInstallHelp)
 	dry := fs.Bool("dry-run", false, "print the plan and diffs, change nothing")
-	var guard, failClosed, coexist, force, onlyInstalled *bool
+	var guard, failClosed, coexist, force, onlyInstalled, ignoreRelease *bool
 	var timeout *int
 	var otel, binary *string
 	if verb == "install" {
@@ -287,6 +322,7 @@ A file that held nothing but hawkbell's entries is removed (kept as a backup).`
 		force = fs.Bool("force", false, "patch JSONC files (comments, trailing commas) in place")
 		binary = fs.String("binary", "", "absolute path of the hawkbell binary the hook runs (default: this binary)")
 		onlyInstalled = fs.Bool("only-installed", false, "rewrite hawkbell's entries only where a file at the scope already holds them, keeping their options")
+		ignoreRelease = fs.Bool("ignore-release", false, "write the file even when every installed release of the agent found is too old to read it")
 	}
 	pos, code, done := a.parse(fs, args)
 	if done {
@@ -309,7 +345,7 @@ A file that held nothing but hawkbell's entries is removed (kept as a backup).`
 	only := false
 	if verb == "install" {
 		o.Guard, o.FailClosed, o.Timeout = *guard, *failClosed, *timeout
-		o.Coexist, o.OTel, o.Force = *coexist, *otel, *force
+		o.Coexist, o.OTel, o.Force, o.IgnoreRelease = *coexist, *otel, *force, *ignoreRelease
 		if *failClosed && !*guard {
 			return a.usageErr(name, "--fail-closed needs --guard")
 		}
@@ -330,7 +366,7 @@ A file that held nothing but hawkbell's entries is removed (kept as a backup).`
 		if o.Scope == event.ScopeUser {
 			searchHome = o.Home
 		}
-		o.Installed = hookReleases(a.ctx, cat, o.Agents, o.Root, searchHome)
+		o.Installed = hookReleasesWith(a.ctx, cat, o.Agents, o.Root, searchHome, a.callerPath(&h, o))
 		if *guard {
 			ge = planGuardMode(hookConfigPath(o.Root), guardWrites(o.Scope))
 			res.Guard = &ge.guardJSON
@@ -380,6 +416,12 @@ A file that held nothing but hawkbell's entries is removed (kept as a backup).`
 		pj := planJSON{Agent: p.AgentID, Scope: p.Scope, Path: p.Path, Action: p.Action, Note: p.Note}
 		if p.Action != hookinstall.ActionUnchanged && p.Action != hookinstall.ActionUnsupported {
 			pj.Diff = redactedDiff(p.Before, p.After)
+		}
+		if p.ReleaseRefused {
+			// One unsupported line among many is easy to miss in a
+			// deployment log; the hook tier of that agent stays off.
+			pj.Refused = refusedRelease
+			a.warn(name, "%s: nothing written to %s: %s", term(p.AgentID), sanitize(p.Path), clip(firstLine(p.Note), 300))
 		}
 		res.Plans = append(res.Plans, pj)
 	}
@@ -538,10 +580,18 @@ func toHookStates(st []hookinstall.State, user, home string) []hookState {
 
 // allHookStates audits the managed tier once, the machine-wide system tier
 // where it exists, and the user tier of every account this process can see
-// (every person's home when privileged).
+// (every person's home when privileged). Under root the accounts are the
+// root's own, as a scan of it sees them, never this machine's.
 func allHookStates(cat *catalog.Catalog, agents []string, root string) ([]hookState, error) {
 	installed := hookReleases(context.Background(), cat, agents, root, "")
-	users, uerr := platform.Users()
+	var users []platform.UserHome
+	var uerr error
+	partial := ""
+	if root != "" {
+		users, partial, uerr = hostUsersOf(context.Background(), discovery.Options{Catalog: cat, HostRoot: root, Deadline: releaseSearchTime})
+	} else {
+		users, uerr = platform.Users()
+	}
 	var homes []platform.UserHome
 	seen := map[string]bool{}
 	for _, u := range users {
@@ -554,6 +604,17 @@ func allHookStates(cat *catalog.Catalog, agents []string, root string) ([]hookSt
 	st, err := managedStatesFor(cat, agents, root, homes, installed)
 	if err != nil {
 		return nil, err
+	}
+	if partial != "" || uerr != nil {
+		why := partial
+		if why == "" {
+			why = "the accounts could not be listed"
+		}
+		for i := range st {
+			if st[i].Status != hookinstall.StatusMissing {
+				st[i].Detail += "; " + why + ", so an account's own settings may not have been looked at"
+			}
+		}
 	}
 	out := toHookStates(st, "", "")
 	out = append(out, systemHookStatesWith(cat, agents, root, installed)...)
@@ -691,6 +752,9 @@ system tier where a file exists (Codex), and the caller's user tier.`)
 	if len(pos) > 0 {
 		return a.usageErr("hooks status", "unexpected argument %q", pos[0])
 	}
+	if *allUsers && (h.scope != "" || h.home != "") {
+		return a.usageErr("hooks status", "--all-users audits every tier and every account's home: it takes no --scope or --home")
+	}
 	cat, err := catalog.Load()
 	if err != nil {
 		return a.fail("hooks status", err)
@@ -721,7 +785,7 @@ system tier where a file exists (Codex), and the caller's user tier.`)
 		if o.Scope == event.ScopeUser {
 			searchHome = o.Home
 		}
-		o.Installed = hookReleases(a.ctx, cat, o.Agents, o.Root, searchHome)
+		o.Installed = hookReleasesWith(a.ctx, cat, o.Agents, o.Root, searchHome, a.callerPath(&h, o))
 		st, err := hookinstall.Status(cat, o)
 		if err != nil {
 			return a.fail("hooks status", err)

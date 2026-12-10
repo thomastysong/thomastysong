@@ -80,6 +80,11 @@ type Options struct {
 	// the release (ReleaseAware). An agent that is not in the map was not
 	// looked for; see Installed for what follows from each case.
 	Installed map[string]Installed
+	// IgnoreRelease writes a file that install would otherwise refuse
+	// because every installation found ignores it whole (Claude Code before
+	// 2.1.89): for an administrator who knows of an installation the
+	// search does not see. The notes still name what was found.
+	IgnoreRelease bool
 }
 
 // Installed is what the caller found of one agent on the machine.
@@ -108,6 +113,9 @@ type Installed struct {
 	// searched one home only). It matters for a managed or system file,
 	// which every user's agent reads, not for a user's own file.
 	OtherHomes string
+	// Searched, when set, says where installations were looked for; the
+	// plan note quotes it, since one installed anywhere else is not seen.
+	Searched string
 }
 
 // Release is one installation of an agent.
@@ -122,6 +130,25 @@ type Release struct {
 	// Home is the home directory the installation was found in, empty for
 	// a machine-wide one.
 	Home string
+	// AdminOnly is set for a machine-wide installation that only the
+	// administrator can change: the place and every directory above it
+	// belong to root and nobody else can write them. Only such an
+	// installation can keep a machine-wide file from being written; one in
+	// a prefix an ordinary account owns (Homebrew, Linuxbrew) still counts
+	// for which events every user's agent knows.
+	AdminOnly bool
+	// Launched is set when a command the caller found leads to the
+	// installation (a link in a bin directory or on the PATH, the link npm
+	// made for the package): it is known to be what that command runs.
+	// Install refuses a file only when every installation is launched; one
+	// that no command leads to may be left over from an earlier install.
+	Launched bool
+	// Elsewhere is set for a command of unknown release that lies outside
+	// the layouts the caller searched and was seen only beside a package
+	// whose own command leads to it. It does not decide which events are
+	// registered (like any installation outside those layouts), but while
+	// it is there nothing is refused.
+	Elsewhere bool
 }
 
 // Plan is one file change, computed but not applied. Path is where this
@@ -135,6 +162,14 @@ type Plan struct {
 	Action        string // create | merge | append | remove | unchanged | unsupported
 	Before, After []byte
 	Note          string
+	// Warnings are the parts of Note a caller that prints one line per
+	// file must still show: installations of the agent the hooks do not
+	// work with, and events left out because of an older installation.
+	Warnings []string
+	// ReleaseRefused is set when nothing is written only because every
+	// installation of the agent found is too old to read the file
+	// (Options.IgnoreRelease writes it all the same).
+	ReleaseRefused bool
 
 	// root is Options.Root: Apply confines the write to it and follows no
 	// symbolic link below it.

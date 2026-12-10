@@ -305,7 +305,7 @@ func hawkbellArgv(argv []string) (bool, string) {
 func hawkbellHook(cmd string) (bool, string) {
 	c := hawkbellCheck{}
 	for _, line := range strings.Split(cmd, "\n") {
-		line = strings.TrimSpace(strings.TrimSuffix(line, "\r"))
+		line = shellTrim(strings.TrimSuffix(line, "\r"))
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
@@ -325,12 +325,20 @@ func hawkbellHook(cmd string) (bool, string) {
 // line that checks one path and runs another never reaches hawkbell when
 // the first is missing.
 func hawkbellLine(line string) (bool, string) {
-	line = strings.TrimSpace(line)
+	line = shellTrim(line)
 	if exe, args, ok := hookline.Guarded(line); ok {
-		return hawkbellArgv(append([]string{exe}, strings.Fields(args)...))
+		// The text after the run path must be what hookinstall renders,
+		// " hook --agent <id>" with single ASCII spaces: hookinstall's own
+		// recogniser asks the same, and any other text runs another file
+		// or argv.
+		id, ok := strings.CutPrefix(args, " hook --agent ")
+		if !ok {
+			return false, ""
+		}
+		return hawkbellArgv([]string{exe, "hook", "--agent", id})
 	}
 	if rest, ok := strings.CutPrefix(line, "exec "); ok {
-		line = strings.TrimSpace(rest)
+		line = shellTrim(rest)
 	}
 	var exe, rest string
 	var ok bool
@@ -346,7 +354,18 @@ func hawkbellLine(line string) (bool, string) {
 	if !ok {
 		return false, ""
 	}
-	return hawkbellArgv(append([]string{exe}, strings.Fields(rest)...))
+	return hawkbellArgv(append([]string{exe}, shellFields(rest)...))
+}
+
+// shellTrim drops the blanks a shell drops around a command line: space
+// and tab only. A Unicode space is part of the word next to it.
+func shellTrim(s string) string { return strings.Trim(s, " \t") }
+
+// shellFields splits words the way a shell does without quotes, on spaces
+// and tabs only: strings.Fields would also split on Unicode spaces, which
+// no shell does, and so accept an argv the shell never passes.
+func shellFields(s string) []string {
+	return strings.FieldsFunc(s, func(r rune) bool { return r == ' ' || r == '\t' })
 }
 
 // plainPath accepts an unquoted path that no shell would expand or split.

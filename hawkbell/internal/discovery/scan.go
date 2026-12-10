@@ -85,6 +85,16 @@ type scanner struct {
 	// sitesOnly is set by Installations: only install locations are read,
 	// and an install directory is also asked for the release it holds.
 	sitesOnly bool
+	// usersPartial says why accounts of a HostRoot may be missing from
+	// s.users ("" when its account database was read).
+	usersPartial string
+	// linkTree, while a PATH directory outside a home is searched, is the
+	// tree a link found there may be followed into (scanSearchPath).
+	linkTree string
+	// aside is set while the command of an orphaned npm package is
+	// followed (npmRun): what it leads to lies outside the layouts
+	// searched.
+	aside bool
 }
 
 type docResult struct {
@@ -270,15 +280,27 @@ func (s *scanner) resolveUsers() []*userCtx {
 	return out
 }
 
+// maxHostUsers bounds the accounts taken from a HostRoot.
+const maxHostUsers = 256
+
 // containerUsers reads the container root's own account database: the
-// node's users are irrelevant inside a container.
+// node's users are irrelevant inside a container. Like platform.Users on a
+// live host, it adds the directories under /home and /Users that no
+// account names (a mounted image whose accounts come from a directory
+// service, a home not yet listed), and /root when the database cannot be
+// read; the owner of such a directory stands for its account.
 func (s *scanner) containerUsers() []platform.UserHome {
+	var out []platform.UserHome
 	data, _, err := s.g.readFile(systemLoc("/etc/passwd"), "", 4<<20)
 	if err != nil {
-		s.led.note("container /etc/passwd not readable; no homes scanned")
-		return nil
+		s.usersPartial = "the account database of the root (/etc/passwd) could not be read"
+		s.led.note("container /etc/passwd not readable; only the homes under /home, /Users and /root scanned")
+		out = s.homeRootUsers(out, true)
+		if len(out) == 0 {
+			s.led.note("no homes scanned")
+		}
+		return out
 	}
-	var out []platform.UserHome
 	for _, line := range strings.Split(string(data), "\n") {
 		f := strings.Split(line, ":")
 		if len(f) < 7 || f[0] == "" || strings.HasPrefix(f[0], "#") {
@@ -293,11 +315,83 @@ func (s *scanner) containerUsers() []platform.UserHome {
 			continue
 		}
 		out = append(out, platform.UserHome{Name: safeText(f[0], 64), UID: f[2], Home: home})
-		if len(out) >= 256 {
+		if len(out) >= maxHostUsers {
 			break
 		}
 	}
-	return out
+	return s.homeRootUsers(out, false)
+}
+
+// homeRootUsers adds the directories directly under /home and /Users (and
+// /root when withRoot is set) that no entry of have names. Each is read as
+// a directory of the root, never followed out of it.
+func (s *scanner) homeRootUsers(have []platform.UserHome, withRoot bool) []platform.UserHome {
+	listed := map[string]bool{}
+	for _, u := range have {
+		listed[cleanLogical(u.Home)] = true
+	}
+	add := func(home, name string) {
+		if listed[home] || len(have) >= maxHostUsers {
+			return
+		}
+		m, err := s.g.stat(systemLoc(home))
+		if err != nil || m.kind != kindDir {
+			return
+		}
+		listed[home] = true
+		u := platform.UserHome{Name: safeText(name, 64), Home: home}
+		if m.hasOwner {
+			u.UID = m.owner
+		}
+		have = append(have, u)
+	}
+	for _, root := range []string{"/home", "/Users"} {
+		ents, err := s.g.readDir(systemLoc(root))
+		if err != nil {
+			continue
+		}
+		for _, e := range ents {
+			if e.kind != kindDir || skipHomeDir(e.name) {
+				continue
+			}
+			add(joinLogical(root, e.name), e.name)
+		}
+	}
+	if withRoot {
+		add("/root", "root")
+	}
+	return have
+}
+
+// skipHomeDir is platform's rule for entries of a home root that are no
+// one's home.
+func skipHomeDir(name string) bool {
+	return name == "" || name[0] == '.' || name == "lost+found" || strings.EqualFold(name, "Shared") || strings.EqualFold(name, "Guest")
+}
+
+// HostUsers lists the accounts a scan of o.HostRoot looks at, with their
+// homes as paths inside it: those of the root's own /etc/passwd with a
+// login shell, and the directories under /home and /Users that none of
+// them names (and /root when /etc/passwd cannot be read). Nothing outside
+// the root is read. partial, when set, says why accounts may be missing.
+func HostUsers(ctx context.Context, o Options) (users []platform.UserHome, partial string, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			users, partial, err = nil, "", fmt.Errorf("discovery: internal error: %v", safeText(fmt.Sprint(r), 200))
+		}
+	}()
+	if o.HostRoot == "" {
+		return nil, "", errors.New("discovery: HostUsers needs a HostRoot")
+	}
+	o.Users, o.Projects, o.Prev, o.Processes = nil, false, nil, nil
+	s, cancel, err := newScanner(ctx, o)
+	if err != nil {
+		return nil, "", err
+	}
+	defer cancel()
+	defer s.g.close()
+	users = s.containerUsers()
+	return users, s.usersPartial, nil
 }
 
 func (s *scanner) scanSystem() {

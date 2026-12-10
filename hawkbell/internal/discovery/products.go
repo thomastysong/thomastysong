@@ -24,7 +24,8 @@ var (
 			"~/.cargo/bin", "~/go/bin", "~/.bun/bin", "%LOCALAPPDATA%/pnpm"},
 	}
 	systemNpmRoots = map[string][]string{
-		"posix":   {"/usr/local/lib/node_modules", "/opt/homebrew/lib/node_modules", "/usr/lib/node_modules", "/home/linuxbrew/.linuxbrew/lib/node_modules"},
+		"posix": {"/usr/local/lib/node_modules", "/opt/homebrew/lib/node_modules", "/usr/lib/node_modules", "/home/linuxbrew/.linuxbrew/lib/node_modules",
+			"/opt/*/lib/node_modules"},
 		"windows": {"%ProgramFiles%/nodejs/node_modules"},
 	}
 	userNpmRoots = map[string][]string{
@@ -33,7 +34,9 @@ var (
 			"~/Library/Application Support/fnm/node-versions/*/installation/lib/node_modules",
 			"~/.volta/tools/image/packages/*/lib/node_modules", "~/.bun/install/global/node_modules",
 			"~/.local/share/pnpm/global/5/node_modules", "~/Library/pnpm/global/5/node_modules",
-			"~/.config/yarn/global/node_modules", "~/node_modules"},
+			"~/.config/yarn/global/node_modules", "~/node_modules",
+			"~/.asdf/installs/nodejs/*/lib/node_modules", "~/.local/share/mise/installs/node/*/lib/node_modules",
+			"~/.nodenv/versions/*/lib/node_modules"},
 		"windows": {"%APPDATA%/npm/node_modules", "%LOCALAPPDATA%/pnpm/global/5/node_modules", "~/.bun/install/global/node_modules"},
 	}
 	userPipxVenvs = map[string][]string{
@@ -128,10 +131,17 @@ func (s *scanner) detectSystem() {
 	for _, d := range systemBinDirs[s.goos] {
 		s.scanBinDir(d, nil)
 	}
+	var npmRoots []string
 	for _, r := range forOS(systemNpmRoots, s.goos) {
 		if e, ok := s.expand(r, nil); ok {
-			s.scanNpmRoot(e, nil)
+			for _, root := range s.glob(e, nil, "", 64) {
+				s.scanNpmRoot(root, nil)
+				npmRoots = append(npmRoots, root)
+			}
 		}
+	}
+	if s.goos != "windows" {
+		s.scanNpmrcPrefixes(append([]string{"/etc/npmrc"}, npmrcFiles(npmRoots)...), nil)
 	}
 	if s.goos != "windows" {
 		for _, c := range systemCellars {
@@ -184,6 +194,7 @@ func (s *scanner) detectUser(uc *userCtx) {
 			s.scanBinDir(e, uc)
 		}
 	}
+	var npmRoots []string
 	for _, r := range forOS(userNpmRoots, s.goos) {
 		e, ok := s.expand(r, uc)
 		if !ok {
@@ -191,6 +202,12 @@ func (s *scanner) detectUser(uc *userCtx) {
 		}
 		for _, root := range s.glob(e, uc, "", 64) {
 			s.scanNpmRoot(root, uc)
+			npmRoots = append(npmRoots, root)
+		}
+	}
+	if s.goos != "windows" {
+		if e, ok := s.expand("~/.npmrc", uc); ok {
+			s.scanNpmrcPrefixes(append([]string{e}, npmrcFiles(npmRoots)...), uc)
 		}
 	}
 	for _, r := range forOS(userPipxVenvs, s.goos) {
@@ -274,8 +291,16 @@ func (s *scanner) installPath(i int, expanded, raw string, uc *userCtx) {
 		}
 	} else if s.sitesOnly && s.g.isDir(s.locFor(best, uc, "")) {
 		// An install directory that holds the product as an npm package
-		// (Claude Code's former ~/.claude/local) tells its release there.
-		found = s.npmVersionIn(i, best, uc)
+		// (Claude Code's former ~/.claude/local) tells its release there,
+		// and npm's command for it (node_modules/.bin) whether it is run.
+		var pkgDir string
+		found, pkgDir = s.npmVersionIn(i, best, uc)
+		if pkgDir != "" {
+			in, _ := s.npmCommands(i, joinLogical(best, "node_modules"), pkgDir, uc)
+			if in {
+				ev.addRunSite(best, "", found, false)
+			}
+		}
 	}
 	ev.addSite(best, "", found)
 	ev.setPath(best, rankInstall)
@@ -291,18 +316,20 @@ func (s *scanner) installPath(i int, expanded, raw string, uc *userCtx) {
 }
 
 // npmVersionIn reads the release of product i from dir/node_modules, for
-// the npm packages the catalog lists for it.
-func (s *scanner) npmVersionIn(i int, dir string, uc *userCtx) string {
+// the npm packages the catalog lists for it, with the package directory it
+// was read from.
+func (s *scanner) npmVersionIn(i int, dir string, uc *userCtx) (version, pkgDir string) {
 	for _, pk := range s.products[i].Packages {
 		mgr, name, ok := strings.Cut(pk, ":")
 		if !ok || mgr != "npm" {
 			continue
 		}
-		if v := s.npmVersion(&evidence{}, joinLogical(joinLogical(dir, "node_modules"), name), name, uc); v != "" {
-			return v
+		pd := joinLogical(joinLogical(dir, "node_modules"), name)
+		if v := s.npmVersion(&evidence{}, pd, name, uc); v != "" {
+			return v, pd
 		}
 	}
-	return ""
+	return "", ""
 }
 
 // binaryNames maps executable basenames to products, built once.
@@ -322,6 +349,125 @@ func (s *scanner) binaryNames() map[string][]int {
 	}
 	s.binNames = m
 	return m
+}
+
+// maxNpmrcFiles bounds the npm configuration files read per owner.
+const maxNpmrcFiles = 16
+
+// npmrcFiles lists the global npm configuration file (<prefix>/etc/npmrc)
+// of the npm each global package root belongs to, for a root of the form
+// <prefix>/lib/node_modules.
+func npmrcFiles(roots []string) []string {
+	var out []string
+	for _, r := range roots {
+		if prefix, ok := strings.CutSuffix(cleanLogical(r), "/lib/node_modules"); ok && prefix != "" {
+			out = append(out, joinLogical(prefix, "etc/npmrc"))
+		}
+	}
+	return out
+}
+
+// scanNpmrcPrefixes reads the prefix setting of each npm configuration
+// file and searches the global package root and bin directory it names
+// (<prefix>/lib/node_modules, <prefix>/bin). A prefix from an account's
+// file is searched as that account's place (uc), wherever it lies, so a
+// directory an account chose never counts as machine-wide. The prefix's
+// own configuration is not followed in turn.
+func (s *scanner) scanNpmrcPrefixes(files []string, uc *userCtx) {
+	home := ""
+	if uc != nil {
+		home = uc.home
+	}
+	seen := map[string]bool{}
+	for i, f := range dedupe(files) {
+		if i >= maxNpmrcFiles || !s.g.alive() {
+			return
+		}
+		l := s.locFor(f, uc, "")
+		raw := s.npmrcPrefix(l, ownerFor(l, uc))
+		prefix, ok := expandNpmPrefix(raw, home)
+		if !ok || seen[prefix] {
+			continue
+		}
+		seen[prefix] = true
+		s.scanNpmRoot(joinLogical(prefix, "lib/node_modules"), uc)
+		s.scanBinDir(joinLogical(prefix, "bin"), uc)
+	}
+}
+
+// npmrcPrefix returns the value of the last prefix setting in an npm
+// configuration file (npm takes the last), or "". The file is read up to
+// 64 KiB.
+func (s *scanner) npmrcPrefix(l loc, owner string) string {
+	if !s.g.exists(l) {
+		return ""
+	}
+	data, _, err := s.g.readFile(l, owner, 64<<10)
+	if err != nil {
+		return ""
+	}
+	prefix := ""
+	for _, line := range strings.SplitN(string(data), "\n", 4096) {
+		k, v, ok := strings.Cut(line, "=")
+		if !ok || strings.TrimSpace(k) != "prefix" {
+			continue
+		}
+		v = strings.TrimSpace(v)
+		if len(v) >= 2 && (v[0] == '"' || v[0] == '\'') && v[len(v)-1] == v[0] {
+			v = v[1 : len(v)-1]
+		}
+		prefix = v
+	}
+	return prefix
+}
+
+// expandNpmPrefix turns an npm prefix setting into an absolute path. In an
+// account's file (home set) a leading ~ or $HOME stands for the home; any
+// other variable leaves the value unknown, as does a relative path.
+func expandNpmPrefix(v, home string) (string, bool) {
+	if v == "" || len(v) > 1024 {
+		return "", false
+	}
+	if home != "" {
+		for _, h := range []string{"${HOME}", "$HOME", "~"} {
+			if rest, ok := strings.CutPrefix(v, h); ok && (rest == "" || rest[0] == '/') {
+				v = home + rest
+				break
+			}
+		}
+	}
+	if strings.ContainsAny(v, "$%~") || strings.IndexByte(v, 0) >= 0 || !isAbsLogical(v) {
+		return "", false
+	}
+	return cleanLogical(v), true
+}
+
+// maxSearchPath bounds the PATH entries searched.
+const maxSearchPath = 64
+
+// scanSearchPath looks for the product in each directory of the account's
+// PATH (Options.SearchPath): the agent the account starts by name is the
+// one there. Each directory is read as the account's place, and a link in
+// one outside the home is followed within the directory's parent
+// (/opt/node/bin/claude to /opt/node/lib/node_modules/...), never further.
+func (s *scanner) scanSearchPath(uc *userCtx) {
+	seen := map[string]bool{}
+	for i, d := range s.o.SearchPath {
+		if i >= maxSearchPath || !s.g.alive() {
+			return
+		}
+		d = cleanLogical(d)
+		if len(d) > 4096 || !isAbsLogical(d) || seen[d] {
+			continue
+		}
+		seen[d] = true
+		s.linkTree = ""
+		if up := dirName(d); up != "/" && up != "" && !(len(up) == 3 && up[1] == ':') {
+			s.linkTree = up
+		}
+		s.scanBinDir(d, uc)
+	}
+	s.linkTree = ""
 }
 
 // scanBinDir looks up every catalogued binary name in one directory. Names
@@ -368,7 +514,10 @@ func (s *scanner) binaryHit(i int, name, full string, l loc, m fmeta, uc *userCt
 		if where != full {
 			via = full
 		}
-		ev.addSite(where, via, release)
+		// A command followed for an orphaned npm package (s.aside) lies
+		// outside the layouts searched: unless it told its release, it is
+		// recorded as such.
+		ev.addRunSite(where, via, release, s.aside && release == "")
 	}()
 	if m.kind != kindSymlink {
 		return
@@ -381,10 +530,16 @@ func (s *scanner) binaryHit(i int, name, full string, l loc, m fmeta, uc *userCt
 	if !isAbsLogical(t) {
 		t = cleanLogical(joinLogical(dirName(full), target))
 	}
+	ev.addLead(t)
 	// A link in a user's bin directory may point anywhere; only targets in
 	// the same tree are read (a link into /etc is not a package).
 	if uc != nil {
-		if _, ok := relLogical(uc.home, t, s.goos); !ok {
+		_, inHome := relLogical(uc.home, t, s.goos)
+		inTree := false
+		if s.linkTree != "" {
+			_, inTree = relLogical(s.linkTree, t, s.goos)
+		}
+		if !inHome && !inTree {
 			return
 		}
 	}
@@ -502,7 +657,103 @@ func (s *scanner) scanNpmRoot(root string, uc *userCtx) {
 		ev.add(evPackage+"npm", false)
 		ev.setPath(joinLogical(root, n), rankPackage)
 		ev.addSite(joinLogical(root, n), "", s.npmVersion(ev, joinLogical(root, n), n, uc))
+		if s.sitesOnly {
+			s.npmRun(ev, i, root, joinLogical(root, n), uc)
+		}
 	}
+}
+
+// npmCommandDir is where npm puts the commands of the packages in the
+// node_modules directory root: <prefix>/bin for a global root
+// (<prefix>/lib/node_modules), root/.bin for any other. It is "" on
+// Windows, where npm writes command files that say nothing unless read.
+func (s *scanner) npmCommandDir(root string) string {
+	if s.goos == "windows" {
+		return ""
+	}
+	root = cleanLogical(root)
+	if prefix, ok := strings.CutSuffix(root, "/lib/node_modules"); ok && prefix != "" {
+		return joinLogical(prefix, "bin")
+	}
+	if baseName(root) != "node_modules" {
+		return ""
+	}
+	return joinLogical(root, ".bin")
+}
+
+// npmCmd is a command npm made, as found in its directory.
+type npmCmd struct {
+	name, full string
+	l          loc
+	m          fmeta
+}
+
+// npmCommands looks at the commands npm made for product i's package at
+// dir (in the node_modules directory root). in is set when one of them is
+// a link into the package; out lists those that are links leading
+// anywhere else. A command that is a plain file or is missing tells
+// neither. Only the link itself is read, never what it leads to.
+func (s *scanner) npmCommands(i int, root, dir string, uc *userCtx) (in bool, out []npmCmd) {
+	bin := s.npmCommandDir(root)
+	if bin == "" {
+		return false, nil
+	}
+	for _, name := range s.products[i].Binaries {
+		if !s.g.alive() {
+			break
+		}
+		full := joinLogical(bin, name)
+		l := s.locFor(full, uc, "")
+		m, err := s.g.stat(l)
+		if err != nil || m.kind != kindSymlink {
+			continue
+		}
+		target, err := s.g.readlink(l)
+		if err != nil || target == "" {
+			continue
+		}
+		t := cleanLogical(target)
+		if !isAbsLogical(t) {
+			t = cleanLogical(joinLogical(bin, target))
+		}
+		if withinLogical(dir, t, s.goos) {
+			in = true
+			continue
+		}
+		out = append(out, npmCmd{name: name, full: full, l: l, m: m})
+	}
+	return in, out
+}
+
+// npmRun records whether the package of product i at dir (in the
+// node_modules directory root) is what its own command runs. When that
+// command leads somewhere else, the package is left over from an earlier
+// install and counts for nothing: what the command runs is recorded
+// instead, as the bin directory search would record it, and as a place
+// outside the layouts searched when no release can be read there. A
+// package without a command it leads into stays listed, not as run.
+func (s *scanner) npmRun(ev *evidence, i int, root, dir string, uc *userCtx) {
+	in, out := s.npmCommands(i, root, dir, uc)
+	if in {
+		ev.addRunSite(dir, "", "", false)
+		return
+	}
+	if len(out) == 0 {
+		return
+	}
+	ev.orphanSite(dir)
+	saved := s.linkTree
+	// A link in an account's prefix outside the home is followed within
+	// that prefix only, as on the account's PATH.
+	s.linkTree = ""
+	if up := dirName(dirName(out[0].full)); up != "/" && up != "" {
+		s.linkTree = up
+	}
+	s.aside = true
+	for _, c := range out {
+		s.binaryHit(i, c.name, c.full, c.l, c.m, uc)
+	}
+	s.aside, s.linkTree = false, saved
 }
 
 func (s *scanner) scanPipx(venvs string, uc *userCtx) {

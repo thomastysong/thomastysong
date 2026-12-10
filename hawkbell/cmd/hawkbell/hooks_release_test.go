@@ -125,14 +125,21 @@ func TestHooksInstallFollowsInstalledRelease(t *testing.T) {
 		t.Error("an older release in another home kept the event out of this user's file")
 	}
 
-	// Only releases the hooks cannot work with: installed entries are
-	// reported, a file that has none is not written.
+	// Only releases that would ignore the file, run by the command npm
+	// made for them: installed entries are reported, a file that has none
+	// is not written.
 	ta.mustRun(t, exitOK, append([]string{"hooks", "uninstall"}, args...)...)
 	plantClaude(t, sysPkg, "2.1.42")
+	if err := os.MkdirAll(filepath.Join(root, "usr", "bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("../lib/"+claudePkgRel+"/cli.js", filepath.Join(root, "usr", "bin", "claude")); err != nil {
+		t.Skipf("symlink: %v", err)
+	}
 	before, _ := os.ReadFile(settings)
 	out = ta.mustRun(t, exitOK, install...)
 	after, _ := os.ReadFile(settings)
-	if string(before) != string(after) || !strings.Contains(out, "unsupported") || !strings.Contains(out, "2.1.42") || !strings.Contains(out, "2.1.139") {
+	if string(before) != string(after) || !strings.Contains(out, "unsupported") || !strings.Contains(out, "2.1.42") || !strings.Contains(out, "2.1.89") {
 		t.Errorf("install beside 2.1.42 only (file changed=%v):\n%s", string(before) != string(after), out)
 	}
 }
@@ -177,9 +184,13 @@ func TestHooksStatusManagedLooksAtTheHome(t *testing.T) {
 			t.Errorf("%s: %+v", h, s)
 		}
 	}
-	// Without --home the caller's own home is looked at.
-	ta.env["HOME"] = filepath.Join(root, "home", "bob")
-	if s := managed(""); strings.Contains(s.Detail, "no home directory given") {
+	// Without --home the caller's own home is looked at: $HOME, which
+	// --root puts under the prefix like every other path. The caller here
+	// switched the hooks off in their own settings.
+	callerHome := t.TempDir()
+	ta.env["HOME"] = callerHome
+	writeTestFile(t, filepath.Join(root, callerHome, ".gemini", "settings.json"), `{"hooksConfig": {"disabled": ["hawkbell"]}}`, 0o644)
+	if s := managed(""); s.Status != "shadowed" || !strings.Contains(s.Detail, "hooksConfig.disabled") {
 		t.Errorf("no --home: the caller's home was not looked at: %+v", s)
 	}
 

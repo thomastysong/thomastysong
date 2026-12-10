@@ -67,6 +67,9 @@ type evidence struct {
 	// reads these.
 	sites    []site
 	sitesCut bool
+	// leads are where the links among the commands found lead, as written:
+	// a place one of them lies in is run by that command.
+	leads []string
 }
 
 // site is one place a product is installed at.
@@ -77,6 +80,15 @@ type site struct {
 	via string
 	// version is the release read there, "" when the place does not tell.
 	version string
+	// run is set when a command the search found leads to the place, or is
+	// the place itself.
+	run bool
+	// orphan is set for an npm package whose own command (the link npm made
+	// for it) leads somewhere else: that command does not run it.
+	orphan bool
+	// aside is set for a place seen only through the command of such a
+	// package, outside the layouts the search reads.
+	aside bool
 }
 
 // maxSites bounds the places kept per owner and product: a home can hold
@@ -86,27 +98,74 @@ const maxSites = 32
 // addSite records a place once; a second sighting of the same place fills
 // in what the first did not know.
 func (e *evidence) addSite(path, via, version string) {
+	e.putSite(path, via, version, false, false)
+}
+
+// addRunSite is addSite for a place a command leads to, or that is the
+// command itself. aside marks a place seen only through the command of an
+// orphaned npm package; it stops being aside once it is seen any other way.
+func (e *evidence) addRunSite(path, via, version string, aside bool) {
+	e.putSite(path, via, version, true, aside)
+}
+
+func (e *evidence) putSite(path, via, version string, run, aside bool) {
 	if path == "" {
 		return
 	}
 	version = safeVersion(version)
 	for i := range e.sites {
-		if e.sites[i].path != path {
+		st := &e.sites[i]
+		if st.path != path {
 			continue
 		}
-		if e.sites[i].version == "" {
-			e.sites[i].version = version
+		if st.version == "" {
+			st.version = version
 		}
-		if e.sites[i].via == "" {
-			e.sites[i].via = via
+		if st.via == "" {
+			st.via = via
 		}
+		st.run = st.run || run
+		st.aside = st.aside && aside
 		return
 	}
 	if len(e.sites) >= maxSites {
 		e.sitesCut = true
 		return
 	}
-	e.sites = append(e.sites, site{path: path, via: via, version: version})
+	e.sites = append(e.sites, site{path: path, via: via, version: version, run: run, aside: aside})
+}
+
+// orphanSite marks the npm package recorded at path as one its own command
+// does not run.
+func (e *evidence) orphanSite(path string) {
+	for i := range e.sites {
+		if e.sites[i].path == path {
+			e.sites[i].orphan = true
+		}
+	}
+}
+
+// addLead records where a command that is a link leads.
+func (e *evidence) addLead(target string) {
+	if target == "" || len(e.leads) >= maxSites {
+		return
+	}
+	for _, l := range e.leads {
+		if l == target {
+			return
+		}
+	}
+	e.leads = append(e.leads, target)
+}
+
+// leadsInto reports whether a command found leads into the place at path.
+func (e *evidence) leadsInto(path, goos string) bool {
+	for _, l := range e.leads {
+		if withinLogical(path, l, goos) {
+			return true
+		}
+	}
+	return false
 }
 
 func (e *evidence) add(class string, weak bool) {

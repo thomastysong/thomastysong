@@ -131,11 +131,12 @@ func (a *app) ciExec(args []string) int {
 		}
 	}
 	// What to register depends on the agent's release (Claude Code: the
-	// event of skills' shell commands from 2.1.332, nothing at all before
-	// 2.1.139, whose hooks would block every call). The runner's agent is a
-	// machine-wide installation or one in the real home, whichever config
-	// home the hooks go to.
-	o.Installed = hookReleases(a.ctx, cat, o.Agents, "", o.Home)
+	// event of skills' shell commands from 2.1.332; before 2.1.89 the
+	// file is not written, since such a release ignores a settings file
+	// with an event it does not know). The runner's agent is a
+	// machine-wide installation, one in the real home or the one its PATH
+	// names, whichever config home the hooks go to.
+	o.Installed = hookReleasesWith(a.ctx, cat, o.Agents, "", o.Home, filepath.SplitList(a.getenv("PATH")))
 	plans, err := hookinstall.PlanInstall(cat, o)
 	if err != nil {
 		return a.fail("ci exec", err)

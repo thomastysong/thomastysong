@@ -102,8 +102,9 @@ func planTarget(t target, o Options, m mode) []Plan {
 		if action != ActionUnsupported && action != ActionUnchanged {
 			// Entries that are already there are reported with a warning
 			// (releaseNotes); only a write is refused.
-			if why := releaseRefusal(t, releasesFor(t, o), func(name string) bool { return listsEvent(evs, name) }); why != "" {
+			if why := releaseRefusal(t, releasesFor(t, o), func(name string) bool { return listsEvent(evs, name) }); why != "" && !o.IgnoreRelease {
 				action, after, note = ActionUnsupported, nil, why
+				p.ReleaseRefused = true
 			}
 		}
 		if action != ActionUnsupported && t.scope != event.ScopeUser {
@@ -126,7 +127,7 @@ func planTarget(t target, o Options, m mode) []Plan {
 				rel.disabledBy = rel.namedOff(map[string]bool{sensorName: true})
 			}
 			installNotes(t, o, rel, n)
-			releaseNotes(t, o, evs, n)
+			p.Warnings = releaseNotes(t, o, evs, n)
 			if action == ActionMerge && t.dialect == "codex" && t.scope == event.ScopeUser && holdsHawkbell(t, cur) {
 				n.add(codexRetrustNote)
 			}

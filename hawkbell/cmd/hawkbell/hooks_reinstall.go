@@ -54,6 +54,13 @@ type reinstallJSON struct {
 	// Earlier is true when an earlier release wrote the entries.
 	Earlier bool   `json:"earlier_release,omitempty"`
 	Detail  string `json:"detail,omitempty"`
+	// Refused is refusedRelease when install refused the file because of
+	// the agent's release (Outcome unsupported).
+	Refused string `json:"refused,omitempty"`
+	// Warnings are the release notes of the rewrite: installations the
+	// hooks do not work with and events left out because of one. A
+	// rewrite can drop an event the file held, so they are printed.
+	Warnings []string `json:"warnings,omitempty"`
 }
 
 // hookOpts are the install options that shape a hook file's entries.
@@ -144,9 +151,14 @@ func planOneReinstall(cat *catalog.Catalog, o hookinstall.Options, ex explicitOp
 		rp.row.Outcome, rp.row.Detail = reinstallUnsupported, "install planned nothing for this file"
 	case main.Action == hookinstall.ActionUnsupported:
 		rp.row.Outcome, rp.row.Detail = reinstallUnsupported, firstLine(main.Note)
+		if main.ReleaseRefused {
+			rp.row.Refused = refusedRelease
+		}
 	case main.Action == hookinstall.ActionUnchanged && !changes(plans):
 		rp.row.Outcome = reinstallCurrent
+		rp.row.Warnings = main.Warnings
 	default:
+		rp.row.Warnings = main.Warnings
 		rp.row.Outcome = reinstallRewritten
 		switch {
 		case oldBin != o.Binary:
@@ -182,7 +194,10 @@ func recoverHookOptions(cat *catalog.Catalog, o hookinstall.Options, st hookinst
 			try := hookinstall.Options{
 				Scope: o.Scope, Agents: []string{st.AgentID}, Root: o.Root, Home: o.Home, Env: o.Env, GOOS: o.GOOS,
 				Binary: bins[0], Guard: fc, FailClosed: fc, Timeout: t, Coexist: true, Force: o.Force,
-				Installed: o.Installed,
+				// Which options wrote the entries does not depend on the
+				// release found now; whether to rewrite them does, and
+				// planOneReinstall asks that with the caller's options.
+				Installed: o.Installed, IgnoreRelease: true,
 			}
 			plans, err := hookinstall.PlanInstall(cat, try)
 			if err != nil {
@@ -316,6 +331,9 @@ func (a *app) printReinstall(res planResult, scope event.Scope, dry bool) {
 				sc, agent, clip(r.Detail, 200), sc, agent, sanitize(r.Path))
 		default:
 			fmt.Fprintf(a.stdout, "%s hooks of %s not rewritten: %s (%s)\n", sc, agent, clip(r.Detail, 200), sanitize(r.Path))
+		}
+		for _, w := range r.Warnings {
+			fmt.Fprintf(a.stdout, "    note: %s\n", clip(w, 400))
 		}
 	}
 	if dry {

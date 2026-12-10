@@ -138,8 +138,9 @@ func statusOf(t target, o Options) State {
 			detail = append(detail, d)
 		}
 		// First, like an insecure file: a release the hooks do not work
-		// with is not something the rest of the detail may bury.
-		detail = append(rs.warn, detail...)
+		// with, or an event left out because of an older one, is not
+		// something the rest of the detail may bury.
+		detail = append(append(rs.warn, rs.reduced...), detail...)
 		if managed {
 			if why := insecureManaged(t, o); why != "" {
 				st.Status = StatusInsecure

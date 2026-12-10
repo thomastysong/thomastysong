@@ -16,23 +16,44 @@
 // release.go cites the evidence for each.
 //
 // A Claude Code release before 2.1.139 runs a hook's "command" without its
-// "args", so hawkbell's entry prints its usage and exits 2 there, which
-// Claude Code reads as a block (seen with 2.1.42); and a release that does
-// not know a hook event named in a settings file ignores the whole file
-// before 2.1.101 and opens a dialog at each start from then on. So:
+// "args" (seen with 2.1.42); hawkbell started that way with a hook payload
+// exits 0, records a health note (hook_started_without_arguments) and
+// neither records nor blocks the call. A release that does not know a hook
+// event named in a settings file ignores the whole file before 2.1.101 and
+// opens a dialog at each start from then on, and every event registered
+// for all releases is known from 2.1.89. So:
 //
 //   - Nothing is written when every installation that would read the file
-//     is known to be older than 2.1.139; entries that are already there
-//     are reported with the installation named first in the Status detail.
-//     A machine-wide file is not held back by installations in homes alone.
+//     is known to be older than 2.1.89, which ignores it whole, the user's
+//     own settings in a user's file included (Options.IgnoreRelease, `hooks
+//     install --ignore-release`, writes it all the same). Known means each
+//     one's release was read and a command the search found leads to it
+//     (Release.Launched): an npm package that no command runs may be left
+//     over from an earlier install, and one whose own command leads
+//     elsewhere is not listed at all. A command of unknown release seen
+//     only that way, outside the layouts searched (Release.Elsewhere),
+//     decides no event but keeps anything from being refused. Plan.ReleaseRefused
+//     marks such a plan, so a caller can say it apart from other
+//     unsupported files (`hooks install` warns on stderr and sets
+//     "refused": "agent_release" in its JSON). From 2.1.89 to
+//     2.1.138 the file is written and every such installation is named in
+//     the plan note and first in the Status detail. A machine-wide file is
+//     held back only by a machine-wide installation only the administrator
+//     can change (Release.AdminOnly), never by installations in homes or in
+//     a prefix an ordinary account owns. Nothing is refused on a guess: the
+//     search reads known install layouts only (the plan note says which),
+//     and one installed elsewhere is not seen.
 //   - An event only newer releases know (hookio.NewerEvents: today
 //     PreSkillShellCommand, from 2.1.332, without which the shell commands
 //     of skills and slash commands pass no hook) is registered only when
 //     every installation that reads the file is known to have it: the
 //     machine-wide ones and the user's own for a user's file, every one on
 //     the machine for a managed file. An older installation in any home
-//     therefore keeps the event out of the managed file, which the plan
-//     note and the Status detail name with its path.
+//     therefore keeps the event out of the managed file. The plan note
+//     (also in Plan.Warnings, which `hooks install --only-installed`
+//     prints) and the Status detail name it with its path and home for as
+//     long as the event stays out, and the detail of a managed file kept
+//     short that way by homes alone contains ReducedByHomeDetail.
 //   - Without that knowledge (nobody looked, nothing found, a release that
 //     could not be read, an incomplete search) install writes the events
 //     every supported release knows and leaves a newer event in place
@@ -49,7 +70,8 @@
 // one. The effect is limited to what that user could do to their own
 // agent anyway, except for the managed file, where it can keep the newer
 // event from being registered for everyone; that is visible in the note
-// and the detail, never silent.
+// and the detail, never silent. No program is run to confirm a release:
+// as root that would run code an account controls.
 //
 // # What gets written
 //
@@ -163,11 +185,13 @@
 // byte for byte, and removing what was added gives the original bytes back
 // (property-tested and fuzzed). Removal parses the file once and applies
 // every removal to a model of the containers involved, so its cost is
-// linear in the file whatever number of entries it holds. A file with
-// comments or trailing commas (JSONC) is reported as unsupported unless
+// linear in the file whatever number of entries it holds. Install reports
+// a file with comments or trailing commas (JSONC) as unsupported unless
 // Options.Force is set; with Force the same splice keeps the comments,
 // including a comment that is all an object or array holds (such a
-// container is kept, emptied, on uninstall). A repeated key is resolved the
+// container is kept, emptied, on uninstall). Uninstall splices JSONC
+// without Force: it deletes only hawkbell's own text, and the package
+// removal scripts pass no option. A repeated key is resolved the
 // way the agents resolve it, last one wins: hawkbell entries under an earlier
 // "PreToolUse" that a later one hides do not count as installed, and
 // install and uninstall remove them. A file that is not valid JSON or TOML

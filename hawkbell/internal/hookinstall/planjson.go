@@ -140,9 +140,10 @@ func uninstallJSON(t target, o Options, cur fileState) (action string, after []b
 	if len(sc.hawkbellAll()) == 0 && !haveSpec {
 		return ActionUnchanged, nil, leftOTel(t, d)
 	}
-	if (d.comments || d.trailingCommas) && !o.Force {
-		return ActionUnsupported, nil, "the file has comments or trailing commas (JSONC); rerun with --force to patch it in place, keeping them"
-	}
+	// A file with comments (JSONC) needs no Force here: removal deletes only
+	// hawkbell's own text and the splice keeps every comment, and the
+	// package removal scripts that uninstall pass no option. Install under
+	// Force is how hawkbell's entries got into such a file.
 	src, _, err := removeHawkbell(cur.data, t.kind)
 	if err != nil {
 		return ActionUnsupported, nil, err.Error()

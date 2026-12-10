@@ -16,9 +16,11 @@ import (
 // claudeHandler), which Claude Code has had since 2.1.139 (changelog,
 // 2.1.139: "Added hook args: string[] field (exec form)"). An older release
 // runs "command" alone. Seen with Claude Code 2.1.42 on 2026-12-10: a
-// handler with "args" was started with no argument at all, and hawkbell's
-// own entry, started that way, printed its usage and exited 2, which Claude
-// Code reads as a block, so the Bash call it was run for was refused.
+// handler with "args" was started with no argument at all. hawkbell started
+// that way with a hook payload on its input exits 0 and writes nothing to
+// the agent (cmd/hawkbell bareHookCall): it records one health note per
+// call (hook_started_without_arguments) and neither records nor blocks the
+// call itself.
 //
 // A release that does not know a hook event named in a settings file
 // ignores the whole file before 2.1.101 (seen with 2.1.42: a hook under an
@@ -30,10 +32,11 @@ import (
 // release each of them names.
 //
 // So a release before 2.1.89 ignores the file hawkbell writes, with the
-// user's own settings when it is the user's file, and a release from 2.1.89
-// to 2.1.138 loads it and has every hawkbell hook fail and block. The second
-// half is put together from the two observations above; no release in that
-// range was run.
+// user's own settings when it is the user's file: only there does writing
+// the file cost the user something, and only there is install refused. A
+// release from 2.1.89 to 2.1.138 loads it and starts hawkbell without its
+// arguments, which costs a process start per event and shows as the health
+// note; no release in that range was run.
 const (
 	// claudeOldest is the oldest Claude Code release the registration
 	// works with.
@@ -49,6 +52,18 @@ const (
 // oldestRelease is, per dialect, the oldest release of the agent the
 // registration works with.
 var oldestRelease = map[string]string{"claude": claudeOldest}
+
+// ignoredBefore is, per dialect, the release before which the agent
+// ignores the whole file hawkbell writes: the one case where writing it
+// takes something from the user, and so the one where install is refused.
+var ignoredBefore = map[string]string{"claude": claudeEventsSince}
+
+// ReducedByHomeDetail is in the Status detail of a managed or system file
+// from which an event only newer releases know was left out because of
+// installations that all lie in homes: any account can keep the event out
+// of the machine-wide file that way, so the detail names each one with its
+// home, and this text lets a query find such files.
+const ReducedByHomeDetail = "reduced by a release in a home"
 
 // OtherReleaseDetail starts the Status detail of entries that are exactly
 // what install writes for another release of the agent than the ones
@@ -104,8 +119,11 @@ func ReleaseAware(c *catalog.Catalog, agents []string) []string {
 // target's file.
 type relView struct {
 	// asked is false when the agent is not in Options.Installed.
-	asked      bool
-	found      []Release
+	asked bool
+	found []Release
+	// elsewhere are the Release.Elsewhere ones: outside found, since they
+	// decide no event.
+	elsewhere  []Release
 	incomplete string
 }
 
@@ -125,8 +143,25 @@ func releasesFor(t target, o Options) relView {
 		if t.scope == event.ScopeUser && r.Home != "" && !sameDir(r.Home, o.Home, o.GOOS) {
 			continue
 		}
+		if r.Elsewhere {
+			v.elsewhere = append(v.elsewhere, r)
+			continue
+		}
 		v.found = append(v.found, r)
 	}
+	// A command also found in a place the search reads (the caller's
+	// PATH) is that place's, not one outside.
+	kept := v.elsewhere[:0]
+	for _, e := range v.elsewhere {
+		dup := false
+		for _, r := range v.found {
+			dup = dup || r.Path == e.Path
+		}
+		if !dup {
+			kept = append(kept, e)
+		}
+	}
+	v.elsewhere = kept
 	return v
 }
 
@@ -205,6 +240,8 @@ func (v relView) whyUnknown(agent string) string {
 		return "the installed " + agent + " release was not looked up"
 	case v.incomplete != "":
 		return "the search for " + agent + " installations was incomplete (" + relText(v.incomplete, 200) + ")"
+	case len(v.found) == 0 && len(v.elsewhere) > 0:
+		return "no " + agent + " installation was found in the layouts searched, only " + elsewhereNames(v.elsewhere, agent)
 	case len(v.found) == 0:
 		return "no " + agent + " installation was found"
 	}
@@ -224,6 +261,26 @@ func (r Release) name(agent string) string {
 		s += " (" + relText(r.Path, 200) + ")"
 	}
 	return s
+}
+
+// nameWhere is name with the home the installation lies in, for a
+// machine-wide file that installations in homes decide about.
+func (r Release) nameWhere(agent string) string {
+	s := r.name(agent)
+	if r.Home != "" {
+		s += " in the home " + relText(r.Home, 200)
+	}
+	return s
+}
+
+// elsewhereNames names commands of unknown release seen outside the
+// layouts searched.
+func elsewhereNames(rs []Release, agent string) string {
+	paths := make([]string, 0, len(rs))
+	for _, r := range rs {
+		paths = append(paths, relText(r.Path, 200))
+	}
+	return "the " + agent + " command at " + someOf(paths) + ", whose release could not be read"
 }
 
 func nameAll(rs []Release, agent string) string {
@@ -344,8 +401,15 @@ func tooOldEffect(t target, r Release, names func(event string) bool) string {
 		}
 		return s
 	}
-	return "it runs a hook's command without its arguments, so every hawkbell hook fails there and the tool call or prompt it was called for is refused"
+	if t.dialect == "claude" {
+		return claudeNoArgs
+	}
+	return "these hooks do not work with it"
 }
+
+// claudeNoArgs says what a Claude Code release from 2.1.89 to 2.1.138 does
+// with the file.
+const claudeNoArgs = "it starts a hook's command without its arguments, so hawkbell records only a health note (hook_started_without_arguments) for each call there and neither records nor blocks the call"
 
 // tooOld returns the installations that are older than the oldest release
 // the registration works with.
@@ -358,22 +422,27 @@ func tooOld(t target, v relView) []Release {
 }
 
 // releaseRefusal returns why nothing is written for t: every installation
-// that would read the file is a release the hooks cannot work with, so
-// writing it would only break those. Nothing is refused on a guess (an
-// unread release, an incomplete search), and the content of a home alone
-// never keeps a machine-wide file from being written: a planted old
-// installation must not cost every other user the hooks.
+// that would read the file ignores it whole, so writing it would only take
+// the user's own settings in it away from them. A release that loads the
+// file but cannot use the hooks is no reason (the hooks then cost a process
+// start and say so in a health note), and nothing is refused on a guess (an
+// unread release, an incomplete search, an installation no command found
+// leads to, a command of unknown release seen anywhere): the search reads
+// known layouts only, and an installation elsewhere may be the one in use.
+// Nor does the content of a home alone, or of a machine-wide place an
+// ordinary account can write, keep a machine-wide file from being written:
+// a planted old installation must not cost every other user the hooks.
 func releaseRefusal(t target, v relView, names func(event string) bool) string {
-	oldest := oldestRelease[t.dialect]
-	if oldest == "" || !v.asked || v.incomplete != "" || len(v.found) == 0 {
+	before := ignoredBefore[t.dialect]
+	if before == "" || !v.asked || v.incomplete != "" || len(v.found) == 0 || len(v.elsewhere) > 0 {
 		return ""
 	}
 	machine := false
 	for _, r := range v.found {
-		if !readable(r.Version) || hookio.ReleaseAtLeast(r.Version, oldest) {
+		if !r.Launched || !readable(r.Version) || hookio.ReleaseAtLeast(r.Version, before) {
 			return ""
 		}
-		if r.Home == "" {
+		if r.Home == "" && r.AdminOnly {
 			machine = true
 		}
 	}
@@ -381,28 +450,58 @@ func releaseRefusal(t target, v relView, names func(event string) bool) string {
 		return ""
 	}
 	agent := t.product.Name
-	return "every " + agent + " found is older than " + oldest + ", the oldest release these hooks work with (" + nameAll(v.found, agent) + "): " +
-		tooOldEffect(t, v.found[0], names) + "; nothing written; update " + agent + " and install again"
+	return "every " + agent + " found is older than " + before + " (" + nameAll(v.found, agent) + "): " +
+		tooOldEffect(t, v.found[0], names) + "; nothing written; update " + agent + " and install again, or install with --ignore-release to write the file all the same"
 }
 
 // releaseNotes states what the release of the agent means for the plan:
 // the oldest release the hooks work with, the installations older than
-// that, and what was decided for each event only newer releases know.
-func releaseNotes(t target, o Options, evs []hookio.HookEvent, n *notes) {
+// that, where installations were looked for, and what was decided for each
+// event only newer releases know. It returns the notes a caller that
+// prints one line per file must not drop: installations the hooks do not
+// work with, and events left out because of an older installation.
+func releaseNotes(t target, o Options, evs []hookio.HookEvent, n *notes) (warnings []string) {
 	if !releaseDependent(t.dialect) {
-		return
+		return nil
 	}
 	agent := t.product.Name
 	v := releasesFor(t, o)
 	names := func(name string) bool { return listsEvent(evs, name) }
+	warn := func(s string) {
+		n.add(s)
+		warnings = append(warnings, s)
+	}
 	if oldest := oldestRelease[t.dialect]; oldest != "" {
 		if t.dialect == "claude" {
-			n.add("these hooks need " + agent + " " + oldest + " or later: an older release runs a hook's command without its arguments, so every hawkbell hook fails there and the tool call or prompt it was called for is refused, and a release before " + claudeEventsSince + " ignores the whole settings file, because it names hook events that release does not know")
+			n.add("these hooks need " + agent + " " + oldest + " or later: an older release starts a hook's command without its arguments, so hawkbell records only a health note for each call there and neither records nor blocks the call, and a release before " + claudeEventsSince + " ignores the whole settings file, because it names hook events that release does not know")
 		} else {
 			n.add("these hooks need " + agent + " " + oldest + " or later")
 		}
 		for _, r := range capReleases(tooOld(t, v), n) {
-			n.add(r.name(agent) + " is older than " + oldest + ": " + tooOldEffect(t, r, names) + "; update or remove it")
+			warn(r.name(agent) + " is older than " + oldest + ": " + tooOldEffect(t, r, names) + "; update or remove it")
+		}
+	}
+	if in, ok := o.Installed[t.agentID]; ok && in.Searched != "" {
+		n.add(agent + " installations were looked for in " + relText(in.Searched, 600) + "; one installed elsewhere is not seen")
+	}
+	if len(v.elsewhere) > 0 {
+		n.add("also seen: " + elsewhereNames(v.elsewhere, agent) + ", outside the layouts searched; it does not decide which events are registered, and while it is there nothing is refused")
+	}
+	if releaseRefusal(t, v, names) == "" {
+		// Say so when only installations no command leads to stood
+		// between the file and a refusal.
+		all := v
+		all.found = make([]Release, len(v.found))
+		var idle []string
+		for i, r := range v.found {
+			if !r.Launched {
+				idle = append(idle, r.name(agent))
+				r.Launched = true
+			}
+			all.found[i] = r
+		}
+		if len(idle) > 0 && releaseRefusal(t, all, names) != "" {
+			n.add("not refused although every " + agent + " found is older than " + ignoredBefore[t.dialect] + ": no command found leads to " + someOf(idle) + ", which may be left over from an earlier install")
 		}
 	}
 	for _, ne := range hookio.NewerEvents(t.dialect) {
@@ -414,11 +513,36 @@ func releaseNotes(t target, o Options, evs []hookio.HookEvent, n *notes) {
 		case registered:
 			n.add(ne.Name + ", which " + since + ", stays registered from an earlier install: " + v.whyUnknown(agent) + ", so it is neither confirmed nor taken out")
 		case k == olderRelease:
-			n.add(ne.Name + ", which " + since + ", is not registered: " + nameAll(v.before(ne.Since), agent) + " does not know it; until it is, " + eventGap(ne.Name) + " (install again once every " + agent + " here is " + ne.Since + " or later)")
+			warn(ne.Name + ", which " + since + ", is not registered: " + nameAllWhere(t, v.before(ne.Since), agent) + " does not know it; until it is, " + eventGap(ne.Name) + " (install again once every " + agent + " here is " + ne.Since + " or later)")
 		default:
 			n.add(ne.Name + ", which " + since + ", is not registered: " + v.whyUnknown(agent) + "; until it is, " + eventGap(ne.Name) + " (install again once every " + agent + " here is known to be " + ne.Since + " or later)")
 		}
 	}
+	return warnings
+}
+
+// nameAllWhere names installations, with their homes when the file is a
+// machine-wide one.
+func nameAllWhere(t target, rs []Release, agent string) string {
+	if t.scope == event.ScopeUser {
+		return nameAll(rs, agent)
+	}
+	names := make([]string, 0, len(rs))
+	for _, r := range rs {
+		names = append(names, r.nameWhere(agent))
+	}
+	return someOf(names)
+}
+
+// reducedOnlyByHomes reports whether every installation in rs lies in a
+// home.
+func reducedOnlyByHomes(rs []Release) bool {
+	for _, r := range rs {
+		if r.Home == "" {
+			return false
+		}
+	}
+	return len(rs) > 0
 }
 
 // capReleases returns the first few installations and notes how many more
@@ -435,6 +559,9 @@ func capReleases(rs []Release, n *notes) []Release {
 type releaseStatus struct {
 	// warn leads the detail: installations the file does not work with.
 	warn []string
+	// reduced follows it: events left out of the file because of an older
+	// installation, for as long as that lasts.
+	reduced []string
 	// blind is what could not be decided.
 	blind []string
 }
@@ -459,7 +586,19 @@ func releaseStatusOf(t target, o Options, has func(event string) bool) releaseSt
 		}
 	}
 	for _, ne := range hookio.NewerEvents(t.dialect) {
-		if v.reached(ne.Since) != unknownRelease {
+		k := v.reached(ne.Since)
+		if k == olderRelease && (has == nil || !has(ne.Name)) {
+			// Left out as install leaves it out: not an outdated file, but
+			// a gap that must stay in view while it lasts.
+			old := v.before(ne.Since)
+			part := ne.Name + ", which " + agent + " knows from " + ne.Since + ", is not registered because of " + nameAllWhere(t, old, agent) + ", which does not know it, so " + eventGap(ne.Name)
+			if t.scope != event.ScopeUser && reducedOnlyByHomes(old) {
+				part = ReducedByHomeDetail + ": " + part + "; any account can keep it out of this machine-wide file that way"
+			}
+			rs.reduced = append(rs.reduced, part)
+			continue
+		}
+		if k != unknownRelease {
 			continue
 		}
 		state := "is not registered, so " + eventGap(ne.Name)

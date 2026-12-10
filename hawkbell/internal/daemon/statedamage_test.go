@@ -352,16 +352,26 @@ func TestStateFileDamagedClassifies(t *testing.T) {
 			t.Errorf("%s: damaged %v, err %v; want %v, error %v", c.name, damaged, err, c.damaged, c.err)
 		}
 	}
-	// A check that did not run wraps its cause; a closed store and a
-	// recovered panic say something else.
+	// Damage is told by the error the state package returns, never by its
+	// text: the answer of a check that found damage stays damage when a
+	// caller wraps it, and a message that only reads like one is not. A
+	// check that did not run, a closed store and a recovered panic are not
+	// damage either.
+	qerr := fileCheck(broken)
+	if qerr == nil {
+		t.Fatal("setup: quick_check passed the damaged file")
+	}
+	for _, err := range []error{qerr, fmt.Errorf("check %s: %w", broken, qerr)} {
+		if !damagedErr(err) {
+			t.Errorf("damagedErr(%v) = false", err)
+		}
+	}
 	for _, err := range []error{nil, state.ErrClosed, context.Canceled, errors.New("state: internal error: boom"),
-		fmt.Errorf("state: quick_check: %w", context.DeadlineExceeded)} {
+		fmt.Errorf("state: quick_check: %w", context.DeadlineExceeded),
+		errors.New("state: quick_check: *** in database main *** Page 5: btreeInitPage() returns error code 11")} {
 		if damagedErr(err) {
 			t.Errorf("damagedErr(%v) = true", err)
 		}
-	}
-	if !damagedErr(errors.New("state: quick_check: *** in database main *** Page 5: btreeInitPage() returns error code 11")) {
-		t.Error("a quick_check answer other than ok is damage")
 	}
 }
 

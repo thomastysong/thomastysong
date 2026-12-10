@@ -16,8 +16,15 @@
 //     databases; a rollback-journal file is read with no locking and yields
 //     torn snapshots with no error. Open refuses to run when WAL cannot be
 //     enabled.
-//   - The file is never replaced by rename. A surviving -wal sidecar is
-//     replayed over the new file. All changes are ordinary transactions.
+//   - The file is never replaced by rename while it is healthy. A surviving
+//     -wal sidecar is replayed over the new file. All changes are ordinary
+//     transactions. The one exception is a file SQLite finds damaged
+//     (QuickCheck; Damaged tells that from a check that could not run):
+//     the daemon (internal/daemon, statedamage.go) moves it aside to
+//     <path>.damaged together with its -wal and -shm, opens nothing at the
+//     path while a -wal stays there, and makes a new database. Readers with
+//     an open handle keep the old file until they reopen it; the extension
+//     notices the new file by its identity and opens it.
 //   - Row caps on every table (RowCaps). ATC materialises the whole table for
 //     every query, whatever the WHERE clause: about 12 MB of osquery memory
 //     per 10,000 rows, and the watchdog kills the worker near 300,000. The

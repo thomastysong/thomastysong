@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
-	"strings"
 	"time"
 
 	"github.com/thomastysong/thomastysong/hawkbell/internal/event"
@@ -86,18 +85,10 @@ func StateFileDamaged(ctx context.Context, path string) (damaged bool, err error
 }
 
 // damagedErr reports whether err, from opening, reading or checking the
-// state database, says the file is damaged.
+// state database, says the file is damaged. A check that could not run
+// (a lock held too long, a time-out, a closed store) does not.
 func damagedErr(err error) bool {
-	if err == nil {
-		return false
-	}
-	if state.Damaged(err) {
-		return true
-	}
-	// QuickCheck reports a check that ran and did not answer "ok" with an
-	// error of its own that wraps nothing; one that could not run wraps
-	// its cause, and a closed store or a recovered panic has another text.
-	return errors.Unwrap(err) == nil && strings.HasPrefix(err.Error(), "state: quick_check: ")
+	return state.Damaged(err)
 }
 
 // moveAside renames the database file and its -wal and -shm files to

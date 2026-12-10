@@ -69,10 +69,11 @@
 // write before it appends any record; the marker makes the decision final,
 // an empty one ("proceed") included, whatever becomes of the worker
 // afterwards. So a full disk, an unsafe spool directory or a spool lock
-// held by another process cost the records (and a health record), never
-// the answer: a guard that decided "proceed" does not turn into a prompt,
-// and a deny is forwarded even when the worker is then killed at the
-// deadline. Without the marker the supervisor forwards exactly one
+// held by another process cost the records (and, with a full disk or an
+// unsafe spool directory, the health record too), never the answer: a
+// guard that decided "proceed" does not turn into a prompt, and a deny is
+// forwarded even when the worker is then killed at the deadline. Without
+// the marker the supervisor forwards exactly one
 // complete JSON object of at most MaxReply bytes, or an empty reply after
 // a clean exit; in every other case (worker missing, killed, crashed, hung,
 // partial or oversized output, a guard decision the worker could not
@@ -96,10 +97,18 @@
 //     that was most of the answered calls).
 //   - The supervisor touches the spool only after its reply is written.
 //     Its health.error records (Reason* constants) are appended then, in
-//     what is left of the wait: all of it when the worker never answered,
-//     none when the worker answered and was killed with its appends
-//     unfinished, because the spool that worker waited for is the one the
-//     health record needs. That one case leaves no health record.
+//     what is left of the wait: all of it when the worker never answered.
+//     They wait for the spool's lock until 50 ms before the wait ends
+//     (healthLockMargin) and are then written without it
+//     (spool.Writer.AppendBy: one O_APPEND write, unnumbered, into
+//     health-unlocked-<date>.ndjson, which the daemon reads like the other
+//     spool files). A worker that answered and was killed with its appends
+//     unfinished has used the whole wait and its records are lost; its
+//     health record (hook_worker_timeout) is the only count of that, so it
+//     is still written, without waiting for the lock. The supervisor waits
+//     for a health record being written without the lock at most
+//     lateHealthWait (250 ms) past the end of the wait, or past the moment
+//     it found the wait spent.
 //   - A worker that evaluates rules (guard, in-hook detection) appends
 //     after its answer, so one that is killed at the deadline or dies
 //     before the answer has recorded nothing, and the calls that are slow
@@ -118,8 +127,11 @@
 //
 // So a hook ends at the latest 250 ms after its answer, and its answer
 // comes at the deadline at the latest (plus up to 250 ms for a killed
-// worker that does not die at once). The worker's own appends are bounded
-// by stdinGrace past the deadline when it runs without a supervisor.
+// worker that does not die at once). A health record still being written
+// without the spool's lock, which only a starved machine or a file system
+// that does not answer makes slow, can keep it up to 250 ms longer. The
+// worker's own appends are bounded by stdinGrace past the deadline when it
+// runs without a supervisor.
 //
 // The supervisor re-executes only itself (/proc/self/exe on Linux,
 // os.Executable elsewhere) with os.StartProcess; nothing found on disk or in
@@ -378,12 +390,17 @@
 //   - While another process holds the spool's lock, every call waits the
 //     250 ms after its answer and is not recorded, and a guard answer is
 //     itself up to 100 ms later (the state save waits that long for the
-//     same lock). Nothing reports this from the hook: its health record
-//     needs the same lock.
-//   - When many hooks run at once on a loaded machine, the supervisor's
-//     health record for a killed worker can miss the wait it shares with
-//     the second worker; the hook_recovered record is then the only trace
-//     of the timeout.
+//     same lock). Each such call is counted: its hook_worker_timeout health
+//     record is written without the lock.
+//   - On a loaded machine a worker can need more than the 250 ms after its
+//     answer to append its records (many hooks at once queue on the
+//     spool's lock, and a starved process waits for a CPU). It is then
+//     killed, its records are lost, and the call is counted as
+//     hook_worker_timeout. That counter is an upper bound, not an exact
+//     count of lost calls: a worker killed after its appends, while it
+//     pruned or exited, is counted too. A health record that is itself not
+//     written within lateHealthWait (250 ms) past the wait is lost with the
+//     hook process; see LATENCY.md for how often that was measured.
 //   - Codex runs no hook for text typed into a running process
 //     (write_stdin) and none for the code-mode "exec" wrapper itself; its
 //     hooks fire for the calls the wrapper's script makes. So guard cannot

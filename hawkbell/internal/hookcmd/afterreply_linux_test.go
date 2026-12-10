@@ -63,10 +63,17 @@ func TestHeldSpoolLockCostsOneShortWait(t *testing.T) {
 			if limit := c.deadline / 2 * raceSlowdown; r.dur > limit {
 				t.Fatalf("took %v with the spool lock held, want under %v (deadline %v)", r.dur, limit, c.deadline)
 			}
-			// Nothing can be written while the lock is held, and nothing
-			// is left waiting to be written once it is free.
-			if l := s.lines(t); len(l) != 0 {
-				t.Fatalf("%d spool lines written under a held lock", len(l))
+			// The call's records cannot be written while the lock is held,
+			// and nothing is left waiting to be written once it is free.
+			// The loss is counted: the supervisor's health record is
+			// written without the lock.
+			l := s.lines(t)
+			if len(l) != 1 || l[0].ev.Kind != event.KindHealth || l[0].ev.Health == nil || l[0].ev.Health.Reason != ReasonWorkerTimeout {
+				var got []string
+				for _, x := range l {
+					got = append(got, string(x.ev.Kind))
+				}
+				t.Fatalf("spool lines %v under a held lock, want one %s health record", got, ReasonWorkerTimeout)
 			}
 		})
 	}

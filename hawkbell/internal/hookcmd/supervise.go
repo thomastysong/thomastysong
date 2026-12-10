@@ -200,10 +200,27 @@ func (s *supervisor) dialect() hookio.Dialect {
 
 // healthWait bounds what the supervisor does after the reply is written:
 // it is postReplyWait, the one budget a hook has once its answer is final.
-// A health append is one spool append, which waits for the spool's lock
-// without a timeout (spool.Append); any process of the user can hold that
-// lock.
+// Any process of the user can hold the spool's lock, so a health append
+// waits for it only until shortly before the wait is over
+// (healthLockMargin, spool.Writer.AppendBy) and then writes without it.
 const healthWait = postReplyWait
+
+// healthLockMargin is how long before the end of the wait after the reply
+// a health append stops waiting for the spool's lock, so that writing the
+// record without the lock still fits inside the wait.
+const healthLockMargin = 50 * time.Millisecond
+
+// lateHealthWait is how long past the end of the wait (or past the moment
+// the supervisor finds that time spent) it still waits for a health append
+// that is writing without the lock. Only a starved machine or a file system
+// that does not answer makes that write slow. The health record is the
+// only count of a call whose records were lost, and a hook process that
+// exits takes an unfinished append with it.
+const lateHealthWait = postReplyWait
+
+// appendHealthBy appends one health record, waiting for the spool's lock
+// until the given time at the latest. Tests replace it.
+var appendHealthBy = func(w *spool.Writer, e *event.Event, until time.Time) error { return w.AppendBy(e, until) }
 
 // healthPending lets tests wait for appends the supervisor stopped waiting
 // for. Production never waits on it: the process exits.
@@ -218,12 +235,17 @@ func (s *supervisor) note(reason, detail string) {
 // noted health.error records to the user's spool and, for a worker that
 // died before it could record the call, has the call recorded (rerun).
 // Both run side by side and share one wait, healthWait from now, or what
-// is left of it when a worker's final reply started the clock earlier. A
-// worker that answered and was then killed because it could not finish its
-// appends in that time has used all of it: the spool it waited for is the
-// one these appends need, so nothing more is started. A slow or blocked
-// spool therefore delays only the exit, by one bounded amount, and never
-// what the agent was told.
+// is left of it when a worker's final reply started the clock earlier.
+// The health records wait for the spool's lock until healthLockMargin
+// before the wait ends and are then written without it. A worker that
+// answered and was then killed because it could not finish its appends in
+// that time has used all of it: its records are lost, so its health
+// record, the only count of that, is still written, without waiting for
+// the lock, and nothing else is started. Past the end of the wait (or the
+// moment it was found spent) the supervisor waits lateHealthWait at most
+// for a health record still being written. A slow or blocked spool
+// therefore delays only the exit, by bounded amounts, and never what the
+// agent was told.
 func (s *supervisor) flush() {
 	notes, rerun := s.notes, s.rerun
 	s.notes, s.rerun = nil, nil
@@ -234,19 +256,25 @@ func (s *supervisor) flush() {
 	if end.IsZero() {
 		end = time.Now().Add(healthWait)
 	}
-	if !time.Now().Before(end) {
-		return
+	lockBy := end.Add(-healthLockMargin)
+	if now := time.Now(); !now.Before(end) {
+		if len(notes) == 0 {
+			return
+		}
+		rerun, end, lockBy = nil, now, now
 	}
+	stop := end
 	done := make(chan struct{})
 	if len(notes) == 0 {
 		close(done)
 	} else {
+		stop = end.Add(lateHealthWait)
 		healthPending.Add(1)
 		go func() {
 			defer healthPending.Done()
 			defer close(done)
 			defer func() { _ = recover() }()
-			s.appendHealth(notes)
+			s.appendHealth(notes, lockBy)
 		}()
 	}
 	if rerun != nil {
@@ -255,7 +283,7 @@ func (s *supervisor) flush() {
 			rerun(end)
 		}()
 	}
-	t := time.NewTimer(max0(time.Until(end)))
+	t := time.NewTimer(max0(time.Until(stop)))
 	defer t.Stop()
 	select {
 	case <-done:
@@ -263,7 +291,9 @@ func (s *supervisor) flush() {
 	}
 }
 
-func (s *supervisor) appendHealth(notes []healthNote) {
+// appendHealth appends the noted records, waiting for the spool's lock
+// until lockBy at the latest.
+func (s *supervisor) appendHealth(notes []healthNote, lockBy time.Time) {
 	dir, err := spool.Dir(s.cfg.DataDir, s.env.UID, s.env.Home)
 	if err != nil {
 		return
@@ -285,6 +315,6 @@ func (s *supervisor) appendHealth(notes []healthNote) {
 		e := healthRecord(agentID, eventName, n.reason, n.detail)
 		st.stamp(e, "health:"+n.reason+":"+strconv.FormatInt(s.t0.UnixNano(), 10))
 		e.Source = event.SourceSensor
-		_ = appendRecord(w, e)
+		_ = appendHealthBy(w, e, lockBy)
 	}
 }

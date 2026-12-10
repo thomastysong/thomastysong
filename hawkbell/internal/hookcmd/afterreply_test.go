@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -204,8 +205,13 @@ func TestRecordOnlyWorker(t *testing.T) {
 }
 
 // After the reply everything shares one bounded wait: the health records
-// and the second worker run side by side and the supervisor stops waiting
-// for both at the same moment. Once that time is spent nothing is started.
+// and the second worker run side by side. The second worker is given the
+// wait; the health records wait for the spool's lock until healthLockMargin
+// before its end and are then written without it, and the supervisor waits
+// for them lateHealthWait past the end at most. Once the wait is spent
+// nothing is started but the health record, the only count of a worker
+// killed with its appends unfinished, which then does not wait for the
+// lock at all.
 func TestAfterReplyBudgetIsShared(t *testing.T) {
 	s := newSandbox(t, cfgGuardCrash)
 	cfg, _ := loadConfig(s.cfg)
@@ -215,13 +221,32 @@ func TestAfterReplyBudgetIsShared(t *testing.T) {
 	// Both parts take as long as they are allowed: an append that never
 	// returns and a worker that runs to the end it was given.
 	block := make(chan struct{})
-	savedAppend := appendRecord
-	appendRecord = func(*spool.Writer, *event.Event) error { <-block; return nil }
+	// Each health append records until when it may wait for the lock, and
+	// when it was called.
+	type call struct{ until, at time.Time }
+	var mu sync.Mutex
+	var calls []call
+	savedAppend := appendHealthBy
+	appendHealthBy = func(_ *spool.Writer, _ *event.Event, until time.Time) error {
+		mu.Lock()
+		calls = append(calls, call{until, time.Now()})
+		mu.Unlock()
+		<-block
+		return nil
+	}
 	defer func() {
 		close(block)
 		healthPending.Wait()
-		appendRecord = savedAppend
+		appendHealthBy = savedAppend
 	}()
+	lastCall := func() (call, int) {
+		mu.Lock()
+		defer mu.Unlock()
+		if len(calls) == 0 {
+			return call{}, 0
+		}
+		return calls[len(calls)-1], len(calls)
+	}
 
 	sup := newSup()
 	sup.note(ReasonWorkerTimeout, "test")
@@ -239,11 +264,17 @@ func TestAfterReplyBudgetIsShared(t *testing.T) {
 	if d := ends[0].Sub(start); d < postReplyWait-20*time.Millisecond || d > postReplyWait+20*time.Millisecond {
 		t.Fatalf("second worker was given %v, want %v", d, postReplyWait)
 	}
-	if took < postReplyWait-20*time.Millisecond || took > postReplyWait+150*time.Millisecond*raceSlowdown {
-		t.Fatalf("flush took %v, want about %v for both parts together", took, postReplyWait)
+	if c, n := lastCall(); n != 1 || !c.until.Equal(ends[0].Add(-healthLockMargin)) {
+		t.Fatalf("health append %d times, waiting for the lock until %v; want once, until %v before the end of the wait %v", n, c.until, healthLockMargin, ends[0])
+	}
+	// The health append never returns: the wait, then lateHealthWait.
+	want := postReplyWait + lateHealthWait
+	if took < want-20*time.Millisecond || took > want+150*time.Millisecond*raceSlowdown {
+		t.Fatalf("flush took %v, want about %v: the wait, then lateHealthWait for the health record", took, want)
 	}
 
-	// The worker's own appends used the time up: nothing more is waited for.
+	// The worker's own appends used the time up: no second worker, and
+	// the health record is tried without waiting for the lock.
 	sup = newSup()
 	sup.until = time.Now()
 	sup.note(ReasonWorkerTimeout, "test")
@@ -251,7 +282,14 @@ func TestAfterReplyBudgetIsShared(t *testing.T) {
 	sup.rerun = func(time.Time) { ran = true }
 	start = time.Now()
 	sup.flush()
-	if took := time.Since(start); ran || took > 100*time.Millisecond*raceSlowdown {
-		t.Fatalf("with no time left: second worker ran=%v, flush took %v", ran, took)
+	took = time.Since(start)
+	if ran {
+		t.Fatal("with no time left a second worker ran")
+	}
+	if c, n := lastCall(); n != 2 || c.until.After(c.at) {
+		t.Fatalf("health append %d times, the last one called at %v waiting for the lock until %v; want a second one that does not wait", n, c.at, c.until)
+	}
+	if took < lateHealthWait-20*time.Millisecond || took > lateHealthWait+100*time.Millisecond*raceSlowdown {
+		t.Fatalf("with no time left flush took %v, want about %v for the health record", took, lateHealthWait)
 	}
 }

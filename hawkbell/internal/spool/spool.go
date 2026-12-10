@@ -34,7 +34,11 @@
 // Each line is one write(2) on a file opened with O_APPEND, made under an
 // exclusive lock that also guards the per-stream sequence counter, so
 // concurrent hook processes never interleave and sequence numbers are
-// gapless in file order.
+// gapless in file order. The one exception is AppendBy, which the hook
+// supervisor uses for its health records: when another process holds the
+// lock past its time, the line goes, unnumbered, into a file of its own
+// (<stream>-unlocked-<YYYYMMDD>.ndjson), which the reader reads like the
+// others.
 //
 // Retention: the daemon's reader deletes a fully read record file from a
 // system spool once its last write is older than retention.spool. The hook
@@ -140,27 +144,69 @@ func (w *Writer) Append(e *event.Event) error {
 	if free, ok := freeBytes(w.dir); ok && free < MinFree {
 		return ErrNoSpace
 	}
-	stream := e.Kind.Stream()
-	rec := record{V: RecordVersion, Event: e}
-	if c := e.Content; c != nil {
-		rec.Content = &contentLines{PromptText: c.PromptText, ToolInput: c.ToolInput, ToolOutput: c.ToolOutput, FileContent: c.FileContent}
-	}
 	unlock, err := lockDir(w.dir)
 	if err != nil {
 		return err
 	}
 	defer unlock()
-	seq, err := w.nextSeq(stream)
-	if err != nil {
-		return err
+	return w.write(e, true)
+}
+
+// unlockedInfix names the file AppendBy writes to without the spool's
+// lock: <stream>-unlocked-<YYYYMMDD>.ndjson.
+const unlockedInfix = "-unlocked-"
+
+// AppendBy is Append for a caller that must be done by until: it waits for
+// the spool's lock until then at the latest (a time already past means one
+// try), because any process of the user can hold that lock for as long as
+// it likes. When the lock cannot be had by then, e is written without it,
+// in one write(2) with O_APPEND, to a file of its own,
+// <stream>-unlocked-<YYYYMMDD>.ndjson, and without a sequence number
+// (Seq 0): the counter needs the lock, and a line in a file of its own can
+// never interleave with or be numbered among the lines written under it.
+// The hook supervisor uses it for its health records, which are the only
+// count of a call whose records were lost, so they must not wait on the
+// lock that kept those records out.
+func (w *Writer) AppendBy(e *event.Event, until time.Time) error {
+	if e == nil {
+		return nil
+	}
+	if free, ok := freeBytes(w.dir); ok && free < MinFree {
+		return ErrNoSpace
+	}
+	unlock, locked := lockDirWait(w.dir, time.Until(until))
+	if locked {
+		defer unlock()
+	}
+	return w.write(e, locked)
+}
+
+// write appends e as one line. locked: the caller holds the spool's lock,
+// so the line is numbered and goes to the stream's file; otherwise it goes,
+// unnumbered, to the stream's unlocked file.
+func (w *Writer) write(e *event.Event, locked bool) error {
+	stream := e.Kind.Stream()
+	rec := record{V: RecordVersion, Event: e}
+	if c := e.Content; c != nil {
+		rec.Content = &contentLines{PromptText: c.PromptText, ToolInput: c.ToolInput, ToolOutput: c.ToolOutput, FileContent: c.FileContent}
+	}
+	day := w.now().UTC().Format("20060102")
+	name := filepath.Join(w.dir, stream+"-"+day+".ndjson")
+	if locked {
+		seq, err := w.nextSeq(stream)
+		if err != nil {
+			return err
+		}
+		e.Seq = seq
+	} else {
+		e.Seq = 0
+		name = filepath.Join(w.dir, stream+unlockedInfix+day+".ndjson")
 	}
 	e.Writer = w.WriterID()
-	e.Seq = seq
 	line, err := encodeCapped(&rec)
 	if err != nil {
 		return err
 	}
-	name := filepath.Join(w.dir, stream+"-"+w.now().UTC().Format("20060102")+".ndjson")
 	f, err := openAppend(name)
 	if err != nil {
 		return err

@@ -56,7 +56,15 @@ func TestObserveLoadsNoRules(t *testing.T) {
 // activity: privacy-processed, without local content, integrity from the
 // OS. The reply stays empty without guard.
 func TestDetectInHook(t *testing.T) {
-	s := newSandbox(t, cfgDetect)
+	// Evaluation gets guard.deadline (150 ms by default), cut to what is
+	// left before the hard deadline (the tests' short observe deadline). A
+	// loaded machine can use that up (the record then says guard_timeout=1
+	// and carries no finding); this test is about what a finding looks
+	// like, so it gives evaluation time.
+	saved := observeDeadline
+	observeDeadline = 10 * time.Second
+	defer func() { observeDeadline = saved }()
+	s := newSandbox(t, cfgDetect+"guard:\n  deadline: 5s\n")
 	r := s.supervised(t, "claude-code", dialects[0].payload("hawkbell-test-block --token=hunter2hunter2"), "")
 	if r.code != 0 || len(r.stdout) != 0 {
 		t.Fatalf("exit %d reply %s", r.code, r.stdout)
@@ -87,7 +95,11 @@ func TestDetectInHook(t *testing.T) {
 		}
 	}
 	if finding != 1 || context == 0 {
-		t.Fatalf("findings %d context %d", finding, context)
+		var labels []map[string]string
+		for _, a := range s.ofKind(t, event.KindActivity) {
+			labels = append(labels, a.Labels)
+		}
+		t.Fatalf("findings %d context %d (health %v, activity labels %v, took %v)", finding, context, healthReasons(s.ofKind(t, event.KindHealth)), labels, r.dur)
 	}
 	if acts := s.ofKind(t, event.KindActivity); len(acts) != 1 || acts[0].Labels["hook_mode"] != "detect" {
 		t.Fatalf("activity: %d", len(acts))
@@ -417,21 +429,45 @@ func TestConcurrentHooks(t *testing.T) {
 	for e := range errs {
 		t.Fatal(e)
 	}
+	// A supervisor's health append can outlive its Run in this process
+	// (a real hook process exits instead); read the spool after it.
+	healthPending.Wait()
+	// The long deadline does not cover the wait after a worker's answer
+	// (postReplyWait): on a loaded machine a worker can still be appending
+	// when it ends, and is killed. Its record is then lost, and each such
+	// loss must be counted by a worker_timeout health record. Nothing else
+	// may go missing; without a loss this asks for every record, gapless.
 	acts := s.ofKind(t, event.KindActivity)
-	if len(acts) != workers*each {
-		t.Fatalf("%d records, want %d (health: %v)", len(acts), workers*each, healthReasons(s.ofKind(t, event.KindHealth)))
+	health := healthReasons(s.ofKind(t, event.KindHealth))
+	for _, r := range health {
+		if r != ReasonWorkerTimeout {
+			t.Fatalf("health %v, want only %s", health, ReasonWorkerTimeout)
+		}
+	}
+	if len(acts) > workers*each || len(acts)+len(health) < workers*each {
+		t.Fatalf("%d records, want %d (health: %v)", len(acts), workers*each, health)
 	}
 	seen := map[uint64]bool{}
+	var top uint64
 	for _, a := range acts {
 		if seen[a.Seq] {
 			t.Fatalf("duplicate seq %d", a.Seq)
 		}
 		seen[a.Seq] = true
+		top = max(top, a.Seq)
 	}
-	for i := uint64(1); i <= uint64(len(acts)); i++ {
+	// A worker killed between numbering its record and writing it leaves
+	// a gap; it is one of the counted losses.
+	gaps, first := 0, uint64(0)
+	for i := uint64(1); i <= top; i++ {
 		if !seen[i] {
-			t.Fatalf("seq gap at %d", i)
+			if gaps++; first == 0 {
+				first = i
+			}
 		}
+	}
+	if gaps > len(health) {
+		t.Fatalf("seq gap at %d (%d gaps, %d counted losses)", first, gaps, len(health))
 	}
 }
 
@@ -466,6 +502,10 @@ rules:
 // not written to the detection stream under the default floor (finding),
 // and is written, without context records, when the floor is signal.
 func TestDetectInHookAppliesMinClass(t *testing.T) {
+	// Time for evaluation on a loaded machine, as in TestDetectInHook.
+	saved := observeDeadline
+	observeDeadline = 10 * time.Second
+	defer func() { observeDeadline = saved }()
 	for _, c := range []struct {
 		name, cfg string
 		want      bool
@@ -474,7 +514,7 @@ func TestDetectInHookAppliesMinClass(t *testing.T) {
 		{"floor signal", strings.Replace(cfgDetect, "rules:\n", "rules:\n  min_class: signal\n", 1), true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			s := newSandbox(t, c.cfg)
+			s := newSandbox(t, c.cfg+"guard:\n  deadline: 5s\n")
 			if err := os.WriteFile(filepath.Join(s.rules, "zzsignal.yaml"), []byte(signalPack), 0o600); err != nil {
 				t.Fatal(err)
 			}

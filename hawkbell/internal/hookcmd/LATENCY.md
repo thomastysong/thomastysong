@@ -513,3 +513,40 @@ only that the lookups cost less than the noise of that machine (a few
 A directory on a file system that does not answer is another matter: the
 lookups have no time bound of their own, so such a call runs into the
 worker's deadline and the supervisor answers for it.
+
+## Records lost on a loaded machine (2026-12-10, a rough check on a busy machine)
+
+A worker that has answered gets `postReplyWait` (250 ms) from its end
+marker to append its records; then the supervisor kills it. On a machine
+whose CPUs are taken by other sessions that is not always enough, and the
+call's records are lost. Until this change the loss was silent, because
+the supervisor's health record for it waited past the end of the hook and
+was dropped. Now the supervisor writes `hook_worker_timeout` for every such
+call, without the spool's lock if another process holds it, and gives that
+one write `lateHealthWait` (250 ms) more (`supervise.go`, `flush`).
+
+Load: busy loops, each in a session of its own (`setsid`; with the
+kernel's autogroup scheduling, loops in the test's own session take time
+only from the test, not from the hooks), writers calling `fsync` on the
+same file system, and two to four copies of the test binary at once, on the
+same 4 vCPUs as other builds, `GOMAXPROCS=2`. Measured with a temporary
+test that ran 48 supervised observe calls (8 at a time, real worker
+processes) per round and timed each health write from the moment it could
+no longer wait for the lock; it is not in the repository. The test process
+did not exit, so every write finished; a real hook exits after
+`lateHealthWait`, and the last column is what it would have lost.
+
+| load | health writes | took > 50 ms | > 100 ms | > 250 ms |
+|---|---|---|---|---|
+| 16 loops, 3 copies | 260 | 27 | 15 | 5 |
+| 16 loops, 3 `fsync` writers | 199 | 19 | 10 | 2 |
+| 24 loops, 2 copies | 140 | 10 | 5 | 0 |
+
+So about 1 to 2 in 100 of the lost calls also lose their count under the
+heaviest of these loads. The count is also too high: in the first row
+about 260 `hook_worker_timeout` records stood for 153 calls whose records
+were missing, because a worker killed after its appends were done counts
+the same as one killed before. Before the change, `TestConcurrentHooks` failed
+16 of 20 times under 16 loops and two copies (39 to 47 of 48 records, no
+health record); after it, 80 of 80 runs under the loads above passed,
+every missing record counted.

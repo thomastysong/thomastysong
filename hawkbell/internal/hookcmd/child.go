@@ -15,7 +15,9 @@ import (
 // one budget for everything that comes after the answer: the worker's own
 // appends and pruning (counted from its end marker), then the supervisor's
 // health records and the worker it starts to record a call whose first
-// worker died. Before it existed a worker that had answered kept the rest
+// worker died (a health record still being written without the spool's
+// lock gets lateHealthWait more: it is the only count of a lost call).
+// Before it existed a worker that had answered kept the rest
 // of the deadline, so a spool lock held by another process cost the agent
 // the whole deadline on every call, with the answer long written.
 const postReplyWait = 250 * time.Millisecond

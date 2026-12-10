@@ -721,33 +721,8 @@ func (r *cmdRedactor) positionalSecrets(s segment, argv []string) {
 				}
 			}
 		}
-	case "setx":
-		// setx [/m] NAME VALUE
-		var pos []int
-		for j := 1; j < len(argv); j++ {
-			if strings.HasPrefix(argv[j], "/") {
-				continue
-			}
-			pos = append(pos, j)
-		}
-		if len(pos) >= 2 && r.secretName(argv[pos[0]]) {
-			r.redactWhole(s.words[pos[1]], classify.KindGenericSecret)
-		}
-	case "htpasswd":
-		// htpasswd -b[c] FILE USER PASSWORD
-		batch := false
-		var pos []int
-		for j := 1; j < len(argv); j++ {
-			if strings.HasPrefix(argv[j], "-") {
-				if strings.ContainsRune(argv[j], 'b') {
-					batch = true
-				}
-				continue
-			}
-			pos = append(pos, j)
-		}
-		if batch && len(pos) >= 3 {
-			r.redactWhole(s.words[pos[len(pos)-1]], classify.KindPassword)
-		}
 	}
+	// setx, htpasswd -b and gh secret set take a credential as a plain
+	// argument too; those rules are in plainArgSecrets (argrules.go),
+	// which redactArgs runs on every segment and every argument vector.
 }

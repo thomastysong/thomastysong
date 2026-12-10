@@ -173,3 +173,102 @@ func TestCoveragePostureCarriesNoAccountName(t *testing.T) {
 		}
 	}
 }
+
+// An account can be named like a program, a catalog id, an image or a
+// directory: "node" in the official Node images, "claude" in agent
+// devcontainers, "ubuntu" in cloud images, "app" in many containers. The
+// name is replaced only where the text uses it as an account (after
+// owner=, user= and their kin, as a home directory, in "owned by"
+// sentences, or as the whole field); facts that merely share the name
+// ship as written.
+func TestCheckTextCommonAccountNames(t *testing.T) {
+	keep := []string{
+		"mcp server 'files' in /srv/app/.mcp.json",
+		"asset.mcp.command=node", "asset.mcp.args=/srv/app/server.js",
+		"asset.catalog_id=claude-code", "image=ubuntu:22.04",
+		"no stdio server runs node from a writable path",
+		"the interpreter is not claude",
+	}
+	for _, acct := range []string{"node", "claude", "ubuntu", "app"} {
+		subject := "mcp server 'files' in /srv/app/.mcp.json"
+		expected := "no stdio server runs node from a writable path; the interpreter is not claude; owned by root, not " + acct
+		actual := "asset.mcp.command=node; asset.mcp.args=/srv/app/server.js; asset.catalog_id=claude-code; image=ubuntu:22.04; " +
+			"asset.owner=" + acct + "; user.name=" + acct + "; owner=" + acct + ":staff; files written by " + acct + "; runs as user " + acct
+		// identity positions: the text before the name and after it.
+		identity := [][2]string{
+			{"owned by root, not ", ""}, {"asset.owner=", ";"}, {"user.name=", ";"},
+			{"owner=", ":staff"}, {"files written by ", ";"}, {"runs as user ", ""},
+		}
+		for _, key := range [][]byte{testKey, nil} {
+			p := &Policy{Profile: ProfileStandard, Key: key, KeyID: "k1", PseudonymizeUsers: true}
+			out, ship, ok := p.Emit(postureFor(acct, subject, expected, actual))
+			if !ok || !ship {
+				t.Fatalf("%s: not shipped", acct)
+			}
+			l := line(t, out)
+			for _, k := range keep {
+				if !strings.Contains(l, jsonEsc(k)) {
+					t.Errorf("%s key=%v: lost %q:\n%s", acct, key != nil, k, l)
+				}
+			}
+			repl := ""
+			if key != nil {
+				repl = p.Pseudonym(acct)
+			}
+			text := out.Check.Subject + "\n" + out.Check.Expected + "\n" + out.Check.Actual
+			for _, id := range identity {
+				if strings.Contains(text, id[0]+acct+id[1]) {
+					t.Errorf("%s key=%v: account name shipped in %q:\n%s", acct, key != nil, id[0]+"<name>"+id[1], text)
+				}
+				if !strings.Contains(text, id[0]+repl+id[1]) {
+					t.Errorf("%s key=%v: want %q:\n%s", acct, key != nil, id[0]+repl+id[1], text)
+				}
+			}
+		}
+	}
+}
+
+// Home directories of the account are identity too, in every spelling
+// the home rewriter does not already turn into "~" (another host OS's
+// layout, a path without a key to pseudonymize it).
+func TestCheckTextHomeSegments(t *testing.T) {
+	const acct = "node"
+	for _, c := range []struct{ in, kept string }{
+		{"path=/Users/node/y", ""},
+		{"path=C:\\Users\\node\\z", ""},
+		{"path=/var/home/node", ""},
+		{"path=/srv/node/x", "/srv/node/x"},
+		{"path=/home/node.bak/x", "/home/node.bak/x"},
+	} {
+		src := postureFor(acct, "", "", c.in)
+		src.Host.OS = "linux"
+		out, _, _ := (&Policy{Profile: ProfileStandard, PseudonymizeUsers: true}).Emit(src)
+		got := out.Check.Actual
+		if c.kept != "" {
+			if !strings.Contains(got, c.kept) {
+				t.Errorf("%q: lost %q: %q", c.in, c.kept, got)
+			}
+			continue
+		}
+		if strings.Contains(got, acct) {
+			t.Errorf("%q: account name shipped: %q", c.in, got)
+		}
+	}
+}
+
+func TestCheckTextIdentityScanIsBounded(t *testing.T) {
+	// Many occurrences, long keys and a long text: linear work, no panic.
+	for _, s := range []string{
+		strings.Repeat("node ", 20000),
+		strings.Repeat("a.", 5000) + "owner=node",
+		strings.Repeat("owned by ", 5000) + "node",
+		strings.Repeat("/home/", 5000) + "node",
+		"=node", ":node", "~node", "node=", "owner=", "owned by",
+	} {
+		src := postureFor("node", "", "", s)
+		out, _, ok := (&Policy{Profile: ProfileStandard, Key: testKey, PseudonymizeUsers: true}).Emit(src)
+		if !ok || out == nil || out.Check == nil {
+			t.Fatalf("%.40q: dropped", s)
+		}
+	}
+}

@@ -256,6 +256,9 @@ func canaryCorpus() []canary {
 	// expect literals, generated tokens, "key" names, cookies
 	// (recall_test.go).
 	cs = append(cs, recallCanaries()...)
+	// Credentials that htpasswd -b, setx and gh secret set take as plain
+	// arguments (programargs_test.go).
+	cs = append(cs, programArgCanaries()...)
 	// Every command above once more as text typed into a running shell,
 	// and answers typed at a prompt (typed_test.go).
 	cs = append(cs, typedCanaries(cs)...)

@@ -65,6 +65,16 @@ func moreArgSecrets(in, out []string) {
 			toolArgSecrets(in[s:], out[s:], s == 0)
 		}
 	}
+	// A program that takes a credential as a plain argument, also behind
+	// sudo, env and the like ("sudo htpasswd -b ..." is one vector of
+	// the sudo process).
+	k := 0
+	for k < len(in) && wrapperWord(in[k]) {
+		k++
+	}
+	if k < len(in) {
+		plainArgSecrets(in[k:], out[k:])
+	}
 	untouched := func(i int) bool { return out[i] == in[i] && !keepRef(in[i]) }
 	// An assignment in front of the command ("STRIPE_KEY=V ./run.sh").
 	if a := in[0]; untouched(0) && a != "" && a[0] != '-' {
@@ -221,6 +231,99 @@ func toolArgSecrets(in, out []string, top bool) {
 		case top && prog == "vault" && i == 2 && strings.EqualFold(in[1], "login") && !strings.HasPrefix(a, "-") && !strings.Contains(a, "="):
 			// vault login TOKEN (a positional token; "-" reads stdin).
 			whole(i)
+		}
+	}
+}
+
+// plainArgSecrets redacts the credentials that the program in[0] takes as
+// plain arguments, where no flag name and no shape tells them apart:
+//
+//   - htpasswd with b in a flag cluster: the password is the last
+//     argument, after FILE USER (or USER alone with n, which prints the
+//     line instead of writing a file). Flags end at the first argument
+//     that is not one; -C and -r take a number.
+//   - setx: the value of /p (the password for the remote host /s), and
+//     VALUE of NAME VALUE when NAME is a secret name. /s /u /k /f /d /a
+//     take a value and /r two, so they are not NAME or VALUE. The
+//     password of /p is optional (setx prompts without one), so the word
+//     after it also stays a candidate NAME.
+//   - gh secret set: the value of --body or -b, whatever the secret is
+//     called; every value it stores is a secret.
+//
+// This is the one implementation for argument vectors and command lines:
+// the command-line redactor runs redactArgs on every segment it parses.
+func plainArgSecrets(in, out []string) {
+	untouched := func(i int) bool { return i < len(in) && out[i] == in[i] && in[i] != "" && !keepRef(in[i]) }
+	mark := func(i, off int, kind string) {
+		if untouched(i) && off < len(in[i]) && !keepRef(in[i][off:]) {
+			out[i] = in[i][:off] + newMarker(kind, in[i][off:])
+		}
+	}
+	switch progName(in[0]) {
+	case "htpasswd":
+		batch, noFile, j := false, false, 1
+		for ; j < len(in); j++ {
+			a := in[j]
+			if len(a) < 2 || a[0] != '-' {
+				break
+			}
+			if a == "-C" || a == "-r" {
+				j++
+				continue
+			}
+			batch = batch || strings.ContainsRune(a[1:], 'b')
+			noFile = noFile || strings.ContainsRune(a[1:], 'n')
+		}
+		need := 3
+		if noFile {
+			need = 2
+		}
+		if batch && len(in)-j >= need {
+			mark(len(in)-1, 0, classify.KindPassword)
+		}
+	case "setx":
+		var pos []int
+		for j := 1; j < len(in); j++ {
+			a := strings.ToLower(in[j])
+			if len(a) < 2 || a[0] != '/' {
+				pos = append(pos, j)
+				continue
+			}
+			switch a {
+			case "/p":
+				if j+1 < len(in) && !strings.HasPrefix(in[j+1], "/") {
+					mark(j+1, 0, classify.KindPassword)
+				}
+			case "/s", "/u", "/k", "/f", "/d", "/a":
+				j++
+			case "/r":
+				j += 2
+			}
+		}
+		if n := len(pos); n >= 2 {
+			if kind, ok := namedSecret(in[pos[n-2]], in[pos[n-1]]); ok {
+				mark(pos[n-1], 0, kind)
+			}
+		}
+	case "gh":
+		if len(in) < 3 || in[1] != "secret" || in[2] != "set" {
+			return
+		}
+		for j := 3; j < len(in); j++ {
+			a := in[j]
+			switch {
+			case a == "--":
+				return
+			case a == "--body" || a == "-b":
+				mark(j+1, 0, classify.KindGenericSecret)
+				j++
+			case strings.HasPrefix(a, "--body="):
+				mark(j, len("--body="), classify.KindGenericSecret)
+			case strings.HasPrefix(a, "-b="):
+				mark(j, len("-b="), classify.KindGenericSecret)
+			case strings.HasPrefix(a, "-b"):
+				mark(j, len("-b"), classify.KindGenericSecret)
+			}
 		}
 	}
 }

@@ -5,6 +5,14 @@ import (
 	"strings"
 )
 
+// What the daemon keeps about excluded sessions (internal/engine/excluded.go:
+// ExcludedFile, ExcludedKeep); engine imports this package, so the values
+// are repeated here and pinned by TestDescribeExcludedSessionsFile.
+const (
+	excludedFile     = "excluded-sessions"
+	excludedKeepDays = 30
+)
+
 // Describe returns plain-language lines for `hawkbell privacy show`: what is
 // collected, in which profile, and what never leaves the machine. The text
 // is written for the person whose machine this is.
@@ -25,7 +33,7 @@ func (p *Policy) Describe() []string {
 	case ProfileFull:
 		add("Leaves this machine: everything in the standard profile, plus prompt text, web search queries, tool input (which includes the beginning of file contents an agent writes) and the beginning of tool output (at most %d bytes per field), all with credentials redacted.", s.maxField)
 		add("Redaction of free text is pattern-based: \"password=hunter2\" is removed, \"my password is hunter2\" is not. Treat this profile as content collection.")
-		add("Text an agent types into a program that is already running ships in this profile too, redacted as a command line. A typed line that is a single word, which is what an answer to a password prompt looks like, is withheld.")
+		add("Text an agent types into a program that is already running ships in this profile too, redacted as a command line. A typed line that is a single word, which is what an answer to a password prompt looks like, is withheld, unless it is a command detection looks for (a path to a script, or a program such as sudo).")
 	}
 	if s.profile == ProfileFull {
 		add("Never leaves this machine in any profile: values of detected credentials (or any unkeyed fingerprint of them), the path of the agent's session transcript, and anything from excluded sessions.")
@@ -36,8 +44,8 @@ func (p *Policy) Describe() []string {
 			when = "when a command is shipped with a finding, that text goes with it"
 		}
 		add("Text a shell command writes into a file (a heredoc, echo or printf) is part of the command line: %s. Credentials are removed from it by pattern and by position, and all of it is removed when the target is a credential file (.netrc, .pgpass, .env, cloud, Docker, Kubernetes, Git and package-manager credentials, private keys).", when)
-		add("A prompt handed to an agent on its command line (claude -p \"...\", codex exec \"...\") is prompt text as well: in process.args it is replaced by a marker that keeps only its size. Not recognized as a prompt: a one-word prompt of an agent this program has no table for, and a prompt inside a shell command line (sh -c \"claude -p ...\"), which is redacted as a command line.")
-		add("Text an agent types into a program that is already running is replaced by a marker that keeps only its size. The one exception is a finding whose rule names the command as evidence: it shows the typed line, redacted as a command line.")
+		add("A prompt handed to an agent on its command line (claude -p \"...\", codex exec \"...\", also when the agent is started through node, python -m or a package runner such as npx or uvx) is prompt text as well: in process.args it is replaced by a marker that keeps only its size. Not recognized as a prompt: a one-word prompt of an agent this program has no table for, an agent started from a script whose file name is not the agent's, and a prompt inside a shell command line (sh -c \"claude -p ...\"), which is redacted as a command line.")
+		add("Text an agent types into a program that is already running is replaced by a marker that keeps only its size. The one exception is a finding whose rule names the command as evidence: it shows the typed text, redacted as a command line, with every line that is a single word withheld unless it is a command detection looks for.")
 	}
 	add("Paths under your home directory are shown as ~/... .")
 	if s.key != nil {
@@ -72,12 +80,13 @@ func (p *Policy) Describe() []string {
 				add("Not recognized as an excluded repository: one whose .git directory or config file is not owned by the account the session runs as; a remote that exists only through a url.insteadOf rewrite, an include file or the global git configuration; a repository found only through GIT_DIR. For a session seen without its hook (from the agent's session log or from its processes) the root service has to read the repository itself, and it does not recognize one reached through a symbolic link, one under a directory the service cannot see (with the packaged systemd unit: /tmp), one in another container or mount namespace, one on a file system that does not answer within two seconds, or any repository when host_root is set.")
 			}
 			if len(ex.Paths)+len(ex.Repos) > 0 {
-				add("A session excluded for where it works stays excluded when it changes directory, and no guard decision is made for it. So that this holds from one hook call to the next, a note is kept on this machine for each excluded session: a file in the account's spool whose name is a hash and whose content is a time; it is deleted after the spool retention time. The service remembers excluded sessions in memory only: after it restarts, a session it sees without a hook is recognized again only once it is back in the excluded place.")
+				add("A session excluded for where it works stays excluded when it changes directory, and no guard decision is made for it. So that this holds from one hook call to the next, a note is kept on this machine for each excluded session: a file in the account's spool whose name is a hash and whose content is a time; it is deleted after the spool retention time.")
 				add("An exclusion is about where a session works. A session that works somewhere else and reads or writes a file inside an excluded directory or repository is not excluded.")
 			}
 			if len(ex.Users) > 0 {
 				add("Excluded accounts: %s.", strings.Join(quoteAll(ex.Users), ", "))
 			}
+			add("The service (daemon mode) remembers the sessions it excluded across its restarts, for %d days after a session's last record, in <data_dir>/checkpoints/%s: a keyed digest and the hour each session was last seen, with no session id, path, repository or account in it. Removing that file makes the service forget every session it remembers.", excludedKeepDays, excludedFile)
 		}
 	}
 	add("Detection evidence is limited to a fixed list of non-content fields (redacted command, paths, hosts, classes, counts, names and ids)%s.", map[bool]string{true: "; in this profile prompt text and tool output may be evidence, redacted and capped", false: "; prompt text and tool output are never evidence in this profile"}[s.profile == ProfileFull])

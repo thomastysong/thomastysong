@@ -3,6 +3,8 @@ package privacy
 import (
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/thomastysong/thomastysong/hawkbell/internal/event"
 )
@@ -26,14 +28,29 @@ import (
 //   - for every agent, the value of a flag named like a prompt, and
 //     everything after "--";
 //   - for every agent, any other operand or flag value that contains white
-//     space. A prompt is prose; subcommands, model names, paths and
+//     space (Unicode white space included: no-break and ideographic
+//     spaces). A prompt is prose; subcommands, model names, paths and
 //     switches almost never contain a space. The price is a path with a
-//     space in it, which is masked on agent command lines.
+//     space in it, which is masked on agent command lines. For an agent
+//     without a table entry, an operand with a run of several non-ASCII
+//     letters and no path separator is prose too: Chinese and Japanese
+//     are written without spaces.
+//
+// An agent's command line is recognised by the record (the process is the
+// agent), by the program's name, by an agent's package path among the
+// leading arguments, and through an interpreter or a package runner: the
+// script an interpreter runs ("node /usr/local/bin/codex", "python3
+// ~/.local/bin/aider"), the module after "python -m", and the package a
+// runner runs ("npx @google/gemini-cli", "uvx llm", "pipx run
+// aider-chat"). The launcher's own words up to and including the agent's
+// are never masked ("-m aider" is not aider's "-m <message>"). A title
+// written over argv[0] counts when it has a switch in it or starts with an
+// agent's own program name ("claude fix the parser").
 //
 // What is not covered: a one-word prompt of an agent without a table entry
-// ("someagent run inventory"), and prompts inside a shell command line
-// ("sh -c 'claude -p ...'"), which is a command line and is redacted as
-// one.
+// ("someagent run inventory"), a script whose name is not the agent's
+// ("node ~/tools/run.js"), and prompts inside a shell command line ("sh -c
+// 'claude -p ...'"), which is a command line and is redacted as one.
 
 // agentCLI says how one agent's command line carries prompt text. The
 // flag and subcommand names for claude-code, codex, gemini-cli, copilot-cli,
@@ -149,6 +166,53 @@ var agentPackagePaths = map[string]string{
 	"@qwen-code/qwen-code":             "qwen-code",
 }
 
+// agentRunnerPackages are the npm and PyPI packages of the agents above,
+// as a package runner names them ("uvx llm", "pipx run aider-chat", "npx
+// opencode-ai"), from the packages lists in
+// internal/catalog/data/agents.yaml. Scoped npm names in agentPackagePaths
+// count as well.
+var agentRunnerPackages = map[string]string{
+	"@anthropic-ai/claude-code": "claude-code", "@openai/codex": "codex", "@google/gemini-cli": "gemini-cli",
+	"@github/copilot": "copilot-cli", "@qwen-code/qwen-code": "qwen-code", "opencode-ai": "opencode",
+	"@opencode/cli": "opencode", "@kilocode/cli": "kilo-cli", "cline": "cline-cli", "@ampcode/cli": "amp",
+	"@sourcegraph/amp": "amp", "@augmentcode/auggie": "auggie", "aider-chat": "aider", "openhands": "openhands",
+	"openhands-ai": "openhands", "@openhands/agent-canvas": "openhands", "codebuff": "codebuff", "gptme": "gptme",
+	"llm": "llm-cli",
+}
+
+// launchInterpreters run a script or a module named by an operand; the
+// names follow the catalog's builtinInterpreters
+// (internal/catalog/vocab.go), versioned Pythons ("python3.12") included.
+var launchInterpreters = map[string]bool{
+	"node": true, "nodejs": true, "bun": true, "deno": true, "tsx": true, "ts-node": true,
+	"python": true, "python2": true, "python3": true, "pythonw": true, "py": true, "pypy": true, "pypy3": true,
+}
+
+// launchRunners run a package by name after these subcommand words (the
+// catalog's launchers, internal/catalog/vocab.go, without containers).
+var launchRunners = map[string][][]string{
+	"npx": {nil}, "bunx": {nil}, "pnpx": {nil}, "uvx": {nil}, "pipx": {{"run"}},
+	"uv": {{"tool", "run"}, {"run"}}, "pnpm": {{"dlx"}}, "yarn": {{"dlx"}}, "npm": {{"exec"}}, "bun": {{"x"}},
+}
+
+var (
+	// interpreter options that take the next argument
+	interpValueFlags = map[string]bool{"-r": true, "--require": true, "--import": true, "--loader": true,
+		"--experimental-loader": true, "-C": true, "--conditions": true, "--title": true, "--env-file": true,
+		"-W": true, "-X": true}
+	// interpreter options after which the code is inline: there is no script
+	interpCodeFlags = map[string]bool{"-e": true, "--eval": true, "-p": true, "--print": true, "-c": true}
+	// runner options that take the next argument; the starred ones name
+	// the package explicitly
+	runnerValueFlags = map[string]bool{"-p": true, "--package": true, "--from": true, "--spec": true, "--with": true,
+		"--python": true, "--index-url": true, "--extra-index-url": true, "--registry": true, "--cache": true}
+	runnerPackageFlags = map[string]bool{"-p": true, "--package": true, "--from": true, "--spec": true}
+	runnerCodeFlags    = map[string]bool{"-c": true, "--call": true}
+)
+
+// maxLaunchScan bounds the arguments read for a launcher's own words.
+const maxLaunchScan = 16
+
 // maxPromptScan bounds the arguments read for prompt operands; argsStr
 // keeps no more than maxArgs anyway.
 const maxPromptScan = maxArgs + 1
@@ -164,12 +228,24 @@ func (r *run) promptMarker(n int) string {
 // own, which survives the copy into a finding); otherwise the program
 // name or an agent's package path among the leading arguments does.
 func agentOfProcess(e *event.Event, args []string) (string, bool) {
+	id, _, ok := agentLaunch(e, args)
+	return id, ok
+}
+
+// agentLaunch is agentOfProcess that also returns the index of the first
+// argument the agent itself reads: past an interpreter's or a runner's own
+// words and the agent's script, module or package name.
+func agentLaunch(e *event.Event, args []string) (string, int, bool) {
 	if e == nil || len(args) == 0 {
-		return "", false
+		return "", 1, false
+	}
+	launchID, start, launched := launchedAgent(args)
+	if !launched {
+		start = 1
 	}
 	if e.Agent != nil && e.Process != nil {
 		if e.Type == event.TypeAgentProcessStart || (e.Agent.PID != 0 && e.Agent.PID == e.Process.PID) {
-			return e.Agent.ID, true
+			return e.Agent.ID, start, true
 		}
 	}
 	prog := args[0]
@@ -177,30 +253,207 @@ func agentOfProcess(e *event.Event, args []string) (string, bool) {
 		prog = prog[:strings.IndexAny(prog, " \t")]
 	}
 	if id, ok := agentByBinary[progName(prog)]; ok {
-		return id, true
+		return id, 1, true
+	}
+	if launched {
+		return launchID, start, true
 	}
 	for i := 0; i < len(args) && i < 4; i++ {
 		if a := args[i]; len(a) <= 4096 && strings.ContainsAny(a, `/\`) {
 			norm := strings.ReplaceAll(a, `\`, "/")
 			for p, id := range agentPackagePaths {
 				if strings.Contains(norm, p) {
-					return id, true
+					return id, 1, true
 				}
 			}
 		}
 	}
+	return "", 1, false
+}
+
+// launchedAgent recognises an agent started through an interpreter or a
+// package runner, and returns the index of the argument after the
+// agent's script, module or package. It reads at most maxLaunchScan
+// arguments.
+func launchedAgent(args []string) (string, int, bool) {
+	if len(args) < 2 {
+		return "", 0, false
+	}
+	prog := progName(args[0])
+	for _, sub := range launchRunners[prog] {
+		if id, next, ok := runnerAgent(args, sub); ok {
+			return id, next, true
+		}
+	}
+	if launchInterpreters[prog] || (strings.HasPrefix(prog, "python") && versionSuffix(prog[len("python"):])) {
+		return scriptAgent(args, prog)
+	}
+	return "", 0, false
+}
+
+func versionSuffix(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if !(s[i] >= '0' && s[i] <= '9') && s[i] != '.' {
+			return false
+		}
+	}
+	return true
+}
+
+// scriptAgent reads an interpreter's command line: its options, then the
+// script ("node /usr/local/bin/codex"), or the module after -m ("python3 -m
+// aider"). Inline code (-e, -c) has no script.
+func scriptAgent(args []string, prog string) (string, int, bool) {
+	sub := false
+	for i := 1; i < len(args) && i <= maxLaunchScan; i++ {
+		a := args[i]
+		switch {
+		case a == "":
+			continue
+		case a == "-m" && prog != "node" && prog != "nodejs" && prog != "bun" && prog != "deno":
+			if i+1 >= len(args) {
+				return "", 0, false
+			}
+			mod := strings.ToLower(args[i+1])
+			if j := strings.IndexByte(mod, '.'); j > 0 {
+				mod = mod[:j]
+			}
+			id, ok := agentByBinary[mod]
+			return id, i + 2, ok
+		case a == "--":
+			if i+1 >= len(args) {
+				return "", 0, false
+			}
+			id, ok := scriptName(args[i+1])
+			return id, i + 2, ok
+		case strings.HasPrefix(a, "-"):
+			flag, _, hasVal := strings.Cut(a, "=")
+			if interpCodeFlags[flag] {
+				return "", 0, false
+			}
+			if !hasVal && interpValueFlags[flag] {
+				i++
+			}
+			continue
+		case !sub && a == "run" && (prog == "deno" || prog == "bun"):
+			sub = true
+			continue
+		}
+		id, ok := scriptName(a)
+		return id, i + 1, ok
+	}
+	return "", 0, false
+}
+
+// scriptName names the agent a script path is: the program name with a
+// script extension stripped, or an agent's package path.
+func scriptName(a string) (string, bool) {
+	if len(a) > 4096 {
+		return "", false
+	}
+	name := progName(a)
+	for _, ext := range []string{".js", ".mjs", ".cjs", ".ts", ".py", ".pyw"} {
+		name = strings.TrimSuffix(name, ext)
+	}
+	if id, ok := agentByBinary[name]; ok {
+		return id, true
+	}
+	norm := strings.ReplaceAll(a, `\`, "/")
+	for p, id := range agentPackagePaths {
+		if strings.Contains(norm, p) {
+			return id, true
+		}
+	}
 	return "", false
+}
+
+// runnerAgent reads a package runner's command line after the subcommand
+// words sub: its options, then the package ("npx -y @openai/codex", "uvx
+// llm@0.19"). A package named by --from, -p or --spec is the agent's when
+// the operand after it is its command ("uvx --from aider-chat aider").
+func runnerAgent(args []string, sub []string) (string, int, bool) {
+	rest := 1
+	for _, word := range sub {
+		j := rest
+		for j < len(args) && j-rest < 8 && strings.HasPrefix(args[j], "-") {
+			j++
+		}
+		if j >= len(args) || args[j] != word {
+			return "", 0, false
+		}
+		rest = j + 1
+	}
+	named := ""
+	for i := rest; i < len(args) && i-rest < maxLaunchScan; i++ {
+		a := args[i]
+		if a == "--" {
+			if i+1 < len(args) {
+				if id, ok := packageAgent(args[i+1]); ok {
+					return id, i + 2, true
+				}
+				if named != "" {
+					return named, i + 2, true
+				}
+			}
+			return "", 0, false
+		}
+		if strings.HasPrefix(a, "-") {
+			flag, val, hasVal := strings.Cut(a, "=")
+			if runnerCodeFlags[flag] {
+				return "", 0, false
+			}
+			if !hasVal && runnerValueFlags[flag] && i+1 < len(args) {
+				val, hasVal = args[i+1], true
+				i++
+			}
+			if hasVal && runnerPackageFlags[flag] {
+				if id, ok := packageAgent(val); ok {
+					named = id
+				}
+			}
+			continue
+		}
+		if id, ok := packageAgent(a); ok {
+			return id, i + 1, true
+		}
+		if named != "" {
+			return named, i + 1, true
+		}
+		return "", 0, false
+	}
+	return "", 0, false
+}
+
+// packageAgent names the agent a package spec is: "@scope/pkg@1.2.3",
+// "pkg@latest", "pkg==1.0", "pkg[extra]>=2".
+func packageAgent(spec string) (string, bool) {
+	if len(spec) > 256 {
+		return "", false
+	}
+	name := spec
+	if strings.HasPrefix(name, "@") {
+		if i := strings.LastIndexByte(name, '@'); i > 0 {
+			name = name[:i]
+		}
+	} else if i := strings.IndexAny(name, "=<>!~[@ ;"); i > 0 {
+		name = name[:i]
+	}
+	id, ok := agentRunnerPackages[strings.ToLower(name)]
+	return id, ok
 }
 
 // maskAgentPrompts returns args with the prompt operands of an agent's
 // command line replaced by markers, or args itself when the record's
 // process is not an agent or nothing needs masking. args is not modified.
 func (r *run) maskAgentPrompts(e *event.Event, args []string) []string {
-	id, ok := agentOfProcess(e, args)
+	id, start, ok := agentLaunch(e, args)
 	if !ok {
 		return args
 	}
-	spec := agentCLIs[id]
+	spec, tabled := agentCLIs[id]
 	n := len(args)
 	if n > maxPromptScan {
 		n = maxPromptScan
@@ -228,7 +481,7 @@ func (r *run) maskAgentPrompts(e *event.Event, args []string) []string {
 		keepFlag  string // the keep flag whose value comes next
 		afterFlag bool   // the argument before this one was a flag without "=value"
 	)
-	for i := 1; i < n; i++ {
+	for i := start; i < n; i++ {
 		a := args[i]
 		if a == "--" {
 			for j := i + 1; j < n; j++ {
@@ -250,7 +503,7 @@ func (r *run) maskAgentPrompts(e *event.Event, args []string) []string {
 					afterFlag = false
 				}
 			case hasVal:
-				if hasSpace(val) && !inlineJSON(val) && !pathValue(val) && !(containsStr(spec.keepFlags, flag) && toolList(val)) {
+				if (hasSpace(val) || !tabled && nonASCIIProse(val)) && !inlineJSON(val) && !pathValue(val) && !(containsStr(spec.keepFlags, flag) && toolList(val)) {
 					set(i, flag+"="+r.promptMarker(len(val)))
 				}
 			case containsStr(spec.keepFlags, flag):
@@ -275,16 +528,22 @@ func (r *run) maskAgentPrompts(e *event.Event, args []string) []string {
 			// every operand up to the next flag. Prose is masked even
 			// here: a prompt written after "--allowedTools Bash" is read
 			// by the CLI as one more tool, and is a prompt all the same.
-			if !containsStr(spec.listFlags, keepFlag) {
+			list := containsStr(spec.listFlags, keepFlag)
+			if !list {
 				keepFlag = ""
 			}
-			if hasSpace(a) && !toolList(a) && !pathValue(a) {
+			if (hasSpace(a) || (list || !tabled) && nonASCIIProse(a)) && !toolList(a) && !pathValue(a) {
 				mask(i)
 			}
 			continue
 		}
 		switch {
 		case hasSpace(a) || inPrompt:
+			mask(i)
+		case !tabled && nonASCIIProse(a) && !pathLike(a):
+			// Prose without spaces (Chinese, Japanese), for an agent
+			// whose table entry cannot say where its prompt is.
+			firstDone = true
 			mask(i)
 		case firstDone || pathLike(a) || isAgentWord(a):
 			// Not the prompt: a later operand, a script or package path,
@@ -309,11 +568,19 @@ func (r *run) maskAgentPrompts(e *event.Event, args []string) []string {
 // isTitle reports a command line written over argv[0] ("claude -p fix the
 // parser"), as opposed to a program path or name with a space in it
 // ("C:\Program Files\...", "/Applications/Some App.app/...", "Code Helper
-// (Renderer)"): white space, no path separator after it, and a switch
-// among the words.
+// (Renderer)"): white space, and either a first word that is an agent's
+// own program name, written as the agent writes it ("claude fix the
+// parser"; "Claude Helper" is not), or no path separator after it and a
+// switch among the words.
 func isTitle(a string) bool {
 	i := strings.IndexAny(a, " \t")
-	if i <= 0 || strings.ContainsAny(a[i:], `/\`) {
+	if i <= 0 {
+		return false
+	}
+	if _, ok := agentByBinary[a[:i]]; ok && strings.TrimLeft(a[i:], " \t") != "" {
+		return true
+	}
+	if strings.ContainsAny(a[i:], `/\`) {
 		return false
 	}
 	return strings.Contains(a[i:], " -") || strings.Contains(a[i:], "\t-")
@@ -336,6 +603,12 @@ func (r *run) maskTitle(title string) string {
 	fields := strings.Fields(title)
 	if len(fields) > maxPromptScan {
 		fields = fields[:maxPromptScan]
+	}
+	if len(fields) > 1 {
+		// "claude mcp list": a subcommand that takes no prompt.
+		if id, ok := agentByBinary[progName(fields[0])]; ok && containsStr(agentCLIs[id].plainSubs, fields[1]) {
+			return title
+		}
 	}
 	var b strings.Builder
 	run := 0
@@ -375,7 +648,46 @@ func containsStr(l []string, v string) bool {
 	return false
 }
 
-func hasSpace(s string) bool { return strings.ContainsAny(s, " \t\r\n") }
+// hasSpace reports white space, Unicode spaces included ("a\u00a0b",
+// "a\u3000b").
+func hasSpace(s string) bool {
+	if strings.ContainsAny(s, " \t\r\n") {
+		return true
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] >= utf8.RuneSelf {
+			return strings.IndexFunc(s[i:], unicode.IsSpace) >= 0
+		}
+	}
+	return false
+}
+
+// minProseRun is the run of non-ASCII letters that reads as prose.
+const minProseRun = 4
+
+// nonASCIIProse reports a run of at least minProseRun non-ASCII letters:
+// a sentence in a script written without spaces, or a word of one.
+func nonASCIIProse(s string) bool {
+	run := 0
+	for i := 0; i < len(s); {
+		c := s[i]
+		if c < utf8.RuneSelf {
+			run = 0
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		i += size
+		if r != utf8.RuneError && unicode.IsLetter(r) {
+			if run++; run >= minProseRun {
+				return true
+			}
+		} else {
+			run = 0
+		}
+	}
+	return false
+}
 
 // looksLikeFlag reports a one-word "-x" / "--name" argument: the next
 // switch, not the value of the flag before it.

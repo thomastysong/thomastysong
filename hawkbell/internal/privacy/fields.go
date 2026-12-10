@@ -84,11 +84,14 @@ func (r *run) target() {
 		return
 	}
 	mf := r.s.maxField
-	if r.lv != levelFull && typedText(r.src) && !commandIsEvidence(r.src.Detection) {
+	switch typed := typedText(r.src); {
+	case typed && r.lv != levelFull && !commandIsEvidence(r.src.Detection):
 		// Text typed into a running process is tool input, except in
 		// a finding about the line itself: see typed.go.
 		t.Command = r.typedMarker(len(t.Command))
-	} else {
+	case typed:
+		t.Command = r.typedCommandStr(t.Command, "target.command", mf)
+	default:
 		t.Command = r.commandStr(t.Command, "target.command", mf)
 	}
 	t.Path = r.textStr(t.Path, "target.path", mf, false)
@@ -541,7 +544,9 @@ func (r *run) check() {
 	// the record's own identity fields ("owner=<name>"). With pseudonyms
 	// on, the name would ship next to its pseudonym in check.owner and
 	// undo it, so the record's own account names are replaced here too
-	// (removed when there is no key). Home paths were rewritten above.
+	// (removed when there is no key), where the text uses them as an
+	// account (checkname.go): a program, image or directory that shares
+	// the name stays. Home paths were rewritten above.
 	for _, name := range ownAccountNames(r.src) {
 		repl := ""
 		if r.s.key != nil {
@@ -549,7 +554,7 @@ func (r *run) check() {
 		}
 		fold := r.goos == "darwin" || r.goos == "windows"
 		for _, f := range []*string{&c.Subject, &c.Expected, &c.Actual} {
-			if out, n := replaceName(*f, name, repl, fold); n > 0 {
+			if out, n := replaceIdentity(*f, name, repl, fold); n > 0 {
 				*f = out
 				if repl != "" {
 					r.keyed = true
@@ -603,50 +608,6 @@ func allDigit(s string) bool {
 		}
 	}
 	return s != ""
-}
-
-// replaceName replaces name in s where it stands as a whole word (no
-// letter, digit, underscore or non-ASCII byte on either side) and outside
-// redaction markers, folding ASCII case when fold is set. It returns the
-// result and the number of replacements.
-func replaceName(s, name, repl string, fold bool) (string, int) {
-	if name == "" || len(name) > len(s) {
-		return s, 0
-	}
-	hay, needle := s, name
-	if fold {
-		hay, needle = asciiLowerStr(s), asciiLowerStr(name)
-	}
-	if !strings.Contains(hay, needle) {
-		return s, 0
-	}
-	wordByte := func(c byte) bool {
-		return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c >= 0x80
-	}
-	spans := protectedSpans(s)
-	var b strings.Builder
-	n, last := 0, 0
-	for off := 0; off+len(needle) <= len(hay); {
-		i := strings.Index(hay[off:], needle)
-		if i < 0 {
-			break
-		}
-		i += off
-		end := i + len(needle)
-		if (i > 0 && wordByte(hay[i-1])) || (end < len(hay) && wordByte(hay[end])) || inSpans(spans, i, end) {
-			off = i + 1
-			continue
-		}
-		b.WriteString(s[last:i])
-		b.WriteString(repl)
-		last, off = end, end
-		n++
-	}
-	if n == 0 {
-		return s, 0
-	}
-	b.WriteString(s[last:])
-	return b.String(), n
 }
 
 // asciiLowerStr lower-cases ASCII letters only, so byte offsets in the

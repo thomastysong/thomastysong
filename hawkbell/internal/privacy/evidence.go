@@ -418,6 +418,9 @@ func mcpCommand(e *event.Event) string {
 func (r *run) evidenceString(s, name string, mode evMode, cap int) string {
 	switch mode {
 	case evCommand:
+		if name == "detection.evidence.target.command" && typedText(r.src) {
+			return r.typedCommandStr(s, name, cap)
+		}
 		return r.commandStr(s, name, cap)
 	case evURL:
 		return r.urlStr(s, name, r.lv == levelFull, cap)

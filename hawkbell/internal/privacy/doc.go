@@ -20,7 +20,9 @@
 //
 // In every profile: paths under the acting user's home become "~/...";
 // the userinfo of a URL is dropped from URL fields and replaced by a
-// marker wherever a URL stands inside other text (urluserinfo.go);
+// marker wherever a URL stands inside other text, written with a literal
+// "://", with JSON-escaped slashes (":\/\/") or percent-encoded inside
+// another URL ("%3A%2F%2F", "%40") (urluserinfo.go);
 // session.transcript is dropped; invalid UTF-8 is replaced and
 // labels.lossy=true is set; the encoded line is forced under MaxLine by
 // cutting the largest fields first and naming them in "truncated"; and a
@@ -35,9 +37,11 @@
 // "[WITHHELD:stdin:<n>B]" on activity records, in the local ring and in
 // detection context, and shown redacted as a command line only in a
 // finding whose rule names the command, or a feature read from it, as
-// evidence. In full it ships redacted as a command line, with every line
-// that is one bare word (an answer to a prompt) replaced by
-// "[WITHHELD:stdin]" (typed.go).
+// evidence. In full, and in such a finding, it ships redacted as a command
+// line, with every line that is one word (an answer to a prompt, whatever
+// characters it holds) replaced by "[WITHHELD:stdin]" unless it is a
+// command detection looks for: a path to a script, or a word shellx
+// reports a fact for (typed.go).
 //
 // # Detection context
 //
@@ -71,7 +75,11 @@
 // credentials, keys), printf arguments a format labels as a password
 // ("password=%s"), PowerShell assignments and environment setters
 // ($env:X=, Set-Item env:X, [Environment]::SetEnvironmentVariable),
-// ConvertTo-SecureString -AsPlainText, net user, setx and htpasswd -b.
+// ConvertTo-SecureString -AsPlainText and net user. The argument-vector
+// rules that span several words run on every segment of a command line
+// and on process.args alike (argrules.go): htpasswd -b and -nb (the last
+// operand), setx /p and setx NAME VALUE under a secret NAME, and gh secret
+// set --body/-b.
 // Every recovered secret is then searched for in plain, reversed and
 // encoded (base64, hex, escapes, UTF-16LE) form; a secret that cannot be
 // located reduces the command to program and flag names.
@@ -88,7 +96,16 @@
 // upper case, lower case and digits mixed and no word-like runs. It leaves
 // hex digests, commit ids, UUIDs, identifiers, paths, host names and
 // base64 of readable text alone, and it is not applied to identifier
-// fields (tool-use ids and request ids are generated tokens too).
+// fields (tool-use ids and request ids are generated tokens too). Inside
+// text, an identifier with a known public prefix (pi_, ch_, cus_, msg_,
+// toolu_, req_) and a labelled digest (after sha1-, sha256-, sha384-,
+// sha512- or h1:) are kept. A base64 token that decodes to readable text (UTF-8 or UTF-16LE)
+// is not a generated token: the decoded text is checked like any other
+// text, at most two encodings deep, and the token is kept when nothing in
+// it needs redacting and replaced by an encoded_secret marker otherwise.
+// A PowerShell -EncodedCommand payload is decoded and redacted as a
+// command line the same way, and replaced when it has no readable
+// decoding at all.
 //
 // Every emitted byte of a command has been seen by every view: at most
 // 64 KiB is analysed, and where a view stops early (shellx's command and
@@ -133,9 +150,13 @@
 // the log store and against linkage across tenants, not against someone
 // with root on an endpoint. In daemonless mode the hook has no key and
 // emits no digests. Pseudonymization covers identity fields, home
-// directory paths and the text of a posture check (where the record's own
-// account names are replaced: the sensor writes that text itself), not
-// other free text that happens to contain a name.
+// directory paths and the text of a posture check, not other free text
+// that happens to contain a name. In a check's text the record's own
+// account names are replaced where the text uses them as an account (the
+// value of owner=, user= and their kin, a home directory, an "owned by"
+// sentence, the whole field; checkname.go): an account named like a
+// program, image or directory ("node", "app") does not take the evidence
+// with it, and a name that only stands next to such a word ships.
 //
 // # Exclusions and evidence
 //
@@ -171,9 +192,17 @@
 // reads as a digest), one with "." or "/" in it, one shorter than 24
 // characters, and the few percent of random tokens that happen to read
 // like words (measured by TestLooksGeneratedRates: about 8% at 24
-// characters, 3% at 40) are not. A prompt on an agent's command line is
-// masked in process.args; inside a shell command line ("sh -c 'claude -p
-// ...'", target.command) it is a command line and ships as one. Typed
+// characters, 3% at 40) are not. The other way round, an opaque random
+// identifier that is no credential but looks generated (a Google Drive
+// file id, an IPFS CID, a Solana address) is replaced by a high_entropy
+// marker that keeps only a keyed fingerprint. Base64 nested more than two
+// levels deep, or compressed, is not decoded. A prompt on an
+// agent's command line is masked in process.args when the program is
+// recognised as an agent (by name, package path, interpreter script,
+// "python -m" module or package runner); one started from a script whose
+// file name is not the agent's is not recognised, and inside a shell
+// command line ("sh -c 'claude -p ...'", target.command) a prompt is a
+// command line and ships as one. Typed
 // text of several words that is not a command (a passphrase of several
 // words, a sentence) is redacted only as a command line where it is
 // emitted at all: in full, and in a finding that names it as evidence. A

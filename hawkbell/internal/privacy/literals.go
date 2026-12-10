@@ -5,6 +5,8 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/thomastysong/thomastysong/hawkbell/internal/classify"
 )
@@ -64,6 +66,12 @@ const (
 // per length, and how many identifiers built from words and digits are
 // taken for tokens.
 func looksGenerated(v string, minLen int) bool {
+	return generatedShape(v, minLen) && !readableBase64(v)
+}
+
+// generatedShape is the texture test of looksGenerated without its
+// exception for base64 of readable text.
+func generatedShape(v string, minLen int) bool {
 	body := strings.TrimRight(v, "=")
 	if len(v)-len(body) > 2 || len(body) < minLen || len(body) > maxToken {
 		return false
@@ -122,7 +130,7 @@ func looksGenerated(v string, minLen int) bool {
 	case classify.Entropy(body) < 3.5:
 		return false
 	}
-	return !readableBase64(v)
+	return true
 }
 
 // genChangesPct is the share of neighbouring letters and digits that must
@@ -132,22 +140,46 @@ const genChangesPct = 40
 // readableBase64 reports base64 (either alphabet, padded or not) of
 // mostly printable text.
 func readableBase64(v string) bool {
+	_, ok := readableDecoded(v)
+	return ok
+}
+
+// readableDecoded returns the text v decodes to when v is base64 (either
+// alphabet, padded or not) of mostly printable text: the bytes themselves,
+// or UTF-16LE text, which is how PowerShell's -EncodedCommand carries a
+// script.
+func readableDecoded(v string) (string, bool) {
 	for _, enc := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding, base64.URLEncoding, base64.RawURLEncoding} {
 		b, err := enc.DecodeString(v)
 		if err != nil || len(b) < 12 {
 			continue
 		}
-		printable := 0
-		for _, c := range b {
-			if c >= 0x20 && c < 0x7f || c == '\n' || c == '\t' || c == '\r' {
-				printable++
-			}
+		if readableText(b) {
+			return string(b), true
 		}
-		if printable*100 >= 85*len(b) {
-			return true
+		if u := utf16le(b); u != nil && readableText(u) {
+			return string(u), true
 		}
 	}
-	return false
+	return "", false
+}
+
+// readableText reports bytes that are at least 85% printable characters
+// of UTF-8 text (line breaks and tabs count, invalid bytes do not).
+func readableText(b []byte) bool {
+	printable, n := 0, 0
+	for len(b) > 0 {
+		r, size := utf8.DecodeRune(b)
+		b = b[size:]
+		n++
+		if r == utf8.RuneError && size == 1 {
+			continue
+		}
+		if unicode.IsPrint(r) || r == '\n' || r == '\t' || r == '\r' {
+			printable++
+		}
+	}
+	return n > 0 && printable*100 >= 85*n
 }
 
 // keyName reports a name that ends in the word "key" (KEY, STRIPE_KEY,
@@ -199,7 +231,10 @@ var literalRegexes = sync.OnceValue(func() (re struct{ sql, expect, pexpect *reg
 
 // redactLiterals replaces the literals described at the top of this file.
 // Markers already in s are left as they are.
-func redactLiterals(s string) string {
+func redactLiterals(s string) string { return redactLiteralsAt(s, 0) }
+
+// redactLiteralsAt is redactLiterals for text found depth payloads deep.
+func redactLiteralsAt(s string, depth int) string {
 	if len(s) < 8 {
 		return s
 	}
@@ -214,7 +249,7 @@ func redactLiterals(s string) string {
 			s = replaceGroups(s, re.pexpect, classify.KindPassword)
 		}
 	}
-	return redactBareTokens(s)
+	return redactTokensAt(s, depth)
 }
 
 // replaceGroups replaces, in every match of re, the capture group that
@@ -269,9 +304,25 @@ func tokenDelim(c byte) bool {
 	return false
 }
 
-// redactBareTokens replaces every token of s that looksGenerated with a
-// high_entropy marker.
-func redactBareTokens(s string) string {
+// maxPayloadDepth is how many layers of base64 are decoded to look for a
+// credential inside a payload. Each layer is three quarters the size of
+// the one around it, so the work stays below four times the text.
+const maxPayloadDepth = 2
+
+// redactTokensAt replaces every token of s that looksGenerated with a
+// high_entropy marker, and every token that is base64 of readable text
+// holding a credential with an encoded_secret marker. depth is how many
+// payloads deep s was found.
+//
+// Base64 of readable text is a payload: a PowerShell -EncodedCommand
+// script, a script piped to "base64 -d | sh", a blob in tool output. It is
+// kept so that the reader can decode it and see what ran, but only once
+// what it decodes to has been through the same passes (pattern, literal
+// and bare-token) and nothing was found in it; a token inside would
+// otherwise ship in a form anyone can decode. Payloads inside a payload
+// are decoded the same way, maxPayloadDepth levels deep; below that
+// readable base64 is kept as it is.
+func redactTokensAt(s string, depth int) string {
 	if len(s) < minBareToken {
 		return s
 	}
@@ -285,7 +336,18 @@ func redactBareTokens(s string) string {
 		for i < len(s) && !tokenDelim(s[i]) {
 			i++
 		}
-		if n := i - start; n < minBareToken || n > maxToken || !looksGenerated(s[start:i], minBareToken) {
+		n := i - start
+		if n < minBareToken {
+			continue
+		}
+		tok := s[start:i]
+		kind := kindHighEntropy
+		if txt, ok := readableDecoded(tok); ok {
+			if depth >= maxPayloadDepth || cleanPayload(txt, depth+1) {
+				continue
+			}
+			kind = kindEncoded
+		} else if n > maxToken || publicID(s, start, i) || !generatedShape(tok, minBareToken) {
 			continue
 		}
 		// Base64 padding belongs to the token before it.
@@ -294,7 +356,7 @@ func redactBareTokens(s string) string {
 			end++
 		}
 		b.WriteString(s[last:start])
-		b.WriteString(newMarker(kindHighEntropy, s[start:end]))
+		b.WriteString(newMarker(kind, s[start:end]))
 		last, i = end, end
 	}
 	if last == 0 {
@@ -302,4 +364,50 @@ func redactBareTokens(s string) string {
 	}
 	b.WriteString(s[last:])
 	return b.String()
+}
+
+// cleanPayload reports decoded payload text in which neither the pattern
+// pass nor the literal pass finds anything.
+func cleanPayload(txt string, depth int) bool {
+	return redactText(txt) == txt && redactLiteralsAt(txt, depth) == txt
+}
+
+// publicIDPrefixes start the ids of objects that services print and
+// agents hand back to their CLIs: Stripe payment intents, charges and
+// customers, Anthropic messages, tool calls and requests. No credential
+// format starts with one of them (Stripe's secret keys are sk_ and rk_,
+// its webhook secrets whsec_).
+var publicIDPrefixes = []string{"pi_", "ch_", "cus_", "msg_", "toolu_", "req_"}
+
+// digestLabels label the token after them as a digest of public content:
+// Subresource Integrity values (npm lockfiles, <script integrity>).
+var digestLabels = []string{"sha1-", "sha256-", "sha384-", "sha512-"}
+
+// publicID reports the token s[start:end] as the id of a public object
+// (a known prefix, then 8 to 64 letters and digits) or as a digest that
+// says so: an SRI value, or a go.sum hash after "h1:". Only the content
+// pass skips them; a credential pattern or a secret name in front of one
+// is still honoured by the passes before it.
+func publicID(s string, start, end int) bool {
+	tok := s[start:end]
+	for _, p := range publicIDPrefixes {
+		if rest, ok := strings.CutPrefix(tok, p); ok && len(rest) >= 8 && len(rest) <= 64 && alnumOnly(rest) {
+			return true
+		}
+	}
+	for _, p := range digestLabels {
+		if strings.HasPrefix(tok, p) {
+			return true
+		}
+	}
+	return start >= 3 && s[start-3:start] == "h1:" && (start == 3 || tokenDelim(s[start-4]))
+}
+
+func alnumOnly(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if c := s[i]; !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9') {
+			return false
+		}
+	}
+	return true
 }

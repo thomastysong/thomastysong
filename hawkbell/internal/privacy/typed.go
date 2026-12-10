@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/thomastysong/thomastysong/hawkbell/internal/event"
+	"github.com/thomastysong/thomastysong/hawkbell/internal/shellx"
 	"github.com/thomastysong/thomastysong/hawkbell/internal/toolmap"
 )
 
@@ -32,9 +33,12 @@ import (
 //
 // In the full profile the text ships, as target.command and as the
 // "chars" member of the tool input, both redacted as a command line. One
-// kind of line is withheld even there: a line that is a single bare word.
-// That is what an answer to a password prompt looks like, and the parser
-// leaves such lines out of target.command for the same reason.
+// kind of line is withheld even there, and in a finding about the line
+// too: a line of one word that does nothing detection looks for. That is
+// what an answer to a password prompt looks like, whatever characters the
+// password holds ("$", ";", "(" or a leading "/" make it no less one), and
+// the parser leaves the plainest such lines out of target.command for the
+// same reason.
 
 // typedText reports a record whose target.command is text typed into a
 // running process. The parser's label says so; the agent and tool are
@@ -78,10 +82,9 @@ func (r *run) typedMarker(n int) string {
 const typedAnswer = "[WITHHELD:stdin]"
 
 // typedChars renders the text of a typed-input tool's input for the full
-// profile: one-word lines replaced, the rest redacted as a command line.
-// Which lines count as one word is the parser's decision (toolmap.Target
-// gives no command for such a line), so the two cannot drift apart. At
-// most maxCommandScan bytes are read; the rest is cut and noted.
+// profile: answers replaced (withholdAnswers), the rest redacted as a
+// command line. At most maxCommandScan bytes are read; the rest is cut and
+// noted.
 func (r *run) typedChars(text string) string {
 	text = r.clean(text)
 	rest := 0
@@ -89,9 +92,39 @@ func (r *run) typedChars(text string) string {
 		cut := safeCut(text, maxCommandScan)
 		rest, text = len(text)-cut, text[:cut]
 	}
-	agent, tool := r.src.Agent.ID, r.src.Tool.Name
+	red, _ := redactCommand(r.withholdAnswers(text), r.dialectHint())
+	if rest > 0 {
+		red += truncMarker(rest)
+		r.note("tool.input.chars")
+	}
+	return red
+}
+
+// typedCommandStr renders the target.command of a typed record where it
+// ships (the full profile, a finding about the line): answers replaced,
+// the rest redacted as a command line.
+func (r *run) typedCommandStr(s, name string, max int) string {
+	if len(s) > maxCommandScan {
+		s = s[:safeCut(s, maxCommandScan)]
+		r.note(name)
+	}
+	return r.commandStr(r.withholdAnswers(s), name, max)
+}
+
+// maxAnswerChecks bounds the one-word lines of one text that are parsed
+// to tell a command from an answer; past it every one-word line is
+// withheld.
+const maxAnswerChecks = 64
+
+// withholdAnswers replaces every line of typed text that is an answer
+// rather than a command with typedAnswer. An answer is a line of one word
+// (no blank or tab inside) that does nothing detection looks for; this is
+// decided here, not by the parser, whose test for a bare word is about
+// finding commands and keeps any word with a shell character in it.
+func (r *run) withholdAnswers(text string) string {
 	var b strings.Builder
 	b.Grow(len(text))
+	checks := 0
 	for len(text) > 0 {
 		line, end := text, ""
 		if i := strings.IndexAny(text, "\r\n"); i >= 0 {
@@ -99,18 +132,37 @@ func (r *run) typedChars(text string) string {
 		} else {
 			text = ""
 		}
-		if printable(line) && toolmap.Target(agent, tool, event.ToolShell, map[string]any{"chars": line}) == nil {
-			line = typedAnswer
+		if w := strings.Trim(line, " \t"); printable(w) && !strings.ContainsAny(w, " \t") {
+			checks++
+			if checks > maxAnswerChecks || !oneWordCommand(w, r.dialectHint()) {
+				line = typedAnswer
+			}
 		}
 		b.WriteString(line)
 		b.WriteString(end)
 	}
-	red, _ := redactCommand(b.String(), r.dialectHint())
-	if rest > 0 {
-		red += truncMarker(rest)
-		r.note("tool.input.chars")
+	return b.String()
+}
+
+// oneWordCommand reports a line of one word that is a command detection
+// looks for: shell analysis finds a download, a pipe into an interpreter,
+// inline or decoded code, an install, or anything of its semantic
+// categories (destructive, persistence, defense evasion, credential
+// access, exfiltration, network tools, reconnaissance, privilege, git),
+// or the word runs a program by a relative or home path ("./x", "../x",
+// "~/x") or by an absolute path of more than one part ("/opt/x/run").
+// Variable expansions and separators alone do not make a command: a
+// password holds them as often.
+func oneWordCommand(w string, hint shellx.Dialect) bool {
+	if strings.HasPrefix(w, "./") || strings.HasPrefix(w, "../") || strings.HasPrefix(w, "~/") ||
+		len(w) > 1 && w[0] == '/' && strings.IndexByte(w[1:], '/') > 0 {
+		return true
 	}
-	return red
+	f := shellx.Analyze(w, hint)
+	return f.Downloads || f.PipeToInterpreter || f.DownloadAndExecute || f.Eval || f.Sudo ||
+		len(f.URLs)+len(f.Interpreters)+len(f.Inline)+len(f.Decoded)+len(f.Installs) > 0 ||
+		len(f.Destructive)+len(f.Persistence)+len(f.DefenseEvasion)+len(f.CredAccess)+len(f.Exfil) > 0 ||
+		len(f.NetTools)+len(f.Recon)+len(f.Privilege)+len(f.GitOps) > 0
 }
 
 // printable reports a line with something on it besides blanks and

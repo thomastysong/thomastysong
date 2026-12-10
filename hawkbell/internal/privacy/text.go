@@ -341,12 +341,28 @@ func redactArgv(args []string) []string {
 // redactEncodedCommand decodes a PowerShell -EncodedCommand payload; if the
 // decoded script carries a credential the payload is replaced, since
 // anyone can decode it.
+//
+// Only decodings that are readable text are scripts. The others are the
+// UTF-16LE bytes the script's text is decoded from (a NUL after every
+// character) and misaligned decodings of a suffix; command redaction
+// always changes those, which used to replace every payload. A payload
+// with no readable decoding at all is no script anyone can read and is
+// replaced as before.
 func redactEncodedCommand(b64 string) string {
-	for _, d := range decodings(b64, 1) {
+	decs := decodings(b64, 1)
+	readable := false
+	for _, d := range decs {
+		if !readableText(d) {
+			continue
+		}
+		readable = true
 		script := string(d)
 		if c, _ := redactCommand(script, shellx.PowerShell); c != script {
 			return newMarker(kindEncoded, b64)
 		}
+	}
+	if !readable && len(decs) > 0 {
+		return newMarker(kindEncoded, b64)
 	}
 	return b64
 }

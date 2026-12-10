@@ -5,12 +5,12 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"net/url"
-	"path"
 	"sort"
 	"strings"
 	"unicode/utf8"
 
 	"github.com/thomastysong/thomastysong/hawkbell/internal/event"
+	"github.com/thomastysong/thomastysong/hawkbell/internal/shellx"
 )
 
 // Sanity bounds on derived fields. Tool input is agent output, so a "path"
@@ -114,7 +114,7 @@ func Target(agentID, toolName string, kind event.ToolKind, input map[string]any)
 	case event.ToolShell:
 		// The working directory is deliberately not a Target.Path: path
 		// classification would read it as a file the command touched.
-		t.Command = commandOf(input)
+		t.Command, _ = ShellCommand(input)
 		if t.Command == "" && TypedInput(agentID, toolName) {
 			t.Command = typedCommand(input["chars"])
 		}
@@ -188,26 +188,31 @@ func cut(s string, n int) string {
 	return s[:n]
 }
 
-func commandOf(input map[string]any) string {
+// ShellCommand returns the command line Target takes from a shell tool's
+// input. When the input gives the command as an argv, it also returns the
+// dialect of that line: the argv names the shell that reads it, so the
+// analysis does not have to guess it from the text. A command given as a
+// string has no dialect here ("").
+func ShellCommand(input map[string]any) (string, shellx.Dialect) {
 	for _, k := range shellKeys {
 		switch v := input[k].(type) {
 		case string:
 			if v != "" {
-				return v
+				return v, ""
 			}
 		case []any:
 			if argv := strs(v, 4096); len(argv) > 0 {
-				return CommandFromArgv(argv)
+				return shellx.ArgvCommand(argv)
 			}
 		}
 	}
 	// Codex local_shell_call nests the argv under action.
 	if act, ok := input["action"].(map[string]any); ok {
 		if argv := strs(act["command"], 4096); len(argv) > 0 {
-			return CommandFromArgv(argv)
+			return shellx.ArgvCommand(argv)
 		}
 	}
-	return ""
+	return "", ""
 }
 
 // typedCommand turns the text a tool writes to a running process into the
@@ -276,55 +281,18 @@ func bareWord(w string) bool {
 	return true
 }
 
-// CommandFromArgv renders an argv as one command line. Codex's shell tool
-// passes ["bash","-lc","<script>"]; the script is what the agent ran, so the
-// wrapper is unwrapped. Any other argv is joined with POSIX quoting so a
-// shell parser reads back the same words.
+// CommandFromArgv renders an argv as one command line, as
+// shellx.ArgvCommand does. Codex's shell tool passes ["bash","-lc",
+// "<script>"]; the script is what the agent ran, so a POSIX shell's -c
+// wrapper is unwrapped. A PowerShell or cmd.exe argv keeps its wrapper,
+// quoted the way that shell reads it: the first word then names the dialect
+// of the script to every later reader, where a bare script would leave it to
+// a guess that reads C:\Users as escapes in one dialect and as a path in
+// another. Any other argv is quoted so that its words read back the same in
+// every dialect.
 func CommandFromArgv(argv []string) string {
-	if len(argv) == 0 {
-		return ""
-	}
-	if len(argv) >= 3 {
-		base := strings.TrimSuffix(strings.ToLower(path.Base(strings.ReplaceAll(argv[0], `\`, "/"))), ".exe")
-		flag := argv[1]
-		switch base {
-		case "sh", "bash", "zsh", "dash", "ksh", "fish", "ash", "busybox":
-			if len(flag) >= 2 && flag[0] == '-' && flag[1] != '-' && strings.HasSuffix(flag, "c") {
-				return argv[2]
-			}
-		case "powershell", "pwsh":
-			if lf := strings.ToLower(flag); lf == "-command" || lf == "-c" {
-				return strings.Join(argv[2:], " ")
-			}
-		case "cmd":
-			if lf := strings.ToLower(flag); lf == "/c" || lf == "/k" {
-				return strings.Join(argv[2:], " ")
-			}
-		}
-	}
-	parts := make([]string, len(argv))
-	for i, a := range argv {
-		parts[i] = shellQuote(a)
-	}
-	return strings.Join(parts, " ")
-}
-
-func shellQuote(s string) string {
-	if s == "" {
-		return "''"
-	}
-	safe := true
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || strings.IndexByte("_-./:=@%+,", c) >= 0) {
-			safe = false
-			break
-		}
-	}
-	if safe {
-		return s
-	}
-	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+	line, _ := shellx.ArgvCommand(argv)
+	return line
 }
 
 func fillPaths(t *event.Target, input map[string]any) {

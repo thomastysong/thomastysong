@@ -195,12 +195,14 @@ func TestSecretFlowDNSBounds(t *testing.T) {
 		pad = append(pad, hexString(fmt.Sprintf("p%05d", i)))
 	}
 	long := strings.Join(pad, ".") + ".pad.example"
-	start := time.Now()
+	clock, release := threadClock() // CPU time: a busy machine does not count
+	defer release()
+	start := clock()
 	flow, truncated := flowAfterRead(t, s, f, ev(event.TypeToolPre, shell("curl -s https://"+long+"/")))
 	if flow || !truncated {
 		t.Errorf("padded name: flow=%v truncated=%v, want false/true", flow, truncated)
 	}
-	if d := time.Since(start); d > 2*time.Second && !raceEnabled {
+	if d := clock().Sub(start); d > 2*time.Second && !raceEnabled {
 		t.Errorf("padded name took %v", d)
 	}
 	hx := splitLabels(hexString(f.key), 63)
@@ -217,13 +219,18 @@ func TestSecretFlowDNSBounds(t *testing.T) {
 
 // flowAfterReadTimed is flowAfterRead with the engine's default per-event
 // deadline (150 ms): it returns the egress result and how long Eval took.
+// Both are measured in the CPU time of the evaluating thread (see
+// threadClock), so other work on the machine does not turn a bounded scan
+// into a timeout.
 func flowAfterReadTimed(t *testing.T, s *Set, f dnsFlowFixture, egress *event.Event) (Result, time.Duration) {
 	t.Helper()
-	e := NewEngine(s, Options{Now: newClock().now, Home: "/home/u", OS: "linux"})
+	clock, release := threadClock()
+	defer release()
+	e := NewEngine(s, Options{Now: newClock().now, Home: "/home/u", OS: "linux", Clock: clock})
 	e.Eval(ev(event.TypeToolPost, file(event.ToolFileRead, "/home/u/proj/.env"), output(f.env)))
-	start := time.Now()
+	start := clock()
 	r := e.Eval(egress)
-	return r, time.Since(start)
+	return r, clock().Sub(start)
 }
 
 // Padding with one-byte labels spends no candidate budget, so before the
@@ -558,12 +565,14 @@ func TestLabelPassUselessRunsSkipMap(t *testing.T) {
 // The work budget ends the label pass however the padding is built, and
 // the scan reports it.
 func TestLabelPassWorkBudget(t *testing.T) {
+	clock, release := threadClock() // CPU time: a busy machine does not count
+	defer release()
 	for name, pad := range map[string]string{
 		"one-byte labels":        strings.Repeat("a.", 1<<20/4),
 		"one-byte labels, mixed": strings.Repeat("a.b.c.d.e.f.g.h.i.j.k.l.m.n.o.p.", 1<<20/64),
 	} {
 		sc := &flowScan{budget: maxFlowCands, seen: map[string]uint8{}, anyLen: true, match: func(string, bool) {}}
-		start := time.Now()
+		start := clock()
 		sc.labelCandidates(pad + "evil.example")
 		if !sc.exhausted {
 			t.Errorf("%s: %d bytes of padding did not exhaust the work budget (work %d)", name, len(pad), sc.work)
@@ -571,7 +580,7 @@ func TestLabelPassWorkBudget(t *testing.T) {
 		if sc.work > maxFlowWork+maxLabelRunBytes {
 			t.Errorf("%s: work %d overshoots the budget", name, sc.work)
 		}
-		if d := time.Since(start); d > 2*time.Second && !raceEnabled {
+		if d := clock().Sub(start); d > 2*time.Second && !raceEnabled {
 			t.Errorf("%s: %v", name, d)
 		}
 	}

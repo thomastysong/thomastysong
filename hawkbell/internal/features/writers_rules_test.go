@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/thomastysong/thomastysong/hawkbell/internal/event"
 	"github.com/thomastysong/thomastysong/hawkbell/internal/rules"
@@ -101,7 +102,9 @@ func TestWritersReachTheRules(t *testing.T) {
 			Tool:    &event.Tool{Kind: event.ToolShell, Name: "Bash"},
 			Target:  &event.Target{Command: tc.cmd},
 		}
-		r := rules.NewEngine(s, rules.Options{Home: "/home/u", OS: "linux"}).Eval(e)
+		// A deadline no busy machine reaches: the test is about what the
+		// rules see, not about time.
+		r := rules.NewEngine(s, rules.Options{Home: "/home/u", OS: "linux", Deadline: 5 * time.Second}).Eval(e)
 		var got []string
 		for _, d := range r.Detections {
 			if d.Detection != nil {

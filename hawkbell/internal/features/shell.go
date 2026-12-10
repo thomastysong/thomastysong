@@ -8,6 +8,7 @@ import (
 	"github.com/thomastysong/thomastysong/hawkbell/internal/classify"
 	"github.com/thomastysong/thomastysong/hawkbell/internal/event"
 	"github.com/thomastysong/thomastysong/hawkbell/internal/shellx"
+	"github.com/thomastysong/thomastysong/hawkbell/internal/toolmap"
 )
 
 // maxProcArgs bounds the argv rendered back into a command line for
@@ -19,10 +20,18 @@ const maxProcArgs = 4096
 // child process, and whether that argv was cut to its first and last
 // maxProcArgs/2 entries. For an argv it also returns the dialect the
 // rendered line is written in: the argv names its shell, so nothing about
-// it has to be guessed from the text.
+// it has to be guessed from the text. A shell tool that took its command as
+// an argv (Codex's shell tool) names its shell the same way, and its
+// dialect is used for the line rendered from that argv only.
 func commandText(e *event.Event) (string, bool, shellx.Dialect) {
 	if e.Target != nil && e.Target.Command != "" {
-		return e.Target.Command, false, ""
+		var d shellx.Dialect
+		if e.Tool != nil && e.Tool.Kind == event.ToolShell && e.Content != nil {
+			if line, ad := toolmap.ShellCommand(e.Content.ToolInput); ad != "" && line == e.Target.Command {
+				d = ad
+			}
+		}
+		return e.Target.Command, false, d
 	}
 	if e.Type == event.TypeProcessExec && e.Process != nil && len(e.Process.Args) > 0 {
 		args, cut := headTailCut(e.Process.Args, maxProcArgs)

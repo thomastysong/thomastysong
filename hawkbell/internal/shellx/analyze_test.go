@@ -348,14 +348,16 @@ func TestParserBomb(t *testing.T) {
 		"if-chain":   strings.Repeat("if ", n/3),
 		"pipes":      strings.Repeat("a|", n/2) + "x",
 	}
+	clock, release := ThreadClock() // CPU time: a busy machine does not count
+	defer release()
 	for name, src := range bombs {
 		for _, d := range []Dialect{"", Posix, PowerShell, Cmd} {
 			runtime.GC()
 			var before, after runtime.MemStats
 			runtime.ReadMemStats(&before)
-			start := time.Now()
+			start := clock()
 			f := Analyze(src, d)
-			el := time.Since(start)
+			el := clock().Sub(start)
 			runtime.ReadMemStats(&after)
 			grown := int64(after.TotalAlloc - before.TotalAlloc)
 			if f == nil {
@@ -421,8 +423,12 @@ func TestRandomInputNeverPanics(t *testing.T) {
 	r := rand.New(rand.NewSource(1))
 	tokens := []string{"$(", ")", "`", "'", `"`, "${", "}", "|", "&&", ";", "<<", "EOF\n", "\\", "$", "(", "[", "]",
 		"{", "@'", "'@", "@\"", "%", "^", "!", "<(", ">", "2>&1", "iex", "curl", "sh", "-enc", "base64 -d", " ", "\n", "#", "<#", "#>"}
-	deadline := time.Now().Add(20 * time.Second)
-	for i := 0; i < 3000 && time.Now().Before(deadline); i++ {
+	// Time is the CPU time of this thread (see ThreadClock): a busy
+	// machine neither fails an input nor cuts the loop short.
+	clock, release := ThreadClock()
+	defer release()
+	deadline := clock().Add(20 * time.Second)
+	for i := 0; i < 3000 && clock().Before(deadline); i++ {
 		var b strings.Builder
 		if i%2 == 0 {
 			buf := make([]byte, r.Intn(400))
@@ -434,12 +440,12 @@ func TestRandomInputNeverPanics(t *testing.T) {
 			}
 		}
 		for _, d := range []Dialect{"", Posix, PowerShell, Cmd} {
-			start := time.Now()
+			start := clock()
 			f := Analyze(b.String(), d)
 			if f == nil {
 				t.Fatal("nil facts")
 			}
-			if el := time.Since(start); el > time.Second {
+			if el := clock().Sub(start); el > time.Second {
 				t.Fatalf("input %q (%s) took %v", b.String(), d, el)
 			}
 		}

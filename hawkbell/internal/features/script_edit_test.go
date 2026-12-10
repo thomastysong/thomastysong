@@ -198,9 +198,11 @@ func TestWrittenScriptsPatchInContext(t *testing.T) {
 	}
 	b.WriteString("-b\n")
 	big := strings.Repeat("a\n", 4000)
-	start := time.Now()
+	clock, release := ThreadClock() // CPU time: a busy machine does not count
+	defer release()
+	start := clock()
 	ws := WrittenScripts(upd(b.String()), linuxCtx, prior("tools/a.sh", big))
-	if d := time.Since(start); d > 2*time.Second {
+	if d := clock().Sub(start); d > 2*time.Second {
 		t.Errorf("hunk matching took %v", d)
 	}
 	if len(ws) != 1 || ws[0].InContext {
@@ -302,9 +304,11 @@ func TestAnalyzeScriptForeignWhole(t *testing.T) {
 	if i := strings.Index(content, "mid.example"); i < 40<<10 || i > 64<<10 {
 		t.Fatalf("payload at %d", i)
 	}
-	start := time.Now()
+	clock, release := ThreadClock() // CPU time: a busy machine does not count
+	defer release()
+	start := clock()
 	s := facts(t, "/tmp/_mapping.py", content)
-	d := time.Since(start)
+	d := clock().Sub(start)
 	if !s.Bools["shell.download_and_execute"] || !has(s.Lists["shell.hosts"], "mid.example") {
 		t.Errorf("payload in the middle of the head not seen: %v", s.Lists["shell.hosts"])
 	}

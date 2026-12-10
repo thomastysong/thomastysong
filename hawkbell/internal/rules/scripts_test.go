@@ -445,7 +445,11 @@ func TestExecDirs(t *testing.T) {
 // panic the engine, never open a file, and stay inside the bounds.
 func TestWriteThenRunHostile(t *testing.T) {
 	s := mustPack(t, wtrRules)
-	e := engine(s, newClock())
+	// The default deadline, counted in this thread's CPU time (see
+	// threadClock): a busy machine does not turn the bounds into timeouts.
+	clock, release := threadClock()
+	defer release()
+	e := NewEngine(s, Options{Now: newClock().now, Home: "/home/u", OS: "linux", Clock: clock})
 	for _, c := range []struct{ path, content string }{
 		{"/tmp/deep.sh", "#!/bin/sh\n" + strings.Repeat("$(", 50000)},
 		{"/tmp/huge.sh", "#!/bin/sh\n" + strings.Repeat("echo "+strings.Repeat("a", 1000)+"\n", 2000)},
@@ -866,10 +870,14 @@ func TestWriteThenRunWriteBudget(t *testing.T) {
 	}
 	content := "# generated\n\nLEXERS = {\n" + table.String() + "}\n"
 	g := s.GuardSubset()
+	// The budget is the default deadline, counted in the CPU time of the
+	// evaluating thread (see threadClock): a busy machine does not use it up.
+	clock, release := threadClock()
+	defer release()
 	best := func(set *Set, path, content string) Result {
 		var b Result
 		for i := 0; i < 3; i++ {
-			r := NewEngine(set, Options{Home: "/home/u", OS: "linux"}).Eval(ev(event.TypeToolPre, writeScript(event.ToolFileWrite, path, content)))
+			r := NewEngine(set, Options{Home: "/home/u", OS: "linux", Clock: clock}).Eval(ev(event.TypeToolPre, writeScript(event.ToolFileWrite, path, content)))
 			if i == 0 || r.Elapsed < b.Elapsed {
 				b = r
 			}

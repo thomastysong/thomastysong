@@ -180,15 +180,19 @@ func TestPerformanceBudgets(t *testing.T) {
 	if testing.Short() || raceEnabled {
 		t.Skip("timing test")
 	}
-	e := NewEngine(benchSet(t, 100), Options{Home: "/home/u", OS: "linux"})
+	// Costs are measured in the CPU time of this thread (see threadClock),
+	// which a busy machine does not inflate as it does wall time.
+	clock, release := threadClock()
+	defer release()
+	e := NewEngine(benchSet(t, 100), Options{Home: "/home/u", OS: "linux", Clock: clock})
 	in := typicalEvent()
 	e.Eval(in)
 	const n = 300
-	start := time.Now()
+	start := clock()
 	for i := 0; i < n; i++ {
 		e.Eval(in)
 	}
-	per := time.Since(start) / n
+	per := clock().Sub(start) / n
 	t.Logf("Eval, 100 rules, typical shell event: %v per event (budget 300µs)", per)
 	if per > 3*time.Millisecond {
 		t.Errorf("Eval %v per event is over 10x the 300µs budget", per)
@@ -204,9 +208,9 @@ func TestPerformanceBudgets(t *testing.T) {
 	}{{"guard subset", false, 15 * time.Millisecond}, {"full set", true, 30 * time.Millisecond}} {
 		var runs []time.Duration
 		for i := 0; i < 10; i++ {
-			start := time.Now()
+			start := clock()
 			hookStartup(t, mode.full)
-			runs = append(runs, time.Since(start))
+			runs = append(runs, clock().Sub(start))
 		}
 		sort.Slice(runs, func(i, j int) bool { return runs[i] < runs[j] })
 		t.Logf("hook start-up, %s (embedded cache, engine, first Eval): min %v, median %v (budget %v)", mode.name, runs[0], runs[len(runs)/2], mode.budget)
@@ -256,13 +260,13 @@ func TestPerformanceBudgets(t *testing.T) {
 	// The YAML fallback is reported, not judged: with the real packs it is
 	// the reason the cache exists.
 	files := embeddedFiles(t)
-	start = time.Now()
+	start = clock()
 	for i := 0; i < 5; i++ {
 		if _, err := load(files, true); err != nil {
 			t.Fatal(err)
 		}
 	}
-	t.Logf("embedded YAML parse without the cache: %v", time.Since(start)/5)
+	t.Logf("embedded YAML parse without the cache: %v", clock().Sub(start)/5)
 	// The same with 300 rules served from the pre-parsed cache, which is
 	// what LoadEmbedded does once the real packs land.
 	big := map[string][]byte{"packs/bench.yaml": []byte("pack: bench\nversion: \"1\"\nrules:\n" + benchRules(300))}
@@ -270,7 +274,7 @@ func TestPerformanceBudgets(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	start = time.Now()
+	start = clock()
 	for i := 0; i < 5; i++ {
 		srcs, err := decodeCache(c, sourceDigest(big))
 		if err != nil {
@@ -280,9 +284,9 @@ func TestPerformanceBudgets(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		NewEngine(s.GuardSubset(), Options{}).Eval(hookFirstEvent())
+		NewEngine(s.GuardSubset(), Options{Clock: clock}).Eval(hookFirstEvent())
 	}
-	per = time.Since(start) / 5
+	per = clock().Sub(start) / 5
 	t.Logf("hook start-up from cache, 300 rules: %v (budget 15ms)", per)
 	if per > 150*time.Millisecond {
 		t.Errorf("cached hook start-up %v is over 10x the 15ms budget", per)

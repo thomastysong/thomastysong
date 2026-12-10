@@ -155,6 +155,10 @@ rules:
     evidence: [target.command, target.path, path.targets, shell.deletes, shell.writes, shell.changes, shell.aliases, shell.proc_root, path.proc_root]
     remedy: Restore the sensor from its package and find out why the agent touched it.
     tests:
+      # At the 64-test cap: further cases (in-place editors, line editors,
+      # archive extraction, xargs and interpreter writers) are in
+      # internal/features/writers_rules_test.go, which runs the embedded
+      # packs.
       - name: state directory removed
         event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "rm -rf /var/lib/hawkbell" } }
         expect: match

@@ -67,10 +67,12 @@ func TestHostileInputsBounded(t *testing.T) {
 	if testing.Short() {
 		t.Skip("timing test")
 	}
+	clock, release := ThreadClock() // CPU time: a busy machine does not count
+	defer release()
 	for i, in := range hostileInputs() {
-		start := time.Now()
+		start := clock()
 		Compute(shellEvent(in), Context{Home: "/home/dev", OS: "linux"})
-		if d := time.Since(start); d > 2*time.Second {
+		if d := clock().Sub(start); d > 2*time.Second {
 			t.Errorf("input %d (%d bytes) took %v", i, len(in), d)
 		}
 	}

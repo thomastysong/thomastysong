@@ -140,6 +140,8 @@ func analyzeBudgets(src string) (*Facts, *analyzer) {
 // them. Both are charged above a free allowance and stop when spent, so a
 // 30 KB command line costs a fraction of a second, not tens of seconds.
 func TestAmplifiedBytesAreCharged(t *testing.T) {
+	clock, release := ThreadClock() // CPU time: a busy machine does not count
+	defer release()
 	deep8 := strings.Repeat("d/", 4000)
 	deep30 := strings.Repeat("d/", 15000)
 	for _, tc := range []struct {
@@ -151,9 +153,9 @@ func TestAmplifiedBytesAreCharged(t *testing.T) {
 		{"cd 30 KB; rm f x110000", "cd " + deep30 + "; rm " + strings.Repeat("f ", 110000), true, false},
 		{"X=8 KB; rm $X/a x7000", "X=" + deep8 + "; rm " + strings.Repeat("$X/a ", 7000), false, true},
 	} {
-		start := time.Now()
+		start := clock()
 		f, a := analyzeBudgets(tc.src)
-		el := time.Since(start)
+		el := clock().Sub(start)
 		if !f.Truncated {
 			t.Errorf("%s: not truncated", tc.name)
 		}

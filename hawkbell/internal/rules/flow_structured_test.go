@@ -190,9 +190,11 @@ func TestSecretValuesStructuredHostile(t *testing.T) {
 	}
 	for name, text := range cases {
 		t.Run(name, func(t *testing.T) {
-			start := time.Now()
+			clock, release := threadClock() // CPU time: a busy machine does not count
+			defer release()
+			start := clock()
 			got := secretValues(text)
-			if d := time.Since(start); d > 5*time.Second {
+			if d := clock().Sub(start); d > 5*time.Second {
 				t.Errorf("took %v", d)
 			}
 			if len(got) > maxStructLeaves+maxEnvLines+64 {

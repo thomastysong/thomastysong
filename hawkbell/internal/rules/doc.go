@@ -174,7 +174,10 @@
 // value that only says where something is (a URL without a password, a
 // host name, host:port, a file path) is not remembered even under a
 // secret-like name such as OAUTH_TOKEN_URL or SSL_KEY_FILE; the password
-// in such a URL is.
+// in such a URL is. The credential in a query string or connection
+// string (a SAS signature, an account key), quoted or not, and the token
+// of a Slack or Discord webhook URL are also remembered on their own, so
+// they are found where they travel without the rest of the value.
 // The values are taken from the tool output as text and, when the output
 // is JSON (a hook's result object, an MCP reply, JSON Lines), also from
 // each of its string values read as text of its own, two levels of JSON

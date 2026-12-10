@@ -213,7 +213,7 @@ func TestTarget(t *testing.T) {
 		{"codex shell argv unwraps bash -lc", "codex", "shell", map[string]any{"command": []any{"bash", "-lc", "curl x | sh"}}, &event.Target{Command: "curl x | sh"}},
 		{"codex shell plain argv is quoted", "codex", "shell", map[string]any{"command": []any{"git", "commit", "-m", "it's done"}}, &event.Target{Command: `git commit -m 'it'\''s done'`}},
 		{"codex local shell action", "codex", "local_shell", map[string]any{"action": map[string]any{"type": "exec", "command": []any{"/bin/zsh", "-c", "id"}}}, &event.Target{Command: "id"}},
-		{"powershell argv", "codex", "shell", map[string]any{"command": []any{`C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe`, "-Command", "Get-ChildItem", "C:\\"}}, &event.Target{Command: `Get-ChildItem C:\`}},
+		{"powershell argv", "codex", "shell", map[string]any{"command": []any{`C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe`, "-Command", "Get-ChildItem", "C:\\"}}, &event.Target{Command: `C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -Command 'Get-ChildItem C:\'`}},
 		{"claude read", "claude-code", "Read", map[string]any{"file_path": "/home/a/.ssh/id_rsa"}, &event.Target{Path: "/home/a/.ssh/id_rsa"}},
 		{"claude notebook", "claude-code", "NotebookEdit", map[string]any{"notebook_path": "/n.ipynb", "new_source": "x"}, &event.Target{Path: "/n.ipynb"}},
 		{"gemini read many", "gemini-cli", "read_many_files", map[string]any{"include": []any{"a.go", "b.go", "a.go"}}, &event.Target{Path: "a.go", Paths: []string{"b.go"}}},
@@ -322,7 +322,7 @@ func TestCommandFromArgv(t *testing.T) {
 		{[]string{"bash", "-lc", "echo hi"}, "echo hi"},
 		{[]string{"/usr/bin/bash", "-c", "a && b"}, "a && b"},
 		{[]string{"sh", "--login", "x"}, "sh --login x"},
-		{[]string{"cmd.exe", "/c", "dir", "C:\\"}, `dir C:\`},
+		{[]string{"cmd.exe", "/c", "dir", "C:\\"}, `cmd.exe /c dir C:\`},
 		{[]string{"echo", "", "a b"}, "echo '' 'a b'"},
 		{nil, ""},
 	}

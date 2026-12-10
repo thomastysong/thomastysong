@@ -149,14 +149,18 @@ func TestCacheCorruption(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := sourceDigest(files)
-	deadline := time.Now().Add(10 * time.Second)
+	// The mutation loop is bounded in CPU time (see threadClock), so a busy
+	// machine does not cut it short.
+	clock, release := threadClock()
+	defer release()
+	deadline := clock().Add(10 * time.Second)
 	for n := 0; n < len(c); n++ {
 		if _, err := decodeCache(c[:n], want); err == nil {
 			t.Fatalf("truncation at %d accepted", n)
 		}
 	}
 	mut := make([]byte, len(c))
-	for i := len(cacheMagic) + sha256.Size; i < len(c) && time.Now().Before(deadline); i++ {
+	for i := len(cacheMagic) + sha256.Size; i < len(c) && clock().Before(deadline); i++ {
 		for _, x := range []byte{0x00, 0xff, c[i] ^ 0x01, c[i] + 1} {
 			copy(mut, c)
 			mut[i] = x

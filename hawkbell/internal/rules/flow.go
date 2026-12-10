@@ -42,7 +42,12 @@ import (
 // whole piece between the punctuation the scan cuts at; a value that holds
 // '=' or ':' itself (base64 padding, "user:password") is looked for where
 // such a value travels (see params), and one that holds a space, a quote
-// or shell punctuation is found only encoded whole. It does not find a
+// or shell punctuation is found only encoded whole, or by the credential
+// classify.FindSecrets finds in it (a SAS signature in a query string, an
+// account key in a connection string), which is remembered on its own (see
+// secretCollector.parts). For the same reason a URL sent as a parameter
+// value (u=<url>) is found only when it is a Slack or Discord webhook,
+// whose token is remembered on its own too. It does not find a
 // value that was rotated in any other way, compressed, encrypted, changed
 // in case, split over several words or parameters, glued to other text,
 // reversed or rotated and then encoded (or the other way round), or
@@ -180,22 +185,83 @@ type secretCollector struct {
 	out    []secretValue
 	seen   map[string]int // value -> index in out
 	leaves int            // string values of structured output read so far
+	scans  int            // values searched for credential parts (see parts)
 }
+
+// Bounds of looking for the credential parts of a value (see parts).
+const (
+	maxPartScans  = 64 // values of one output searched with classify.FindSecrets
+	maxValueParts = 4  // parts remembered per value
+)
 
 func (c *secretCollector) add(v, kind string, weak bool) {
 	v = strings.TrimSpace(v)
+	if c.addValue(v, kind, weak) {
+		c.parts(v, kind, weak)
+	}
+}
+
+// addValue stores v and reports whether it is new.
+func (c *secretCollector) addValue(v, kind string, weak bool) bool {
 	if len(v) < minSecretValue || len(v) > maxSecretValue {
-		return
+		return false
 	}
 	if i, ok := c.seen[v]; ok {
 		if !weak {
 			c.out[i].weak = false
 		}
-		return
+		return false
 	}
 	c.seen[v] = len(c.out)
 	c.out = append(c.out, secretValue{v, kind, weak})
+	return true
 }
+
+// parts also remembers the credential in a value that the outbound scan
+// never sees whole, so that it is found where it travels on its own.
+//
+// A value with '&' or ';' (a query string, a connection string) is cut
+// there first. Written without quotes, classify.FindSecrets finds its
+// credential apart from the rest (a SAS signature, an account key); in
+// quotes, the whole quoted value is one hit and the credential in it
+// would be found only when the value is sent encoded whole. So the
+// credentials FindSecrets finds inside such a value are remembered too.
+//
+// A Slack or Discord webhook's secret is the token at the end of its path,
+// and '/' is cut too: the URL sent as a parameter value (u=<url>, raw or
+// percent-encoded) is found by its generated path segments. Only these
+// two formats: other URLs are often a service's address with an id in it
+// (a tracking DSN, a project link) that ordinary requests carry.
+//
+// Parts are not searched for parts again, and both kinds of search are
+// bounded: at most maxPartScans values of one output are searched and at
+// most maxValueParts parts of each are remembered.
+func (c *secretCollector) parts(v, kind string, weak bool) {
+	n := 0
+	switch {
+	case kind == classify.KindSlackWebhook || kind == classify.KindDiscordWebhook:
+		fields(v, sepPath, func(p string) {
+			if n < maxValueParts && generatedPart(p) {
+				n++
+				c.addValue(p, kind, weak)
+			}
+		})
+	case strings.ContainsAny(v, "&;") && c.scans < maxPartScans:
+		c.scans++
+		for _, h := range classify.FindSecrets(v) {
+			if n >= maxValueParts {
+				break
+			}
+			if h.Start >= 0 && h.Start < h.End && h.End <= len(v) && h.End-h.Start < len(v) {
+				n++
+				c.addValue(strings.TrimSpace(v[h.Start:h.End]), h.Kind, false)
+			}
+		}
+	}
+}
+
+// sepPath cuts a URL path into its segments.
+var sepPath = sepTable("/")
 
 // pair reads one name and its value.
 func (c *secretCollector) pair(name, v string) {

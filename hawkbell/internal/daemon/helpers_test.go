@@ -16,6 +16,7 @@ import (
 
 	"github.com/thomastysong/thomastysong/hawkbell/internal/catalog"
 	"github.com/thomastysong/thomastysong/hawkbell/internal/config"
+	"github.com/thomastysong/thomastysong/hawkbell/internal/discovery"
 	"github.com/thomastysong/thomastysong/hawkbell/internal/engine"
 	"github.com/thomastysong/thomastysong/hawkbell/internal/event"
 	"github.com/thomastysong/thomastysong/hawkbell/internal/hookinstall"
@@ -97,6 +98,10 @@ func (f *fixture) env() runEnv {
 		return event.Host{ID: "11111111-2222-3333-4444-555555555555", Name: "testhost", OS: "linux", Arch: "amd64"}, "config"
 	}
 	e.hookStatus = func(c *catalog.Catalog, o hookinstall.Options) ([]hookinstall.State, error) { return f.hooks(c, o) }
+	// The machine's own agent installations are not part of the tests.
+	e.installations = func(context.Context, discovery.Options, string) ([]discovery.Installation, string, error) {
+		return nil, "", nil
+	}
 	e.stdout = io.Discard
 	e.tick = 100 * time.Millisecond
 	e.maint = 200 * time.Millisecond

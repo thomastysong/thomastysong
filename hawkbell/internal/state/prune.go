@@ -175,7 +175,14 @@ func (s *Store) PurgeUser(user string) (n int, err error) {
 			}
 			n += int(gone)
 		}
-		return nil
+		// Counted even when nothing matched: the outbox may still hold
+		// lines of the account that a replay must not write back
+		// (replay.go).
+		purges, err := metaInt(ctx, tx, metaPurges)
+		if err != nil {
+			return fmt.Errorf("state: purge count: %w", err)
+		}
+		return setMetaInt(ctx, tx, metaPurges, purges+1)
 	})
 	if err != nil {
 		return 0, err

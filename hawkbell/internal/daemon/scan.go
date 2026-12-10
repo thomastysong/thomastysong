@@ -499,7 +499,7 @@ func (s *scanner) run(ctx context.Context) error {
 	if !d.gate.idle() {
 		// Before the first scan, which can take a minute: the pipeline's
 		// coverage logic needs to know where hooks are installed.
-		s.refreshHooks()
+		s.refreshHooks(ctx)
 	}
 	for {
 		now := d.env.now()
@@ -516,7 +516,7 @@ func (s *scanner) run(ctx context.Context) error {
 			return nil
 		}
 		if !d.gate.idle() && (lastHooks.IsZero() || now.Sub(lastHooks) >= hooksEvery) {
-			s.refreshHooks()
+			s.refreshHooks(ctx)
 			lastHooks = d.env.now()
 		}
 		select {
@@ -638,15 +638,18 @@ func (s *scanner) seen(prev map[string]string, evs []*event.Event) []string {
 
 // refreshHooks rebuilds the hook registration view from hookinstall.Status
 // for every account.
-func (s *scanner) refreshHooks() {
+func (s *scanner) refreshHooks(ctx context.Context) {
 	d := s.d
 	view := map[[2]string]string{}
-	for _, u := range d.users.all() {
+	users := d.users.all()
+	installed := s.installedReleases(ctx, users)
+	for _, u := range users {
 		states, err := d.env.hookStatus(d.cat, hookinstall.Options{
-			Home: u.Home,
-			Env:  d.procs.envFor(u.UID, d.cat),
-			Root: d.cfg.HostRoot,
-			GOOS: runtime.GOOS,
+			Home:      u.Home,
+			Env:       d.procs.envFor(u.UID, d.cat),
+			Root:      d.cfg.HostRoot,
+			GOOS:      runtime.GOOS,
+			Installed: installed,
 		})
 		if err != nil {
 			d.board.add("hooks.status_errors", 1)
@@ -663,6 +666,41 @@ func (s *scanner) refreshHooks() {
 	}
 	d.hooks.set(view)
 	d.board.add("hooks.status_refreshes", 1)
+}
+
+// releaseSearch bounds the search for installed agent releases in one
+// refresh of the hook view.
+const releaseSearch = 20 * time.Second
+
+// installedReleases looks up, once per refresh, the installations of every
+// agent whose hook file depends on the installed release (Claude Code: an
+// event only newer releases know), so that a file that does not suit the
+// installed release is not reported as a working registration.
+func (s *scanner) installedReleases(ctx context.Context, users []platform.UserHome) map[string]hookinstall.Installed {
+	d := s.d
+	ids := hookinstall.ReleaseAware(d.cat, nil)
+	if len(ids) == 0 || d.env.installations == nil {
+		return nil
+	}
+	otherHomes := ""
+	if !d.env.privileged {
+		otherHomes = "the daemon runs without privilege and reads its own account's home only"
+	}
+	o := discovery.Options{Catalog: d.cat, Users: users, HostRoot: d.cfg.HostRoot, Deadline: releaseSearch}
+	out := make(map[string]hookinstall.Installed, len(ids))
+	for _, id := range ids {
+		found, incomplete, err := d.env.installations(ctx, o, id)
+		in := hookinstall.Installed{Incomplete: incomplete, OtherHomes: otherHomes}
+		if err != nil {
+			in.Incomplete = "the search failed"
+			d.board.add("hooks.release_search_errors", 1)
+		}
+		for _, f := range found {
+			in.Releases = append(in.Releases, hookinstall.Release{Version: f.Version, Path: f.Path, Home: f.Home})
+		}
+		out[id] = in
+	}
+	return out
 }
 
 // combineHookStates reduces hookinstall's per-scope states to the one value

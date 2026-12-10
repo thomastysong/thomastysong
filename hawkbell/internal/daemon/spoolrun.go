@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"github.com/thomastysong/thomastysong/hawkbell/internal/config"
@@ -27,6 +28,14 @@ type spoolRunner struct {
 	d        *daemon
 	sys, usr *spool.Reader
 	standing map[string]time.Time // kind+path -> when last counted
+
+	// The readers' checkpoints are written only once the pipeline has
+	// processed the lines and written what they produced (pollOnce), so a
+	// kill in between makes the next start read them again. owed is set
+	// while lines are being handed over, and for good when shutdown cut a
+	// hand-off short: the checkpoints are then not written again.
+	mu   sync.Mutex
+	owed bool
 }
 
 // standingEvery is how often a problem that persists on the same file
@@ -36,17 +45,19 @@ const standingEvery = time.Hour
 func newSpoolRunner(d *daemon) *spoolRunner {
 	r := &spoolRunner{d: d, standing: map[string]time.Time{}}
 	r.sys = spool.NewReader(spool.ReaderOptions{
-		Roots:      r.systemRoots,
-		Checkpoint: filepath.Join(d.layout.check, "spool.json"),
-		Retain:     d.cfg.Retention.Spool.D(),
-		Now:        d.env.now,
+		Roots:       r.systemRoots,
+		Checkpoint:  filepath.Join(d.layout.check, "spool.json"),
+		Retain:      d.cfg.Retention.Spool.D(),
+		Now:         d.env.now,
+		DeferCommit: true,
 	})
 	r.usr = spool.NewReader(spool.ReaderOptions{
 		Roots:      r.userRoots,
 		Checkpoint: filepath.Join(d.layout.check, "spool-user.json"),
 		// Effectively never: see the type comment.
-		Retain: 100 * 365 * 24 * time.Hour,
-		Now:    d.env.now,
+		Retain:      100 * 365 * 24 * time.Hour,
+		Now:         d.env.now,
+		DeferCommit: true,
 	})
 	return r
 }
@@ -122,16 +133,47 @@ func (r *spoolRunner) pollOnce(ctx context.Context) {
 	d := r.d
 	failed := false
 	var problems uint64
+	r.mu.Lock()
+	if r.owed {
+		r.mu.Unlock()
+		return
+	}
+	r.owed = true
+	r.mu.Unlock()
+	handed, any := true, false
 	for _, rd := range []*spool.Reader{r.sys, r.usr} {
 		evs, probs, err := rd.Poll(ctx)
 		if len(evs) > 0 {
-			d.ingest(evs...)
+			any = true
+			n := d.ingestWait(ctx, evs...)
+			if n < len(evs) {
+				// Shutdown: what is left goes in if the queue has the
+				// room at once (the pipeline processes its queue when it
+				// closes); otherwise these lines are read again at the
+				// next start.
+				n += d.pipe.IngestNow(evs[n:]...)
+			}
+			if n < len(evs) {
+				handed = false
+			}
 		}
 		problems += r.count(probs)
 		if err != nil {
 			failed = true
 			d.board.add("spool.checkpoint_errors", 1)
 		}
+	}
+	if !handed {
+		return // stays owed
+	}
+	// A hook record is never held back by the pipeline: once processed,
+	// what it produced is in the outbox and the state database.
+	processed := !any || d.pipe.Processed(ctx)
+	r.mu.Lock()
+	r.owed = false
+	r.mu.Unlock()
+	if processed && !r.commit() {
+		failed = true
 	}
 	d.board.update("hooks", func(s *event.SurfaceStatus) {
 		s.Status, s.Reason = "ok", ""
@@ -140,6 +182,25 @@ func (r *spoolRunner) pollOnce(ctx context.Context) {
 			s.Status, s.Reason = "degraded", "checkpoint"
 		}
 	})
+}
+
+// commit writes both readers' checkpoints, unless lines they returned were
+// never taken by the pipeline (owed). It runs after each poll whose records
+// were written, and at shutdown once the pipeline has processed its queue.
+func (r *spoolRunner) commit() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.owed {
+		return true
+	}
+	ok := true
+	for _, rd := range []*spool.Reader{r.sys, r.usr} {
+		if err := rd.Commit(); err != nil {
+			ok = false
+			r.d.board.add("spool.checkpoint_errors", 1)
+		}
+	}
+	return ok
 }
 
 // count turns reader problems into heartbeat counters and returns how many

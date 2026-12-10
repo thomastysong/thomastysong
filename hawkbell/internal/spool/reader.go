@@ -32,6 +32,12 @@ type ReaderOptions struct {
 	PerUIDPerSecond int           // default 200 records per uid per second
 	Retain          time.Duration // fully read files older than this are deleted (default 72h)
 	Now             func() time.Time
+	// DeferCommit makes Poll leave the checkpoint file untouched until
+	// Commit is called. Call Commit once the returned records have been
+	// processed and what they produced written: a process killed in
+	// between then reads them again at its next start instead of losing
+	// them.
+	DeferCommit bool
 }
 
 // Problem is something the reader refused or noticed.
@@ -49,6 +55,7 @@ type Reader struct {
 	ck      map[string]ckpt // key: path
 	buckets map[string]*bucket
 	loaded  bool
+	saved   []byte // what the checkpoint file holds (DeferCommit)
 }
 
 type ckpt struct {
@@ -106,7 +113,33 @@ func (r *Reader) Poll(ctx context.Context) ([]*event.Event, []Problem, error) {
 			delete(r.ck, p)
 		}
 	}
+	if r.o.DeferCommit {
+		return out, probs, nil
+	}
 	return out, probs, r.save()
+}
+
+// Commit writes the checkpoint file: every line Poll returned so far
+// counts as read. It is only needed with DeferCommit, and writes nothing
+// when the checkpoints have not moved since the last write.
+func (r *Reader) Commit() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.loaded || r.o.Checkpoint == "" {
+		return nil
+	}
+	b, err := json.Marshal(r.ck)
+	if err != nil {
+		return err
+	}
+	if r.saved != nil && bytes.Equal(b, r.saved) {
+		return nil
+	}
+	if err := r.write(b); err != nil {
+		return err
+	}
+	r.saved = b
+	return nil
 }
 
 func (r *Reader) pollRoot(root Root, seen map[string]bool) ([]*event.Event, []Problem) {
@@ -360,6 +393,10 @@ func (r *Reader) save() error {
 	if err != nil {
 		return err
 	}
+	return r.write(b)
+}
+
+func (r *Reader) write(b []byte) error {
 	if err := os.MkdirAll(filepath.Dir(r.o.Checkpoint), 0o700); err != nil {
 		return err
 	}

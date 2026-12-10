@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -66,7 +67,7 @@ func TestRefreshHooksView(t *testing.T) {
 	alt := filepath.Join(f.root, "alt")
 	mustMkdir(t, alt, 0o755)
 	d.procs.set([]procmon.AgentProc{{AgentID: "claude-code", User: event.User{ID: f.user.UID}, ConfigHome: alt}}, d.users)
-	d.scans.refreshHooks()
+	d.scans.refreshHooks(context.Background())
 	if len(gotOpts) != 1 || gotOpts[0].Home != f.user.Home || gotOpts[0].Env["CLAUDE_CONFIG_DIR"] != alt {
 		t.Fatalf("hookinstall options = %+v", gotOpts)
 	}
@@ -82,7 +83,7 @@ func TestRefreshHooksView(t *testing.T) {
 	f.hooks = func(*catalog.Catalog, hookinstall.Options) ([]hookinstall.State, error) {
 		return nil, errors.New("boom")
 	}
-	d.scans.refreshHooks()
+	d.scans.refreshHooks(context.Background())
 	if got := d.hooks.lookup("claude-code", "alice"); got != "" {
 		t.Errorf("after a failed refresh = %q", got)
 	}

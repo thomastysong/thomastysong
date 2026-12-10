@@ -19,6 +19,11 @@
 //     owner; reader problems are counted per kind, hook supervisor failures
 //     as hook_errors.<reason> for hookcmd's own reasons and hook_errors.other
 //     for anything else a spool claims (its user can write any code there).
+//     The readers' checkpoints are written only once the pipeline has
+//     processed the lines of a poll and written what they produced
+//     (Pipeline.Processed), so a kill in between makes the next start read
+//     those lines again; a hand-off that waits for room in the queue
+//     (Pipeline.IngestWait) loses nothing to a full queue.
 //   - Transcripts: transcript.Tailer with transcript.HomeRoots for every user
 //     plus transcript.ConfigRoots for configuration homes the process monitor
 //     sees in agents' environments (CLAUDE_CONFIG_DIR, CODEX_HOME, ...).
@@ -31,7 +36,12 @@
 //     while they are not listed (a configuration home is listed again only
 //     once the process monitor sees an agent using it after a restart), and
 //     forgotten after seven days unlisted, so a restart does not skip what
-//     was written while the daemon was down.
+//     was written while the daemon was down. A backlog is read in bounded
+//     polls (4 MiB of log lines each, back to back while there is more)
+//     and handed to the pipeline with back-pressure: the reader waits for
+//     room in the queue instead of losing what does not fit. A file's
+//     checkpoint moves only once the pipeline has processed and written
+//     what was read, so a kill makes the next start read it again.
 //   - Processes: procmon (Linux process connector, then osquery's evented
 //     tables through internal/osqexec when sources.osquery_exec is enabled,
 //     then polling). The monitor's agent table answers the pipeline's RootSaw
@@ -110,8 +120,27 @@
 //     like the others; only retention.local_bytes always spares the newest
 //     segment of each stream.
 //   - State: state.Store at <data>/state.db; the pipeline applies records;
-//     the daemon runs Prune on the heartbeat interval and MarkScan.
+//     the daemon runs Prune on the heartbeat interval and MarkScan. A worker
+//     round writes the outbox and then the state database; a kill between
+//     the two would leave a finding shipped and missing from the table
+//     Fleet reads. The daemon keeps a mark (checkpoints/outbox-state.json):
+//     the end of the detection stream when the state database held all of
+//     it, written at a clean stop and on maintenance passes once the
+//     pipeline has caught up. At start, before any collector runs, the
+//     findings after the mark (the newest 16 MiB at most, for at most five
+//     seconds) are written to the state database where it lacks them, by
+//     event id (state.Store.Replay); rows it holds are left alone. Nothing
+//     is replayed without a mark, with the kill switch on, with an ocsf
+//     outbox, or when an account was purged since the mark (the outbox
+//     keeps purged accounts' lines). A replayed finding lacks the
+//     deduplication key the pipeline stores, so it does not fold into an
+//     earlier row of the same group.
 //   - Pipeline: engine.New in daemon mode, Tick about every second.
+//   - Memory: in a control group with a memory limit (cgroup v2 memory.max
+//     or v1 memory.limit_in_bytes, the lowest along the group's path) the
+//     Go runtime is given a soft limit of 80% of it (debug.SetMemoryLimit),
+//     unless GOMEMLIMIT is set, so the garbage collector works harder near
+//     the limit instead of the kernel killing the daemon.
 //
 // # Privilege
 //
@@ -182,5 +211,13 @@
 //     input under the minimal profile) reads nothing. Only a database that
 //     cannot be read and has never listed anything holds everything back.
 //   - Hook spools written under $HAWKBELL_SPOOL (containers, CI) are not known
-//     to the daemon.
+//     to the daemon, nor are their exclusion notes.
+//   - Delivery is at least once. A kill after a round's writes and before
+//     the checkpoint moves makes the next start read those records again:
+//     the state database stays the same (ids are stable, Apply keeps one
+//     row per id), but the outbox gets the same line again, with the same
+//     id. A shutdown that cuts a hand-off short does the same for the part
+//     already handed over. A session-log or OTel record the pipeline holds
+//     for its hook counterpart (up to engine.HoldFor) counts as processed
+//     before it is written: a kill in that window loses it.
 package daemon

@@ -14,6 +14,7 @@ import (
 
 	"github.com/thomastysong/thomastysong/hawkbell/internal/catalog"
 	"github.com/thomastysong/thomastysong/hawkbell/internal/config"
+	"github.com/thomastysong/thomastysong/hawkbell/internal/discovery"
 	"github.com/thomastysong/thomastysong/hawkbell/internal/engine"
 	"github.com/thomastysong/thomastysong/hawkbell/internal/event"
 	"github.com/thomastysong/thomastysong/hawkbell/internal/hookinstall"
@@ -58,9 +59,12 @@ type runEnv struct {
 	now        func() time.Time
 	host       func() (event.Host, string)
 	hookStatus func(c *catalog.Catalog, o hookinstall.Options) ([]hookinstall.State, error)
-	stdout     io.Writer
-	tick       time.Duration
-	maint      time.Duration
+	// installations finds an agent's installations and their releases
+	// (discovery.Installations), for hookStatus's Options.Installed.
+	installations func(ctx context.Context, o discovery.Options, productID string) ([]discovery.Installation, string, error)
+	stdout        io.Writer
+	tick          time.Duration
+	maint         time.Duration
 
 	// Test hooks; nil in production.
 	onTranscriptPrimed func()
@@ -68,16 +72,17 @@ type runEnv struct {
 
 func defaultEnv() runEnv {
 	return runEnv{
-		users:      platform.Users,
-		disabled:   platform.Disabled,
-		privileged: platform.IsPrivileged(),
-		admin:      platform.IsAdmin(),
-		now:        time.Now,
-		host:       func() (event.Host, string) { return platform.HostInfo(), platform.HostIDSource() },
-		hookStatus: hookinstall.Status,
-		stdout:     os.Stdout,
-		tick:       tickEvery,
-		maint:      maintenanceEvery,
+		users:         platform.Users,
+		disabled:      platform.Disabled,
+		privileged:    platform.IsPrivileged(),
+		admin:         platform.IsAdmin(),
+		now:           time.Now,
+		host:          func() (event.Host, string) { return platform.HostInfo(), platform.HostIDSource() },
+		hookStatus:    hookinstall.Status,
+		installations: discovery.Installations,
+		stdout:        os.Stdout,
+		tick:          tickEvery,
+		maint:         maintenanceEvery,
 	}
 }
 
@@ -87,6 +92,7 @@ func defaultEnv() runEnv {
 // the sinks and the state database, and returns. Under the Windows service
 // control manager it runs as the service and also stops on its requests.
 func Run(ctx context.Context, cfg *config.Config, log *slog.Logger) error {
+	applyMemoryLimit(log)
 	if handled, err := runService(ctx, cfg, log); handled {
 		return err
 	}
@@ -144,6 +150,10 @@ type daemon struct {
 	bundle *bundleMgr
 	scans  *scanner
 	trans  *transcriptRunner
+	notes  *exclusionNotes // the hooks' exclusion notes, for OTel records
+
+	markMu   sync.Mutex
+	lastMark *outboxMark // the outbox mark last written (replay.go)
 
 	gate *killGate
 
@@ -180,6 +190,7 @@ func newDaemon(cfg *config.Config, log *slog.Logger, env runEnv) (_ *daemon, err
 		board:   newBoard(),
 		gate:    newKillGate(env.disabled, env.now),
 	}
+	d.notes = newExclusionNotes(d)
 	// Anything opened before a later step fails is closed again.
 	defer func() {
 		if err != nil {
@@ -355,6 +366,22 @@ func (d *daemon) ingest(evs ...*event.Event) {
 	d.pipe.Ingest(evs...)
 }
 
+// ingestWait is ingest for the collectors that follow files and keep their
+// place in them with a checkpoint (session logs, hook spools): a full queue
+// is no reason for them to lose records, so they wait for room instead of
+// letting the overflow be dropped. It returns how many records the
+// pipeline took: all of them, unless ctx ended or the pipeline closed
+// first.
+func (d *daemon) ingestWait(ctx context.Context, evs ...*event.Event) int {
+	if len(evs) == 0 {
+		return 0
+	}
+	if d.scans != nil {
+		d.scans.noteSessions(evs)
+	}
+	return d.pipe.IngestWait(ctx, evs...)
+}
+
 // serve runs until ctx is done, then shuts down in order.
 func (d *daemon) serve(ctx context.Context) error {
 	collectCtx, stopCollectors := context.WithCancel(ctx)
@@ -363,9 +390,14 @@ func (d *daemon) serve(ctx context.Context) error {
 	d.log.Info("hawkbell daemon started", "version", Version, "data_dir", d.cfg.DataDir,
 		"host_id_source", d.hostIDSource, "privileged", d.env.privileged, "profile", d.cfg.Privacy.Profile)
 
+	// Before any collector runs: findings a kill left in the outbox but
+	// not in the state database are written there first (replay.go).
+	d.replayOutbox(ctx)
+	d.markOutbox(ctx, true)
 	d.start(collectCtx, "tick", d.tickLoop)
 	d.start(collectCtx, "maintenance", d.maintenanceLoop)
-	d.start(collectCtx, "spool", newSpoolRunner(d).run)
+	spoolR := newSpoolRunner(d)
+	d.start(collectCtx, "spool", spoolR.run)
 	d.start(collectCtx, "transcripts", d.trans.run)
 	d.start(collectCtx, "adapters", newAdapterRunner(d).run)
 	d.start(collectCtx, "scan", d.scans.run)
@@ -405,7 +437,11 @@ func (d *daemon) serve(ctx context.Context) error {
 	var errs []error
 	if err := d.pipe.Close(); err != nil {
 		errs = append(errs, fmt.Errorf("pipeline: %w", err))
+	} else {
+		// Everything is written: the next start has nothing to replay.
+		d.markOutbox(context.Background(), false)
 	}
+	spoolR.commit()
 	d.trans.commit()
 	stopShippers()
 	shipWG.Wait()
@@ -539,6 +575,7 @@ func (d *daemon) maintenanceLoop(ctx context.Context) error {
 		}
 		d.reportEvictions()
 		d.reportTornTails()
+		d.markOutbox(ctx, true)
 		if now.Sub(lastBundle) >= bundleCheckEvery {
 			lastBundle = now
 			d.bundle.check()

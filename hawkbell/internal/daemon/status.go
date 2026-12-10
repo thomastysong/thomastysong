@@ -38,6 +38,9 @@ type Snapshot struct {
 	State      StateStatus      `json:"state"`
 	Outbox     OutboxStatus     `json:"outbox"`
 	Bundle     BundleStatus     `json:"bundle"`
+	// Transcripts is the session-log reader as the last heartbeat in the
+	// outbox describes it.
+	Transcripts TranscriptStatus `json:"transcripts"`
 
 	Problems []string `json:"problems,omitempty"`
 }
@@ -216,6 +219,7 @@ func status(cfg *config.Config, env statusEnv) (Snapshot, error) {
 	if s.Bundle.Error != "" {
 		s.problem("bundle: " + s.Bundle.Error)
 	}
+	s.Transcripts = transcriptStatus(cfg.OutboxDir(), cfg.Output.Format)
 	return s, nil
 }
 

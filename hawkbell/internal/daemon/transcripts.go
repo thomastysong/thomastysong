@@ -61,6 +61,14 @@ type transcriptRunner struct {
 	// reports each once, but the runner replaces its tailer when it primes,
 	// and the new one would report them all again.
 	announced map[string]struct{}
+	// owed: the steady tailer's position is past lines whose records the
+	// pipeline has not taken (set while a hand-off is under way, and for
+	// good when shutdown cut one short). Its checkpoints are then not
+	// written: the next start reads those lines again rather than skip them.
+	owed bool
+	// more: the last poll used up its byte budget; the next one follows at
+	// once instead of a poll interval later.
+	more bool
 }
 
 const (
@@ -74,6 +82,12 @@ const (
 	// having announced; their names come from the session logs.
 	maxUnknownAnnounced = 256
 )
+
+// transcriptPollBytes bounds what one poll reads. The tailer's own default
+// (64 MiB) is several hundred MB of records in memory at once after a long
+// downtime, far more than the pipeline's queue holds; a poll that uses up
+// this budget is followed by the next one at once. A variable for tests.
+var transcriptPollBytes int64 = 4 << 20
 
 func newTranscriptRunner(d *daemon) *transcriptRunner {
 	return &transcriptRunner{
@@ -105,6 +119,10 @@ func (r *transcriptRunner) run(ctx context.Context) error {
 	defer t.Stop()
 	for {
 		r.step(ctx)
+		if r.more && ctx.Err() == nil {
+			// Catching up: the files hold more than one poll's budget.
+			continue
+		}
 		select {
 		case <-ctx.Done():
 			return nil
@@ -116,6 +134,7 @@ func (r *transcriptRunner) run(ctx context.Context) error {
 // step is one poll: kill switch, root changes (priming), then reading.
 func (r *transcriptRunner) step(ctx context.Context) {
 	d := r.d
+	r.more = false
 	off, settling := d.gate.state()
 	if off {
 		r.off = true
@@ -165,15 +184,49 @@ func (r *transcriptRunner) step(ctx context.Context) {
 		r.t = r.newTailer(true, r.currentRoots)
 	}
 	tl := r.t
+	r.owed = true
 	r.mu.Unlock()
-	// Lines handed over by the previous poll have been processed by now
-	// (the pipeline ticks every second): commit them before reading more.
+	evs, probs, err := tl.Poll(ctx)
+	handed := r.handle(ctx, evs, probs, err)
+	r.account(tl)
+	if !handed {
+		// Shutdown cut the hand-off short: the checkpoints stay where
+		// they were, and the next start reads this poll's lines again.
+		return
+	}
+	r.more = tl.More()
+	// The checkpoints move past these lines only once what their records
+	// produced has been written (outbox, state database): written sooner,
+	// a kill in between loses the lines for good.
+	processed := d.pipe.Processed(ctx)
+	r.mu.Lock()
+	r.owed = false
+	r.mu.Unlock()
+	if !processed {
+		// Shutdown: the pipeline processes its queue when it closes, and
+		// commit writes these checkpoints after that.
+		return
+	}
 	if err := tl.Commit(); err != nil {
 		d.board.add("transcript.checkpoint_errors", 1)
 	}
-	evs, probs, err := tl.Poll(ctx)
-	r.handle(evs, probs, err)
-	r.account(tl)
+}
+
+// handOver gives the pipeline what a poll returned, waiting for room in its
+// queue instead of letting the overflow be dropped, and reports whether the
+// pipeline took all of it. Only shutdown cuts a hand-off short; what is
+// left then goes in if the queue has the room for it at once (the pipeline
+// processes its queue when it closes), and otherwise the caller must not
+// write the checkpoints of this poll.
+func (r *transcriptRunner) handOver(ctx context.Context, evs []*event.Event) bool {
+	if len(evs) == 0 {
+		return true
+	}
+	n := r.d.ingestWait(ctx, evs...)
+	if n < len(evs) {
+		n += r.d.pipe.IngestNow(evs[n:]...)
+	}
+	return n == len(evs)
 }
 
 // account moves what a tailer read since it was last asked onto the
@@ -198,10 +251,11 @@ func (r *transcriptRunner) account(tl *transcript.Tailer) {
 
 func (r *transcriptRunner) newTailer(fromStart bool, roots func() []transcript.Root) *transcript.Tailer {
 	o := transcript.TailerOptions{
-		Roots:       roots,
-		StateFile:   r.stateFile,
-		FromStart:   fromStart,
-		DeferCommit: true,
+		Roots:        roots,
+		StateFile:    r.stateFile,
+		FromStart:    fromStart,
+		DeferCommit:  true,
+		MaxPollBytes: transcriptPollBytes,
 	}
 	if r.backfill > 0 {
 		o.MaxBackfill = r.backfill
@@ -235,8 +289,12 @@ func (r *transcriptRunner) prime(ctx context.Context, fresh []transcript.Root) {
 	p := r.newTailer(false, func() []transcript.Root { return only })
 	defer p.Close()
 	evs, probs, err := p.Poll(ctx)
-	r.handle(evs, probs, err)
+	handed := r.handle(ctx, evs, probs, err)
 	r.account(p)
+	if !handed || !r.d.pipe.Processed(ctx) {
+		// Shutdown: prime again at the next start (see step).
+		return
+	}
 	if err := p.Commit(); err != nil {
 		r.d.board.add("transcript.checkpoint_errors", 1)
 		return // admit again next time rather than read the files from the start
@@ -294,12 +352,11 @@ func (r *transcriptRunner) reset() {
 	_ = os.Remove(r.rootsFile)
 }
 
-// handle ingests what a poll returned and accounts for its problems.
-func (r *transcriptRunner) handle(evs []*event.Event, probs []transcript.Problem, err error) {
+// handle hands what a poll returned to the pipeline (handOver) and accounts
+// for its problems. It reports whether the pipeline took every record.
+func (r *transcriptRunner) handle(ctx context.Context, evs []*event.Event, probs []transcript.Problem, err error) bool {
 	d := r.d
-	if len(evs) > 0 {
-		d.ingest(evs...)
-	}
+	handed := r.handOver(ctx, evs)
 	drift := false
 	errs := uint64(0)
 	for _, p := range probs {
@@ -345,6 +402,7 @@ func (r *transcriptRunner) handle(evs []*event.Event, probs []transcript.Problem
 			s.Status, s.Reason = "degraded", "checkpoint"
 		}
 	})
+	return handed
 }
 
 // announce reports whether an unknown record type, identified by the note
@@ -363,11 +421,14 @@ func (r *transcriptRunner) announce(detail string) bool {
 
 // commit writes the checkpoints at shutdown, after the pipeline has
 // processed everything, and lets go of an archive the tailer was reading.
+// Checkpoints past lines the pipeline never took are not written (owed).
 func (r *transcriptRunner) commit() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.t != nil {
-		_ = r.t.Commit()
+		if !r.owed {
+			_ = r.t.Commit()
+		}
 		r.t.Close()
 	}
 }

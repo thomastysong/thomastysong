@@ -162,6 +162,8 @@ type Tailer struct {
 	// arch is the compressed archive whose reading a poll's byte budget
 	// cut short; the next poll continues it (archive).
 	arch *archiveRun
+	// spent: the last poll used up its byte budget (More).
+	spent bool
 }
 
 // NewTailer returns a Tailer. Nothing is read until the first Poll, which
@@ -269,12 +271,24 @@ func (t *Tailer) Poll(ctx context.Context) (evs []*event.Event, probs []Problem,
 	}
 
 	evs, probs = p.evs, p.probs
+	t.spent = p.budget <= 0
 	if t.dirty && !t.o.DeferCommit {
 		if serr := t.save(); serr != nil {
 			return evs, probs, fmt.Errorf("transcript: saving checkpoints: %w", serr)
 		}
 	}
 	return evs, probs, ctx.Err()
+}
+
+// More reports whether the last Poll used up MaxPollBytes, so that there
+// may be more to read right now: a caller that is catching up polls again
+// at once instead of waiting for its next interval. It is true only after
+// a poll that read at least MaxPollBytes, so polling while it is true
+// always makes progress.
+func (t *Tailer) More() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.spent
 }
 
 // Close releases what the Tailer holds between polls: the file and decoder

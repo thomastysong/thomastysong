@@ -172,3 +172,35 @@ func hourPrefix(stream string, bucket time.Time) string {
 func sortSegments(segs []segment) {
 	sort.Slice(segs, func(i, j int) bool { return segmentLess(segs[i], segs[j]) })
 }
+
+// StreamSegments returns the names of a stream's segments in dir, oldest
+// first. Names only: nothing is opened or followed.
+func StreamSegments(dir, stream string) ([]string, error) {
+	if !validStream(stream) {
+		return nil, fmt.Errorf("sink: invalid stream %q", stream)
+	}
+	segs, err := listSegments(dir, stream+"-")
+	out := make([]string, 0, len(segs))
+	sortSegments(segs)
+	for _, s := range segs {
+		if s.stream == stream {
+			out = append(out, s.name)
+		}
+	}
+	return out, err
+}
+
+// SegmentBefore reports whether segment name a was started before b (by
+// hour, then number). A name that is not a segment's is never before
+// anything.
+func SegmentBefore(a, b string) bool {
+	sa, ok := parseSegment(a)
+	if !ok {
+		return false
+	}
+	sb, ok := parseSegment(b)
+	if !ok {
+		return false
+	}
+	return segmentLess(sa, sb)
+}

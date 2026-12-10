@@ -457,7 +457,7 @@ func TestTranscriptProblemAccounting(t *testing.T) {
 		probs = append(probs, transcript.Problem{Kind: transcript.ProblemUnknownRecord, Path: "/h/x.jsonl",
 			Detail: "record type \"t" + strings.Repeat("x", i%7) + string(rune('a'+i%26)) + "-" + time.Duration(i).String() + "\" is not known"})
 	}
-	r.handle(nil, probs, nil)
+	r.handle(context.Background(), nil, probs, nil)
 	if got := d.board.get("transcript.unknown_record"); got != maxUnknownAnnounced {
 		t.Errorf("transcript.unknown_record = %d, want the bound %d", got, maxUnknownAnnounced)
 	}
@@ -468,7 +468,7 @@ func TestTranscriptProblemAccounting(t *testing.T) {
 		t.Errorf("surface = %+v", s)
 	}
 
-	r.handle(nil, []transcript.Problem{
+	r.handle(context.Background(), nil, []transcript.Problem{
 		{Kind: transcript.ProblemArchiveAbandoned, Path: "/h/rollout-x.jsonl.zst", Detail: "archive expands to more than 1 bytes"},
 		{Kind: transcript.ProblemTruncated, Path: "/h/y.jsonl"},
 		{Kind: "something_new", Path: "/h/z.jsonl"},

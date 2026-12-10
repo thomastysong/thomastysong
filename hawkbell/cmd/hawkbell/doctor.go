@@ -180,6 +180,7 @@ func (a *app) doctor(cf cfgFlags, asUser, fbConfig, home string) *doctorReport {
 	a.doctorRules(r, cfg)
 	a.doctorBundle(r, cfg)
 	a.doctorHeartbeat(r, cfg)
+	a.doctorTranscripts(r, snap, snapErr)
 	a.doctorOutbox(r, cfg, asUser)
 	a.doctorFluentBit(r, cfg, fbConfig)
 	a.doctorDaemon(r, snap, snapErr)
@@ -420,20 +421,26 @@ func (a *app) doctorHooks(r *doctorReport, cfg *config.Config, home string) {
 		return
 	}
 	var states []hookState
+	// Whether a registration suits the agent depends on the release that
+	// is installed (hookinstall.Options.Installed); the privileged path
+	// looks it up in allHookStates, the other two in the one home they
+	// audit.
 	switch {
 	case home != "":
 		var st []hookinstall.State
-		st, err = hookinstall.Status(cat, hookinstall.Options{Home: home})
+		installed := hookReleases(a.ctx, cat, nil, "", home)
+		st, err = hookinstall.Status(cat, hookinstall.Options{Home: home, Installed: installed})
 		states = toHookStates(st, filepath.Base(home), home)
-		states = append(states, systemHookStates(cat, nil, "")...)
+		states = append(states, systemHookStatesWith(cat, nil, "", installed)...)
 	case r.Privileged:
 		states, err = allHookStates(cat, nil, "")
 	default:
 		var st []hookinstall.State
 		h := a.homeDir()
-		st, err = hookinstall.Status(cat, hookinstall.Options{Home: h, Env: a.relocationEnv(cat)})
+		installed := hookReleases(a.ctx, cat, nil, "", h)
+		st, err = hookinstall.Status(cat, hookinstall.Options{Home: h, Env: a.relocationEnv(cat), Installed: installed})
 		states = toHookStates(st, currentUser().Name, h)
-		states = append(states, systemHookStates(cat, nil, "")...)
+		states = append(states, systemHookStatesWith(cat, nil, "", installed)...)
 	}
 	r.Hooks = states
 	if states == nil && err != nil {
@@ -581,6 +588,54 @@ func (a *app) doctorHeartbeat(r *doctorReport, cfg *config.Config) {
 	default:
 		r.add("heartbeat", "ok", fmt.Sprintf("last heartbeat %s ago (%s, sensor %s)", age.Round(time.Second), hb.Mode, hb.Version), "")
 	}
+}
+
+// doctorTranscripts reports the session-log reader as the daemon's last
+// heartbeat describes it: record types its parsers do not know (a new
+// release of an agent changed its log), compressed logs it did not read to
+// the end, and per format what it read.
+func (a *app) doctorTranscripts(r *doctorReport, snap daemon.Snapshot, snapErr error) {
+	if snapErr != nil {
+		r.add("transcripts", "skip", "session-log reader not checked", "daemon status unavailable")
+		return
+	}
+	ts := snap.Transcripts
+	if !ts.Found {
+		detail := "the daemon has not written a heartbeat to the outbox yet"
+		if ts.Error != "" {
+			detail = ts.Error
+		}
+		r.add("transcripts", "skip", "session-log reader not checked: no daemon heartbeat read", detail)
+		return
+	}
+	at := "heartbeat of " + ts.Heartbeat.Format(time.RFC3339)
+	if ts.Status == "disabled" {
+		r.add("transcripts", "ok", "session logs are not read ("+firstNonEmpty(ts.Reason, "disabled")+")", at)
+		return
+	}
+	var warns []string
+	if ts.UnknownRecord > 0 {
+		warns = append(warns, fmt.Sprintf("%d record type(s) the parsers do not know (transcript.unknown_record; the types are named in the daemon log)", ts.UnknownRecord))
+	}
+	if ts.ArchiveAbandoned > 0 {
+		warns = append(warns, fmt.Sprintf("%d compressed session log(s) not read to the end (transcript.archive_abandoned)", ts.ArchiveAbandoned))
+	}
+	if ts.SchemaDrift {
+		warns = append(warns, "schema_drift: a session log no longer has the shape its parser expects")
+	}
+	if ts.Status != "" && ts.Status != "ok" {
+		warns = append(warns, "surface "+ts.Status+" ("+firstNonEmpty(ts.Reason, "no reason given")+")")
+	}
+	details := []string{at}
+	for _, f := range sortedKeys(ts.Formats) {
+		c := ts.Formats[f]
+		details = append(details, fmt.Sprintf("%s: %d lines, %d unknown records, %d malformed, %d oversize", f, c.Lines, c.Unknown, c.Malformed, c.Oversize))
+	}
+	if len(warns) > 0 {
+		r.add("transcripts", "warn", "session-log reader: "+strings.Join(warns, "; "), strings.Join(details, "\n"))
+		return
+	}
+	r.add("transcripts", "ok", fmt.Sprintf("session-log reader: no unknown record types, %d error(s) since the daemon started", ts.Errors), strings.Join(details, "\n"))
 }
 
 func (a *app) doctorOutbox(r *doctorReport, cfg *config.Config, asUser string) {

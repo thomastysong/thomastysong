@@ -19,7 +19,9 @@ func buildPsAliases() {
 		"sasv": "start-service", "ipmo": "import-module", "rni": "rename-item", "rcjb": "receive-job",
 		"foreach": "foreach-object", "%": "foreach-object", "where": "where-object", "?": "where-object",
 		"sv": "set-variable", "write": "write-output", "tee": "tee-object",
-		"sl": "set-location",
+		"sl":  "set-location",
+		"clc": "clear-content", "ipcsv": "import-csv", "epcsv": "export-csv", "nv": "new-variable",
+		"nsn": "new-pssession", "etsn": "enter-pssession",
 		// mkdir and its alias md are a function around New-Item
 		// -ItemType Directory.
 		"md": "new-item", "mkdir": "new-item",
@@ -112,8 +114,9 @@ var psSwitches = []struct {
 	{"raw", 2}, {"hidden", 2}, {"skipcertificatecheck", 4}, {"allowunencryptedauthentication", 6}, {"confirm", 3},
 	{"disablekeepalive", 4}, {"usedefaultcredentials", 4}, {"file", 4}, {"directory", 3}, {"asynchronous", 3},
 	{"loaduserprofile", 4}, {"usenewenvironment", 4}, {"all", 3}, {"online", 3}, {"norestart", 4}, {"quiet", 2},
-	{"simplematch", 3}, {"casesensitive", 2}, {"list", 4}, {"notmatch", 4}, {"allmatches", 4}, {"dynamic", 3},
+	{"simplematch", 2}, {"casesensitive", 2}, {"list", 4}, {"notmatch", 4}, {"allmatches", 4}, {"dynamic", 3},
 	{"runelevated", 4}, {"readonly", 3}, {"system", 3}, {"asplaintext", 3}, {"keepalive", 5}, {"resume", 3},
+	{"asbytestream", 3}, {"update", 2}, {"container", 4}, {"noemphasis", 3},
 }
 
 func psIsSwitch(name string) bool {
@@ -127,13 +130,31 @@ func psIsSwitch(name string) bool {
 
 func psParse(args []arg) psArgs {
 	var p psArgs
+	last := 0 // where a further array element goes: 1 the last named value, 2 the last positional
 	for i := 0; i < len(args); i++ {
+		if args[i].cont() && last != 0 {
+			var v *arg
+			if last == 1 {
+				v = &p.named[len(p.named)-1].val
+			} else {
+				v = &p.pos[len(p.pos)-1]
+			}
+			if len(v.more()) == 0 {
+				// v is a copy of a word of args: give it its own argExt
+				// before the list grows in it.
+				v.ext()
+			}
+			v.x.more = append(v.x.more, args[i])
+			continue
+		}
+		last = 0
 		s := args[i].s
 		if len(s) >= 2 && s[0] == '-' && !args[i].quoted && (s[1] >= 'a' && s[1] <= 'z' || s[1] >= 'A' && s[1] <= 'Z') {
 			// The colon is looked up before lower-casing: an offset in the
 			// lower-cased name is not one in s.
 			if j := strings.IndexByte(s, ':'); j > 1 {
 				p.named = append(p.named, psParam{name: strings.ToLower(s[1:j]), val: arg{s: s[j+1:], dyn: args[i].dyn, t: args[i].t}, has: true})
+				last = 1
 				continue
 			}
 			name := strings.ToLower(s[1:])
@@ -142,12 +163,56 @@ func psParse(args []arg) psArgs {
 				continue
 			}
 			p.named = append(p.named, psParam{name: name, val: args[i+1], has: true})
+			last = 1
 			i++
 			continue
 		}
 		p.pos = append(p.pos, args[i])
+		last = 2
 	}
 	return p
+}
+
+// psLiteralOperand reports that args[i] is the value of -LiteralPath (or
+// its aliases -LP and -PSPath), or a further element of that value, or the
+// parameter word itself in the -LiteralPath:value form.
+func psLiteralOperand(args []arg, i int) bool {
+	lit := func(w arg) (bool, bool) {
+		if w.quoted || len(w.s) < 2 || w.s[0] != '-' {
+			return false, false
+		}
+		name, inline := w.s[1:], false
+		if j := strings.IndexByte(name, ':'); j > 0 {
+			name, inline = name[:j], true
+		}
+		name = strings.ToLower(name)
+		return name == "lp" || name == "pspath" || psPrefix(name, "literalpath", 1), inline
+	}
+	k := i
+	for k > 0 && args[k].cont() {
+		k--
+	}
+	if ok, inline := lit(args[k]); ok && inline {
+		return true
+	}
+	if k == 0 {
+		return false
+	}
+	ok, inline := lit(args[k-1])
+	return ok && !inline
+}
+
+// elems returns every element of an argument: the value itself and, for a
+// PowerShell array (a,b), the further elements.
+func elems(v arg) []arg {
+	more := v.more()
+	if len(more) == 0 {
+		return []arg{v}
+	}
+	out := make([]arg, 0, 1+len(more))
+	v.x = nil
+	out = append(out, v)
+	return append(out, more...)
 }
 
 // get returns the value of the parameter whose name abbreviates full.
@@ -349,8 +414,10 @@ func psStartProcess(a *analyzer, c *simple, in flow, out *flow) {
 	if al, ok := p.get("argumentlist", 1); ok {
 		// One string holding the whole argument line, or a list the lexer
 		// already split on commas.
-		for _, f := range strings.Fields(al.s) {
-			args = append(args, arg{s: f, dyn: al.dyn, t: al.t})
+		for _, e := range elems(al) {
+			for _, f := range strings.Fields(e.s) {
+				args = append(args, arg{s: f, dyn: e.dyn, t: e.t})
+			}
 		}
 	}
 	// Remaining positionals are further argument-list elements.
@@ -392,20 +459,40 @@ func psGetContent(a *analyzer, c *simple, in flow, out *flow) {
 		}
 		idx = 1
 	}
-	if f, ok := p.getOrPos("path", 1, idx); ok {
-		a.read(f.s)
-		if t, ok := a.droppedTaint(f.s); ok {
-			out.t |= t
+	if fs, ok := p.getOrPos("path", 1, idx); ok {
+		for _, f := range elems(fs) {
+			a.read(f.s)
+			if t, ok := a.droppedTaint(f.s); ok {
+				out.t |= t
+			}
 		}
 	}
-	if f, ok := p.get("literalpath", 1); ok {
-		a.read(f.s)
+	if fs, ok := p.get("literalpath", 1); ok {
+		for _, f := range elems(fs) {
+			a.read(f.s)
+		}
+	}
+	if fs, ok := p.get("lp", 2); ok { // alias of -LiteralPath
+		for _, f := range elems(fs) {
+			a.read(f.s)
+		}
 	}
 }
 
 func psSetContent(a *analyzer, c *simple, in flow, out *flow) {
-	p := psParse(c.rest())
+	rest := c.rest()
 	name := psCanonical(c.name)
+	if name == "tee-object" {
+		// Tee-Object has one parameter that starts with "a": -a is -Append.
+		for i := range rest {
+			if strings.EqualFold(rest[i].s, "-a") && !rest[i].quoted {
+				rest = append(append([]arg{}, rest[:i]...), rest[i+1:]...)
+				rest = append(rest, arg{s: "-Append"})
+				break
+			}
+		}
+	}
+	p := psParse(rest)
 	f, ok := p.getOrPos("filepath", 1, 0)
 	if v, ok2 := p.get("path", 1); ok2 {
 		f, ok = v, true
@@ -422,6 +509,14 @@ func psSetContent(a *analyzer, c *simple, in flow, out *flow) {
 	} else if st, _, has := c.input(a, in); has && st != nil {
 		text = *st
 	}
+	// A list of paths (a,b): the further elements are written the same way.
+	more := f.more()
+	f.x = nil
+	defer func() {
+		for _, e := range more {
+			a.useText(e.s, mWrite, text)
+		}
+	}()
 	if strings.HasPrefix(winKey(f.s), "hk") && strings.Contains(f.s, "\\") {
 		a.regFacts(f.s, "", text, true, c.depth)
 		return
@@ -707,10 +802,12 @@ func psDNS(a *analyzer, c *simple, in flow, out *flow) {
 
 func psArchive(a *analyzer, c *simple, in flow, out *flow) {
 	p := psParse(c.rest())
-	if src, ok := p.getOrPos("path", 1, 0); ok {
-		a.read(src.s)
-		if psCanonical(c.name) == "expand-archive" {
-			a.ranArchive(src.s)
+	if srcs, ok := p.getOrPos("path", 1, 0); ok {
+		for _, src := range elems(srcs) {
+			a.read(src.s)
+			if psCanonical(c.name) == "expand-archive" {
+				a.ranArchive(src.s)
+			}
 		}
 	}
 	if dst, ok := p.getOrPos("destinationpath", 1, 1); ok {
@@ -810,4 +907,18 @@ func psInstallModule(a *analyzer, c *simple, in flow, out *flow) {
 	if v, ok := p.get("source", 2); ok && strings.Contains(v.s, "://") {
 		a.url(v.s)
 	}
+}
+
+// psCommonValueParam reports a common parameter that takes a value (every
+// cmdlet accepts them): the action preferences, the capture variables and
+// OutBuffer, with their aliases.
+func psCommonValueParam(name string) bool {
+	switch name {
+	case "ea", "wa", "infa", "proga", "ev", "wv", "iv", "ov", "ob", "pv":
+		return true
+	}
+	return psPrefix(name, "erroraction", 6) || psPrefix(name, "warningaction", 8) || psPrefix(name, "informationaction", 12) ||
+		psPrefix(name, "progressaction", 2) || psPrefix(name, "errorvariable", 6) || psPrefix(name, "warningvariable", 8) ||
+		psPrefix(name, "informationvariable", 12) || psPrefix(name, "outvariable", 4) || psPrefix(name, "outbuffer", 4) ||
+		psPrefix(name, "pipelinevariable", 2)
 }

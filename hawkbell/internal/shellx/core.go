@@ -83,6 +83,40 @@ type arg struct {
 	guard  bool  // contains ${VAR:?}: expansion aborts when unset, so "$VAR/" is safe
 	proc   bool  // is a process substitution <(...)
 	quoted bool  // contained quoting
+	// x is what few PowerShell words carry. It sits behind a pointer so
+	// that the word, of which a command line has thousands, stays small.
+	x *argExt
+}
+
+// argExt marks a PowerShell word that is a further element of the previous
+// argument's array (a,b), holds the elements psParse folds into the first
+// one, and marks a command word that is a variable with no & or . before
+// it (not valid PowerShell).
+type argExt struct {
+	cont bool
+	bare bool
+	more []arg
+}
+
+func (w arg) cont() bool { return w.x != nil && w.x.cont }
+func (w arg) bare() bool { return w.x != nil && w.x.bare }
+
+func (w arg) more() []arg {
+	if w.x == nil {
+		return nil
+	}
+	return w.x.more
+}
+
+// ext returns w's argExt for writing. It is a new copy: a copy of w
+// shares the old one, and the change must not reach it.
+func (w *arg) ext() *argExt {
+	e := &argExt{}
+	if w.x != nil {
+		*e = *w.x
+	}
+	w.x = e
+	return e
 }
 
 // value is a tracked variable.
@@ -395,6 +429,11 @@ func (a *analyzer) wordFlags(p string) (glob, literal bool) {
 	for pass := 0; pass < 2; pass++ {
 		for i := range c.args {
 			if w := &c.args[i]; match(w) {
+				if c.dialect == PowerShell && psLiteralOperand(c.args, i) {
+					// -LiteralPath never expands a wildcard: file[1].txt
+					// is that name.
+					return false, !w.dyn
+				}
 				return w.glob || c.dialect == PowerShell, !w.dyn
 			}
 		}

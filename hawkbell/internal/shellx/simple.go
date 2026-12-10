@@ -134,8 +134,10 @@ func (a *analyzer) runSimple(c *simple, in flow) flow {
 	// A command name taken from a variable is ordinary scripting when the
 	// variable holds a path ("OSQ=/opt/osquery/bin/osqueryd; $OSQ -S").
 	// It hides the tool when the value is unknown, assembled, or a bare
-	// tool name ("x=curl; $x http://... | sh").
-	if head.dyn || (head.exp && (head.concat || !strings.ContainsAny(head.s, "/\\"))) {
+	// tool name ("x=curl; $x http://... | sh"). A PowerShell variable path
+	// with no & or . before it is no PowerShell at all, most likely a
+	// POSIX line in the wrong dialect, so it is judged as one.
+	if head.dyn && (head.bare() || !winVarDirProgram(c.dialect, head.s)) || (head.exp && (head.concat || !strings.ContainsAny(head.s, "/\\"))) {
 		a.obf("var_indirection")
 	}
 	if head.concat {
@@ -422,4 +424,42 @@ func (a *analyzer) assignFacts(name string, v arg) {
 			a.evasion("history_clear")
 		}
 	}
+}
+
+// winVarDirProgram reports a cmd.exe or PowerShell command word that is a
+// program path under the directory one variable names, written out to a
+// static program name: "%ProgramFiles%\MSBuild\Current\Bin\MSBuild.exe",
+// "$PSScriptRoot\tools\nuget.exe". The tool that runs is named in full;
+// only its directory comes from the environment, so nothing is hidden.
+// A variable glued to more text, a second variable or a substring
+// modifier still hides the name.
+func winVarDirProgram(d Dialect, s string) bool {
+	if d != Cmd && d != PowerShell {
+		return false
+	}
+	sep := strings.IndexAny(s, `\/`)
+	if sep < 2 || strings.LastIndexAny(s, `\/`) == len(s)-1 || strings.ContainsAny(s[sep:], "%!$`") {
+		return false
+	}
+	v := s[:sep]
+	switch {
+	case d == Cmd && len(v) > 2 && v[0] == '%' && v[len(v)-1] == '%':
+		v = v[1 : len(v)-1]
+	case d == PowerShell && v[0] == '$':
+		v = v[1:]
+		if len(v) > 4 && strings.EqualFold(v[:4], "env:") {
+			v = v[4:]
+		}
+	default:
+		return false
+	}
+	if v == "" {
+		return false
+	}
+	for i := 0; i < len(v); i++ {
+		if !isIdentByte(v[i]) {
+			return false
+		}
+	}
+	return true
 }

@@ -754,7 +754,7 @@ func (a *analyzer) cmdLaunch(c *simple, d *interpDef, in flow) {
 		if l == "/c" || l == "/k" || l == "/r" || l == "-c" {
 			rest := args[i+1:]
 			if len(rest) > 0 {
-				a.runCode(c, d, joinArgs(rest), anyTaint(rest), anyDyn(rest), in)
+				a.runCode(c, d, cmdTail(rest), anyTaint(rest), anyDyn(rest), in)
 			}
 			return
 		}
@@ -772,6 +772,29 @@ func (a *analyzer) cmdLaunch(c *simple, d *interpDef, in flow) {
 	if in.piped || c.stdin != nil {
 		a.stdinCode(c, d, in)
 	}
+}
+
+// cmdTail rebuilds the command line after cmd /c. The outer lexer removed
+// the quotes, so a quoted word with a space is quoted again (cmd would split
+// it otherwise). A single word is the whole command line and stays as it is.
+func cmdTail(rest []arg) string {
+	if len(rest) < 2 {
+		return joinArgs(rest)
+	}
+	var b strings.Builder
+	for i, r := range rest {
+		if i > 0 {
+			b.WriteByte(' ')
+		}
+		if r.quoted && strings.ContainsAny(r.s, " \t") && !strings.Contains(r.s, `"`) {
+			b.WriteByte('"')
+			b.WriteString(r.s)
+			b.WriteByte('"')
+		} else {
+			b.WriteString(r.s)
+		}
+	}
+	return b.String()
 }
 
 func registerInterp() {

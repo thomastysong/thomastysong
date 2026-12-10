@@ -8,7 +8,6 @@ import (
 	"github.com/thomastysong/thomastysong/hawkbell/internal/classify"
 	"github.com/thomastysong/thomastysong/hawkbell/internal/event"
 	"github.com/thomastysong/thomastysong/hawkbell/internal/shellx"
-	"github.com/thomastysong/thomastysong/hawkbell/internal/toolmap"
 )
 
 // maxProcArgs bounds the argv rendered back into a command line for
@@ -18,16 +17,19 @@ const maxProcArgs = 4096
 // commandText returns the command line a shell-family event runs: the
 // target command of any tool that carries one, or the argv of an observed
 // child process, and whether that argv was cut to its first and last
-// maxProcArgs/2 entries.
-func commandText(e *event.Event) (string, bool) {
+// maxProcArgs/2 entries. For an argv it also returns the dialect the
+// rendered line is written in: the argv names its shell, so nothing about
+// it has to be guessed from the text.
+func commandText(e *event.Event) (string, bool, shellx.Dialect) {
 	if e.Target != nil && e.Target.Command != "" {
-		return e.Target.Command, false
+		return e.Target.Command, false, ""
 	}
 	if e.Type == event.TypeProcessExec && e.Process != nil && len(e.Process.Args) > 0 {
 		args, cut := headTailCut(e.Process.Args, maxProcArgs)
-		return toolmap.CommandFromArgv(args), cut
+		cmd, d := shellx.ArgvCommand(args)
+		return cmd, cut, d
 	}
-	return "", false
+	return "", false, ""
 }
 
 func (c *computer) dialectHint() shellx.Dialect {
@@ -37,7 +39,7 @@ func (c *computer) dialectHint() shellx.Dialect {
 			return shellx.PowerShell
 		}
 	}
-	return ""
+	return c.argvDialect
 }
 
 // analyze runs shellx behind its own recover: shellx guards itself, and
@@ -129,10 +131,11 @@ func mergeFacts(a, b *shellx.Facts) *shellx.Facts {
 }
 
 func (c *computer) shell() {
-	raw, argvCut := commandText(c.e)
+	raw, argvCut, d := commandText(c.e)
 	if raw == "" {
 		return
 	}
+	c.argvDialect = d
 	fx := c.analyzeBounded(raw)
 	if fx == nil {
 		return

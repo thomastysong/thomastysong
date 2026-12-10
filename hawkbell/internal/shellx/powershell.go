@@ -26,6 +26,17 @@ type psLexer struct {
 	depth  int
 	b      *pipeBuilder
 	call   bool // the next word is a command after the & or . operator
+	comma  bool // the next word is a further element of the previous argument (a, b)
+	// What word() saw in the word it read last: its text as written, that
+	// it starts with a variable, and that a path ($P/lib/x, $B\x.exe) is
+	// glued to that variable.
+	raw     string
+	varWord bool
+	varPath bool
+	// varCmd is a statement read as an expression because it opens with
+	// the variable varHead; its next word settles whether it is one.
+	varHead arg
+	varCmd  *lexCmd
 }
 
 func (a *analyzer) powershell(src, origin string, depth int, in flow) flow {
@@ -35,6 +46,7 @@ func (a *analyzer) powershell(src, origin string, depth int, in flow) flow {
 		a.f.Truncated = true
 		return noFlow()
 	}
+	src = psQuoteFold(crlfToLF(src))
 	lx := &psLexer{a: a, s: src, origin: origin, depth: depth, b: newPipeBuilder()}
 	lx.lex()
 	return a.runPipes(lx.b.finish(), origin, depth, PowerShell, in)
@@ -61,8 +73,16 @@ func (lx *psLexer) lex() {
 			lx.i++
 		case c == '`' && lx.peek(1) == '\n':
 			lx.i += 2
+		case c == ',' && len(lx.b.cur.words) > 0 && !lx.b.cur.expr:
+			// The array operator between two elements of one argument.
+			lx.i++
+			lx.comma = true
+		case c == '\n' && lx.comma:
+			// A line may end after the comma.
+			lx.i++
 		case c == '\n' || c == ';':
 			lx.i++
+			lx.comma = false
 			lx.b.endPipe()
 		case c == '#':
 			for lx.i < len(s) && s[lx.i] != '\n' {
@@ -94,10 +114,10 @@ func (lx *psLexer) lex() {
 			lx.call = true
 		case c == ')' || c == '}':
 			lx.i++
-		case c == '>' || (c == '2' || c == '*' || c >= '3' && c <= '6') && lx.peek(1) == '>':
+		case c == '>' || (c == '*' || c >= '1' && c <= '6') && lx.peek(1) == '>':
 			lx.redirect()
 		default:
-			if lx.b.cur.empty() && !lx.call && lx.assignment() {
+			if lx.b.cur.empty() && !lx.call && (lx.assignment() || lx.keyword()) {
 				continue
 			}
 			w, expr := lx.word()
@@ -108,17 +128,58 @@ func (lx *psLexer) lex() {
 
 func (lx *psLexer) addWord(w arg, expr bool) {
 	cur := lx.b.cur
+	if len(cur.words) == 0 && !cur.expr && !lx.call && lx.varWord && lx.varPath {
+		// "$P/lib/tool" or "$B\x.exe" opening a statement is no
+		// PowerShell expression (the parser rejects it). A POSIX line read
+		// in this dialect runs the program under that directory, so the
+		// word stays a command.
+		expr = false
+		w.ext().bare = true
+	}
+	if len(cur.words) == 0 && !cur.expr && !w.quoted {
+		switch {
+		case lx.call && w.s == "{...}":
+			// & { ... } and . { ... } run a literal block; its body has
+			// been analysed, so nothing is hidden behind the call.
+			lx.call = false
+			expr = true
+		case !lx.call && (psNumberish(w.s) || strings.HasPrefix(w.s, "-") || w.s == "!"):
+			// A number or a unary operator (-not, -join, !) opens an
+			// expression; a command name cannot start this way.
+			expr = true
+		}
+	}
 	if len(cur.words) == 0 && !lx.call && expr {
 		// An expression statement: (…).Method(…), [Type]::Call(…), $x.Method(…).
 		cur.expr = true
 		cur.exprT |= w.t
+		if lx.varWord {
+			lx.varHead, lx.varCmd = w, cur
+		}
 		return
 	}
 	if cur.expr {
-		cur.exprT |= w.t
-		return
+		held := lx.varCmd == cur
+		lx.varCmd = nil
+		if !held || psContinuesExpr(lx.raw) {
+			cur.exprT |= w.t
+			return
+		}
+		// "$x foo", "$x 'a'" or "$B -lc ..." is no PowerShell expression
+		// either: only an operator may follow the variable. A POSIX line
+		// read in this dialect runs the program the variable names, so
+		// the variable is the command word.
+		lx.varHead.ext().bare = true
+		cur.expr, cur.exprT = false, 0
+		cur.words = append(cur.words, lx.varHead)
 	}
 	lx.call = false
+	if lx.comma {
+		if len(cur.words) > 1 {
+			w.ext().cont = true
+		}
+		lx.comma = false
+	}
 	cur.words = append(cur.words, w)
 	if len(cur.words) > 8*maxList {
 		lx.a.f.Truncated = true
@@ -156,10 +217,10 @@ func (lx *psLexer) redirect() {
 	t, _ := lx.word()
 	switch fd {
 	case '1', '*':
-	case '2':
-		op = "2" + op
 	default:
-		return
+		// Streams 2 to 6 (error, warning, verbose, debug, information):
+		// the file is written, the command's output is not captured.
+		op = "2" + op
 	}
 	lx.b.cur.redirs = append(lx.b.cur.redirs, lexRedir{op: op, target: t})
 }
@@ -292,6 +353,7 @@ func (lx *psLexer) word() (arg, bool) {
 	start := lx.i
 	expr := false
 	exprText := ""
+	varEnd := -1
 	for lx.i < len(s) {
 		c := s[lx.i]
 		if psSpace(c) || c == '\n' || c == ';' || c == '|' || c == ')' || c == '}' {
@@ -303,12 +365,24 @@ func (lx *psLexer) word() (arg, bool) {
 		if c == '>' && b.Len() == 0 {
 			break
 		}
+		if c == ',' && lx.i > start && len(lx.b.cur.words) > 0 && !lx.b.cur.expr {
+			// "a,b" in argument position: the element ends; lex() takes
+			// the comma.
+			break
+		}
 		if b.Len() > maxWord {
 			lx.a.f.Truncated = true
 			lx.i++
 			continue
 		}
 		atStart := lx.i == start
+		if atStart && c == 0xe2 && psDash(s[lx.i:]) {
+			// An en dash, em dash or horizontal bar opens a parameter
+			// exactly as "-" does.
+			b.WriteByte('-')
+			lx.i += 3
+			continue
+		}
 		if c == '(' && !atStart && !expr {
 			// In argument mode "iex(...)" is the word iex followed by a new
 			// expression argument.
@@ -317,7 +391,7 @@ func (lx *psLexer) word() (arg, bool) {
 		if c == '(' && !atStart && expr {
 			// Method-call arguments: .DownloadString('u'). They are values,
 			// not statements; psExprFacts reads them below.
-			end := matchClose(s, lx.i, '(', ')')
+			end := psMatchClose(s, lx.i, '(', ')')
 			if end < 0 {
 				end = len(s)
 			}
@@ -326,7 +400,7 @@ func (lx *psLexer) word() (arg, bool) {
 			w.dyn = true
 			continue
 		}
-		if atStart && (c == '\'' || c == '"') {
+		if atStart && (c == '\'' || c == '"' || psHereStart(s[lx.i:])) {
 			// A string literal opening a statement is an expression; only
 			// & or . make it a command.
 			expr = true
@@ -340,7 +414,7 @@ func (lx *psLexer) word() (arg, bool) {
 		case c == '"':
 			w.quoted = true
 			lx.double(&b, &w)
-		case c == '@' && (lx.peek(1) == '\'' || lx.peek(1) == '"') && (lx.peek(2) == '\n' || lx.peek(2) == '\r'):
+		case psHereStart(s[lx.i:]):
 			w.quoted = true
 			lx.hereString(&b, &w)
 		case c == '@' && lx.peek(1) == '(' || c == '$' && lx.peek(1) == '(' || c == '(':
@@ -348,12 +422,14 @@ func (lx *psLexer) word() (arg, bool) {
 			if c != '(' {
 				open++
 			}
-			end := matchClose(s, open, '(', ')')
+			end := psMatchClose(s, open, '(', ')')
+			closed := 1
 			if end < 0 {
-				end = len(s)
+				// Unbalanced: everything to the end of the text is inside.
+				end, closed = len(s), 0
 				lx.a.f.ParseOK = false
 			}
-			inner := s[open+1 : max(open+1, end-1)]
+			inner := s[open+1 : max(open+1, end-closed)]
 			lx.i = end
 			if val, t, ok := psStaticValue(lx.a, inner, lx.depth); ok {
 				b.WriteString(val)
@@ -368,20 +444,48 @@ func (lx *psLexer) word() (arg, bool) {
 				expr = true
 			}
 			exprText += inner
-		case c == '{':
-			end := matchClose(s, lx.i, '{', '}')
+		case c == '@' && lx.peek(1) == '{':
+			// A hashtable literal: keys are names, values are statements.
+			end := psMatchClose(s, lx.i+1, '{', '}')
+			closed := 1
 			if end < 0 {
-				end = len(s)
+				end, closed = len(s), 0
 				lx.a.f.ParseOK = false
 			}
-			inner := s[lx.i+1 : max(lx.i+1, end-1)]
+			inner := s[lx.i+2 : max(lx.i+2, end-closed)]
+			lx.i = end
+			for _, line := range strings.Split(inner, "\n") {
+				for _, entry := range splitTopLevel(line, ';') {
+					if eq := psTopIndex(entry, '='); eq >= 0 {
+						fl := lx.a.sub(entry[eq+1:], PowerShell, OriginSubstitution, lx.depth+1, noFlow())
+						w.t |= fl.t
+					}
+				}
+			}
+			w.dyn, w.exp = true, true
+			b.WriteString("@{...}")
+			if atStart {
+				expr = true
+			}
+		case c == '{':
+			end := psMatchClose(s, lx.i, '{', '}')
+			closed := 1
+			if end < 0 {
+				end, closed = len(s), 0
+				lx.a.f.ParseOK = false
+			}
+			inner := s[lx.i+1 : max(lx.i+1, end-closed)]
 			lx.i = end
 			fl := lx.a.sub(inner, PowerShell, OriginSubshell, lx.depth+1, noFlow())
 			w.t |= fl.t
 			w.dyn, w.exp = true, true
 			b.WriteString("{...}")
+			if atStart {
+				// A script block that opens a statement is a value.
+				expr = true
+			}
 		case c == '[' && atStart:
-			end := matchClose(s, lx.i, '[', ']')
+			end := psMatchClose(s, lx.i, '[', ']')
 			if end < 0 {
 				end = len(s)
 			}
@@ -391,8 +495,12 @@ func (lx *psLexer) word() (arg, bool) {
 			w.dyn = true
 		case c == '$':
 			lx.variable(&b, &w)
-			if atStart && lx.i < len(s) && (s[lx.i] == '.' || s[lx.i] == '[') {
+			if atStart {
+				// A statement that starts with a variable is an expression
+				// ($LASTEXITCODE -ne 0, $x.Method(), $total); a variable is
+				// a command only after & or ., which addWord checks.
 				expr = true
+				varEnd = lx.i
 			}
 		case c == '`':
 			if lx.i+1 < len(s) {
@@ -410,6 +518,9 @@ func (lx *psLexer) word() (arg, bool) {
 		lx.i++
 	}
 	w.s = b.String()
+	lx.raw = s[start:lx.i]
+	lx.varWord = varEnd >= 0
+	lx.varPath = varEnd >= 0 && psPathAfterVar(s[varEnd:lx.i])
 	if expr || w.dyn {
 		// Member calls such as .DownloadString(...) are part of the word's
 		// text; scan it for the .NET idioms that fetch, decode or write.
@@ -479,7 +590,7 @@ func (lx *psLexer) double(b *strings.Builder, w *arg) {
 			b.WriteByte(psEscape(s[lx.i+1]))
 			lx.i += 2
 		case c == '$' && lx.peek(1) == '(':
-			end := matchClose(s, lx.i+1, '(', ')')
+			end := psMatchClose(s, lx.i+1, '(', ')')
 			if end < 0 {
 				end = len(s)
 			}
@@ -580,11 +691,14 @@ func (lx *psLexer) variable(b *strings.Builder, w *arg) {
 // the base64 decoding idioms. ok is false for anything else.
 func psStaticValue(a *analyzer, expr string, depth int) (string, taint, bool) {
 	e := strings.TrimSpace(expr)
-	for len(e) >= 2 && e[0] == '(' && matchClose(e, 0, '(', ')') == len(e) {
+	for len(e) >= 2 && e[0] == '(' && psMatchClose(e, 0, '(', ')') == len(e) {
 		e = strings.TrimSpace(e[1 : len(e)-1])
 	}
 	if e == "" || len(e) > maxStatic {
 		return "", 0, false
+	}
+	if psNumberish(e) && !strings.Contains(e, ",") {
+		return e, 0, true
 	}
 	if v, ok := psConcat(e); ok {
 		if strings.Contains(e, "+") || strings.Contains(strings.ToLower(e), "[char]") {
@@ -601,7 +715,7 @@ func psStaticValue(a *analyzer, expr string, depth int) (string, taint, bool) {
 	l := strings.ToLower(e)
 	if i := indexFold(e, "frombase64string("); i >= 0 {
 		open := i + len("frombase64string")
-		end := matchClose(e, open, '(', ')')
+		end := psMatchClose(e, open, '(', ')')
 		if end > 0 {
 			inner := strings.TrimSpace(e[open+1 : end-1])
 			lit, ok := psConcat(inner)
@@ -651,6 +765,22 @@ func psConcat(e string) (string, bool) {
 			break
 		}
 		switch {
+		case psHereStart(e[i:]):
+			q := e[i+1]
+			j := strings.IndexByte(e[i:], '\n')
+			end := strings.Index(e[i:], "\n"+string(q)+"@")
+			if j < 0 || end < j {
+				return "", false
+			}
+			body := ""
+			if end > j {
+				body = e[i+j+1 : i+end]
+			}
+			if q == '"' && strings.ContainsAny(body, "$`") {
+				return "", false
+			}
+			b.WriteString(body)
+			i += end + 3
 		case e[i] == '\'':
 			lit, end := psSingle(e, i)
 			if end > len(e) || end <= i {
@@ -727,7 +857,7 @@ func psCharJoin(e string) (string, bool) {
 	if i >= len(e) || e[i] != '(' {
 		return "", false
 	}
-	end := matchClose(e, i, '(', ')')
+	end := psMatchClose(e, i, '(', ')')
 	if end < 0 {
 		return "", false
 	}
@@ -837,7 +967,7 @@ func psCallLiterals(text string, open int) []string {
 	if open >= len(text) {
 		return nil
 	}
-	end := matchClose(text, open, '(', ')')
+	end := psMatchClose(text, open, '(', ')')
 	if end < 0 {
 		end = len(text)
 	}
@@ -881,4 +1011,367 @@ func splitTopLevel(s string, sep byte) []string {
 		}
 	}
 	return append(out, s[last:])
+}
+
+// crlfToLF makes Windows line endings the ones the tokenizers test for:
+// PowerShell and cmd.exe both read backtick/caret + CR LF as a continued
+// line and CR LF as one line end.
+func crlfToLF(s string) string {
+	if strings.Contains(s, "\r\n") {
+		return strings.ReplaceAll(s, "\r\n", "\n")
+	}
+	return s
+}
+
+// psDash reports that s starts with U+2013, U+2014 or U+2015, which the
+// PowerShell tokenizer treats as "-".
+func psDash(s string) bool {
+	return len(s) >= 3 && s[0] == 0xe2 && s[1] == 0x80 && s[2] >= 0x93 && s[2] <= 0x95
+}
+
+// psQuoteFold replaces the typographic quotes the PowerShell tokenizer
+// accepts as quotes with the ASCII ones: U+2018..U+201B are a single quote,
+// U+201C..U+201E a double quote, wherever a quote can open or close a
+// string. Text pasted from a document arrives with them.
+func psQuoteFold(s string) string {
+	if !strings.Contains(s, "\xe2\x80") {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == 0xe2 && i+2 < len(s) && s[i+1] == 0x80 {
+			switch c := s[i+2]; {
+			case c >= 0x98 && c <= 0x9b:
+				b.WriteByte('\'')
+				i += 2
+				continue
+			case c >= 0x9c && c <= 0x9e:
+				b.WriteByte('"')
+				i += 2
+				continue
+			}
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
+// psMatchClose is matchClose with PowerShell's quoting rules: a backslash is
+// an ordinary character (C:\dir\ before a quote or bracket), a backtick
+// escapes the next character, and a quote is doubled to include it.
+func psMatchClose(s string, i int, open, close byte) int {
+	depth := 0
+	for j := i; j < len(s); j++ {
+		switch c := s[j]; c {
+		case '`':
+			j++
+		case '\'':
+			k := j + 1
+			for k < len(s) {
+				if s[k] == '\'' {
+					if k+1 < len(s) && s[k+1] == '\'' {
+						k += 2
+						continue
+					}
+					break
+				}
+				k++
+			}
+			if k >= len(s) {
+				return -1
+			}
+			j = k
+		case '"':
+			k := j + 1
+			for k < len(s) {
+				if s[k] == '`' {
+					k += 2
+					continue
+				}
+				if s[k] == '"' {
+					if k+1 < len(s) && s[k+1] == '"' {
+						k += 2
+						continue
+					}
+					break
+				}
+				k++
+			}
+			if k >= len(s) {
+				return -1
+			}
+			j = k
+		case open:
+			depth++
+		case close:
+			depth--
+			if depth == 0 {
+				return j + 1
+			}
+		}
+	}
+	return -1
+}
+
+// psHereStart reports a here-string opener: @' or @" at the end of a line.
+func psHereStart(s string) bool {
+	return len(s) >= 3 && s[0] == '@' && (s[1] == '\'' || s[1] == '"') && (s[2] == '\n' || s[2] == '\r')
+}
+
+// psNumberish reports a number, a range or a list of numbers: 1, 3.14,
+// 0x1F, 1..10, 1,2,3. "7z" and "2to3" are command names.
+func psNumberish(s string) bool {
+	if s == "" || s[0] < '0' || s[0] > '9' {
+		return false
+	}
+	if len(s) > 2 && (s[1] == 'x' || s[1] == 'X') {
+		for i := 2; i < len(s); i++ {
+			c := s[i]
+			if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F') {
+				return false
+			}
+		}
+		return true
+	}
+	for i := 1; i < len(s); i++ {
+		if c := s[i]; !(c >= '0' && c <= '9' || c == '.' || c == ',') {
+			return false
+		}
+	}
+	return true
+}
+
+// psPathAfterVar reports text glued to a variable that makes a path of it
+// ("/lib/tool", "\x.exe") rather than a division ("/2", "/$n").
+func psPathAfterVar(rest string) bool {
+	if len(rest) < 2 {
+		return false
+	}
+	switch c := rest[1]; rest[0] {
+	case '\\':
+		return true
+	case '/':
+		return c == '.' || c == '_' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
+	}
+	return false
+}
+
+// psCmpOps are the comparison operators, which also take a c or i prefix
+// (-ceq, -ilike); psBinOps are the other binary operators.
+var (
+	psCmpOps = map[string]bool{"eq": true, "ne": true, "gt": true, "ge": true, "lt": true, "le": true,
+		"like": true, "notlike": true, "match": true, "notmatch": true, "replace": true,
+		"contains": true, "notcontains": true, "in": true, "notin": true, "split": true}
+	psBinOps = map[string]bool{"and": true, "or": true, "xor": true, "band": true, "bor": true,
+		"bxor": true, "shl": true, "shr": true, "is": true, "isnot": true, "as": true, "join": true, "f": true}
+)
+
+// psContinuesExpr reports whether raw, the word written after a variable
+// that opens a statement, can continue that expression: an operator
+// (-ne, -f, +, .., ??, --) or a value after "-" or "/". PowerShell rejects
+// anything else there (a bare word, a string, another variable, a
+// parameter name), as its parser shows for "$x foo" and "$x -lc 'a'".
+func psContinuesExpr(raw string) bool {
+	if psDash(raw) {
+		raw = "-" + raw[3:]
+	}
+	if raw == "" {
+		return true
+	}
+	switch c := raw[0]; {
+	case c == '-':
+		op := raw[1:]
+		n := 0
+		for n < len(op) && (op[n] >= 'a' && op[n] <= 'z' || op[n] >= 'A' && op[n] <= 'Z') {
+			n++
+		}
+		if n == 0 {
+			// "- 1", "-1", "-$y" and "--" are arithmetic; "--name" is not.
+			return !(len(op) > 1 && op[0] == '-')
+		}
+		name := strings.ToLower(op[:n])
+		if psCmpOps[name] || psBinOps[name] {
+			return true
+		}
+		return len(name) > 1 && (name[0] == 'c' || name[0] == 'i') && psCmpOps[name[1:]]
+	case c == '/':
+		return len(raw) == 1 || raw[1] >= '0' && raw[1] <= '9' || raw[1] == '$' || raw[1] == '('
+	case c == '.':
+		// ".." is the range operator; ".\x" is a path.
+		return len(raw) == 1 || raw[1] == '.'
+	case strings.IndexByte("+*%?=<>,:", c) >= 0:
+		return true
+	}
+	return false
+}
+
+// psTopIndex returns the index of the first sep outside quotes and brackets,
+// or -1.
+func psTopIndex(s string, sep byte) int {
+	depth := 0
+	for i := 0; i < len(s); i++ {
+		switch c := s[i]; c {
+		case '`':
+			i++
+		case '\'', '"':
+			if j := strings.IndexByte(s[i+1:], c); j >= 0 {
+				i += j + 1
+			}
+		case '(', '[', '{':
+			depth++
+		case ')', ']', '}':
+			if depth > 0 {
+				depth--
+			}
+		default:
+			if c == sep && depth == 0 {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
+func psBlank(c byte) bool { return psSpace(c) || c == '\n' }
+
+// keyword handles a statement keyword at the start of a statement. The
+// keyword is not a command: its condition is analysed here and its blocks
+// are read by word() as expression statements whose bodies are analysed.
+// It reports false (and consumes nothing) for anything else.
+func (lx *psLexer) keyword() bool {
+	s := lx.s
+	if lx.i+1 < len(s) && s[lx.i] == ':' && isIdentByte(s[lx.i+1]) {
+		// A loop label (":outer foreach (...)") only names the loop for
+		// break and continue; the keyword after it opens the statement.
+		k := lx.i + 1
+		for k < len(s) && isIdentByte(s[k]) {
+			k++
+		}
+		for k < len(s) && psSpace(s[k]) {
+			k++
+		}
+		if k >= len(s) || s[k] == ':' {
+			return false
+		}
+		save := lx.i
+		lx.i = k
+		if lx.keyword() {
+			return true
+		}
+		lx.i = save
+		return false
+	}
+	j := lx.i
+	for j < len(s) && (s[j] >= 'a' && s[j] <= 'z' || s[j] >= 'A' && s[j] <= 'Z') {
+		j++
+	}
+	if j == lx.i || j-lx.i > 12 {
+		return false
+	}
+	if j < len(s) && !(psBlank(s[j]) || s[j] == '(' || s[j] == '{' || s[j] == ';') {
+		return false
+	}
+	k := j
+	for k < len(s) && psBlank(s[k]) {
+		k++
+	}
+	kw := strings.ToLower(s[lx.i:j])
+	switch kw {
+	case "if", "elseif", "while", "until", "switch", "for", "foreach":
+		for k < len(s) && s[k] == '-' {
+			// switch -Regex -File x (...), foreach -Parallel (...)
+			for k < len(s) && !psBlank(s[k]) && s[k] != '(' {
+				k++
+			}
+			for k < len(s) && psBlank(s[k]) {
+				k++
+			}
+		}
+		if k >= len(s) || s[k] != '(' {
+			return false
+		}
+		end := psMatchClose(s, k, '(', ')')
+		if end < 0 {
+			return false
+		}
+		inner := s[k+1 : end-1]
+		if kw == "foreach" {
+			// foreach ($x in <pipeline>): the pipeline runs.
+			if i := indexFold(inner, " in "); i >= 0 {
+				inner = inner[i+4:]
+			}
+		}
+		lx.a.sub(inner, PowerShell, OriginSubstitution, lx.depth+1, noFlow())
+		lx.i = end
+		return true
+	case "else", "do", "try", "finally", "begin", "process", "end", "clean", "dynamicparam":
+		if k >= len(s) || s[k] != '{' {
+			return false
+		}
+		lx.i = k
+		return true
+	case "catch":
+		for k < len(s) && s[k] == '[' {
+			e := psMatchClose(s, k, '[', ']')
+			if e < 0 {
+				return false
+			}
+			k = e
+			for k < len(s) && (psBlank(s[k]) || s[k] == ',') {
+				k++
+			}
+		}
+		if k >= len(s) || s[k] != '{' {
+			return false
+		}
+		lx.i = k
+		return true
+	case "param":
+		if k >= len(s) || s[k] != '(' {
+			return false
+		}
+		end := psMatchClose(s, k, '(', ')')
+		if end < 0 {
+			return false
+		}
+		// Default values may run commands: $d = (Get-Location).
+		lx.a.sub(s[k+1:end-1], PowerShell, OriginSubstitution, lx.depth+1, noFlow())
+		lx.i = end
+		return true
+	case "function", "filter":
+		// function Name [(params)] { body }: the body is read by word().
+		for k < len(s) && !psBlank(s[k]) && s[k] != '{' && s[k] != '(' {
+			k++
+		}
+		for k < len(s) && psBlank(s[k]) {
+			k++
+		}
+		if k < len(s) && s[k] == '(' {
+			end := psMatchClose(s, k, '(', ')')
+			if end < 0 {
+				return false
+			}
+			k = end
+			for k < len(s) && psBlank(s[k]) {
+				k++
+			}
+		}
+		if k >= len(s) || s[k] != '{' {
+			return false
+		}
+		lx.i = k
+		return true
+	case "throw", "return", "exit":
+		// throw, return and exit take a pipeline: "throw 'x'" is a value,
+		// "return Remove-Item x" runs Remove-Item. Only the keyword goes.
+		lx.i = j
+		return true
+	case "break", "continue":
+		// An optional loop label follows; it is not a command.
+		lx.i = j
+		lx.b.cur.expr = true
+		return true
+	}
+	return false
 }

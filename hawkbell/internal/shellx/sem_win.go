@@ -639,21 +639,34 @@ func winDelete(a *analyzer, c *simple) bool {
 		case len(l) >= 2 && l[0] == '-' && !rest[i].quoted:
 			name := l[1:]
 			val := false
-			if j := strings.IndexByte(name, ':'); j > 0 {
-				name = name[:j]
+			var inline arg
+			// -Name:value is one word. The colon is looked up in s: an
+			// offset in the lower-cased copy is not one in s.
+			if j := strings.IndexByte(s, ':'); j > 1 {
+				inline = rest[i]
+				inline.s = s[j+1:]
+				name = strings.ToLower(s[1:j])
 				val = true
 			}
 			switch {
 			case psPrefix(name, "recurse", 1), name == "rf", name == "fr", name == "rec":
-				rec = true
-			case psPrefix(name, "path", 1), psPrefix(name, "literalpath", 1):
-				if !val && i+1 < len(rest) {
+				rec = !(val && psFalse(inline.s))
+			case psPrefix(name, "path", 1), psPrefix(name, "literalpath", 1), name == "lp", name == "pspath":
+				if val {
+					if inline.s != "" {
+						targets = append(targets, inline)
+					}
+				} else if i+1 < len(rest) {
 					targets = append(targets, rest[i+1])
 					i++
 				}
-			case psPrefix(name, "include", 1), psPrefix(name, "exclude", 2), psPrefix(name, "filter", 2), psPrefix(name, "erroraction", 2),
-				name == "ea", psPrefix(name, "stream", 1), psPrefix(name, "credential", 2):
+			case psPrefix(name, "include", 1), psPrefix(name, "exclude", 2), psPrefix(name, "filter", 2),
+				psPrefix(name, "stream", 1), psPrefix(name, "credential", 2), psCommonValueParam(name):
 				if !val {
+					i++
+				}
+				// -Include *.obj,*.pdb: the further elements belong to it.
+				for i+1 < len(rest) && rest[i+1].cont() {
 					i++
 				}
 			}
@@ -703,26 +716,54 @@ func winCopyMove(a *analyzer, c *simple) bool {
 		case len(l) >= 2 && l[0] == '/' && !strings.ContainsAny(l[1:], "/\\") && !rest[i].quoted:
 		case len(l) >= 2 && l[0] == '-' && !rest[i].quoted:
 			name := l[1:]
+			val := false
+			var v arg
+			// -Name:value is one word; the colon is looked up in s as above.
+			if j := strings.IndexByte(s, ':'); j > 1 {
+				v = rest[i]
+				v.s = s[j+1:]
+				name = strings.ToLower(s[1:j])
+				val = true
+			} else if i+1 < len(rest) {
+				v = rest[i+1]
+			}
+			has := val || i+1 < len(rest)
 			switch {
 			case psPrefix(name, "destination", 1):
-				if i+1 < len(rest) {
-					dest, hasDest = rest[i+1], true
-					i++
+				if has {
+					dest, hasDest = v, true
 				}
-			case psPrefix(name, "path", 1), psPrefix(name, "literalpath", 1):
-				if i+1 < len(rest) {
-					pos = append(pos, rest[i+1])
-					i++
+			case psPrefix(name, "path", 1), psPrefix(name, "literalpath", 1), name == "lp", name == "pspath":
+				if has {
+					pos = append(pos, v)
 				}
-			case psPrefix(name, "filter", 2), psPrefix(name, "include", 1), psPrefix(name, "exclude", 1), psPrefix(name, "erroraction", 2), name == "ea",
-				psPrefix(name, "tosession", 2), psPrefix(name, "fromsession", 2), psPrefix(name, "credential", 2):
+			case psPrefix(name, "filter", 2), psPrefix(name, "include", 1), psPrefix(name, "exclude", 1),
+				psPrefix(name, "tosession", 2), psPrefix(name, "fromsession", 2), psPrefix(name, "credential", 2), psCommonValueParam(name):
+			default:
+				// A switch: -Force, -Recurse, -PassThru, -WhatIf ...
+				continue
+			}
+			if !val {
 				i++
+			}
+			if !psPrefix(name, "path", 1) && !psPrefix(name, "literalpath", 1) && name != "lp" && name != "pspath" {
+				// -Exclude *.obj,*.pdb: the further elements belong to it.
+				for i+1 < len(rest) && rest[i+1].cont() {
+					i++
+				}
 			}
 		default:
 			pos = append(pos, rest[i])
 		}
 	}
-	if !hasDest && len(pos) >= 2 {
+	groups := 0
+	for i := range pos {
+		if !pos[i].cont() {
+			groups++
+		}
+	}
+	// "Copy-Item a,b" names two sources and no destination.
+	if !hasDest && len(pos) >= 2 && groups >= 2 {
 		if c.name == "robocopy" {
 			dest, hasDest = pos[1], true
 			pos = pos[:1]

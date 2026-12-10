@@ -7,6 +7,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/thomastysong/thomastysong/hawkbell/internal/event"
+	"github.com/thomastysong/thomastysong/hawkbell/internal/shellx"
 )
 
 // Context is what feature computation needs to know about the session that
@@ -141,6 +142,8 @@ type computer struct {
 	// budget (secretsSkipped).
 	secrets        *[]string
 	secretsSkipped bool
+	// argvDialect is the dialect of a command line rendered from an argv.
+	argvDialect shellx.Dialect
 }
 
 func (c *computer) run(fn func()) {

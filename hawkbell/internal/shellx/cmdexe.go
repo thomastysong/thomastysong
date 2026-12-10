@@ -16,6 +16,7 @@ type cmdLexer struct {
 }
 
 func (a *analyzer) cmdexe(src, origin string, depth int, in flow) flow {
+	src = crlfToLF(src)
 	lx := &cmdLexer{a: a, s: src, origin: origin, depth: depth, b: newPipeBuilder()}
 	lx.lex()
 	pipes := lx.b.finish()
@@ -242,8 +243,10 @@ func (lx *cmdLexer) percent(b *strings.Builder, w *arg) {
 	}
 	if modifier != "" {
 		// Substring and replacement syntax is the cmd.exe way to spell a
-		// command out of other variables' characters.
-		lx.a.obf("var_indirection")
+		// command out of other variables' characters. The word stays
+		// unresolved; runSimple tags it when it is the command word. In an
+		// argument, a file name or a set value it is ordinary
+		// (build-%DATE:~0,4%.log).
 		b.WriteString("%" + ref + "%")
 		w.dyn = true
 		return
@@ -273,12 +276,15 @@ func (lx *cmdLexer) normalize(c *lexCmd) {
 			c.words = w[1:]
 		case "for":
 			c.words = nil
+			end := len(w)
 			for i := 1; i < len(w); i++ {
 				if strings.EqualFold(w[i].s, "do") && !w[i].quoted {
 					c.words = w[i+1:]
+					end = i
 					break
 				}
 			}
+			lx.forSet(w[1:end])
 		case "do":
 			c.words = w[1:]
 		case "call":
@@ -311,12 +317,18 @@ func (lx *cmdLexer) normalize(c *lexCmd) {
 			}
 			return
 		default:
-			if len(w) == 1 && strings.HasPrefix(w[0].s, "'") && strings.HasSuffix(w[0].s, "'") && len(w[0].s) > 2 {
-				// for /f ... in ('command') do ...
-				inner := w[0].s[1 : len(w[0].s)-1]
-				c.words = nil
-				lx.a.sub(inner, Cmd, OriginSubstitution, lx.depth+1, noFlow())
+			if head != "" && head[0] == '(' {
+				// A block opened after if / else / do: "(rd /s /q build".
+				// The lexer ends the command at the matching ")".
+				if len(w[0].s) == 1 {
+					c.words = w[1:]
+				} else {
+					w[0].s = w[0].s[1:]
+				}
+				continue
 			}
+			lx.splitName(c)
+			lx.splitSwitches(c)
 			return
 		}
 	}
@@ -387,4 +399,146 @@ func (lx *cmdLexer) cmdSet(args []arg) {
 	if setsDisableAllHooks(joined) {
 		lx.a.evasion("agent_hook_tamper")
 	}
+}
+
+// forSet analyses the command of "for /f [options] %v in ('command')": the
+// words between "for" and "do". With usebackq the command is in backquotes
+// and '...' is a literal string.
+func (lx *cmdLexer) forSet(w []arg) {
+	slashF, backq, in := false, false, -1
+	for i := range w {
+		l := strings.ToLower(w[i].s)
+		switch {
+		case in >= 0:
+		case l == "/f" && !w[i].quoted:
+			slashF = true
+		case w[i].quoted && strings.Contains(l, "usebackq"):
+			backq = true
+		case l == "in" && !w[i].quoted:
+			in = i
+		}
+	}
+	if !slashF || in < 0 || in+1 >= len(w) {
+		return
+	}
+	set := strings.TrimSpace(joinArgs(w[in+1:]))
+	set = strings.TrimSuffix(strings.TrimPrefix(set, "("), ")")
+	q := byte('\'')
+	if backq {
+		q = '`'
+	}
+	if len(set) > 2 && set[0] == q && set[len(set)-1] == q {
+		lx.a.sub(set[1:len(set)-1], Cmd, OriginSubstitution, lx.depth+1, noFlow())
+	}
+}
+
+// cmdNameEnd returns where an unquoted command word ends when cmd.exe would
+// end it before the end of the word: at the first "/" that starts a run of
+// switches ("rd/s/q", "dir/b", "ipconfig/all"), and for echo. and cd.. at
+// the dot. 0 means the whole word is the name. A word with a path separator
+// or drive before the "/" (tools\x.exe, C:/x) is a path, and so is one whose
+// tail is not switch-shaped (scripts/build.cmd).
+func cmdNameEnd(s string) int {
+	l := strings.ToLower(s)
+	if strings.HasPrefix(l, "echo.") {
+		return 4
+	}
+	if strings.HasPrefix(l, "cd..") || strings.HasPrefix(l, "cd\\") {
+		return 2
+	}
+	i := strings.IndexByte(s, '/')
+	if i <= 0 {
+		return 0
+	}
+	for j := 0; j < i; j++ {
+		if !isAlnum(s[j]) && s[j] != '_' && s[j] != '-' {
+			return 0
+		}
+	}
+	name := l[:i]
+	_, known := handlers[name]
+	if !known {
+		_, known = wrappers[name]
+	}
+	if known || winOnlyCommand(name) || winPathCommand(name) || cmdSwitchRun(s[i:]) {
+		if strings.ContainsAny(s[i:], ".\\") && !cmdSwitchRun(s[i:]) {
+			return 0
+		}
+		return i
+	}
+	return 0
+}
+
+// cmdSwitchRun reports a word made only of one- or two-letter switches
+// written together: /s/q, /e/i/y, /f/s/q, /ad.
+func cmdSwitchRun(s string) bool {
+	if len(s) < 2 || s[0] != '/' {
+		return false
+	}
+	n := 0
+	for _, seg := range strings.Split(s[1:], "/") {
+		if len(seg) == 0 || len(seg) > 2 {
+			return false
+		}
+		for k := 0; k < len(seg); k++ {
+			c := seg[k]
+			if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '?') {
+				return false
+			}
+		}
+		n++
+	}
+	return n > 0
+}
+
+// splitName separates a command name from switches glued to it.
+func (lx *cmdLexer) splitName(c *lexCmd) {
+	if len(c.words) == 0 || c.words[0].quoted || c.words[0].dyn {
+		return
+	}
+	w := c.words[0]
+	i := cmdNameEnd(w.s)
+	if i <= 0 || i >= len(w.s) {
+		return
+	}
+	rest := w
+	rest.s = w.s[i:]
+	if strings.HasPrefix(strings.ToLower(w.s), "echo.") {
+		rest.s = w.s[i+1:]
+	}
+	w.s = w.s[:i]
+	out := make([]arg, 0, len(c.words)+1)
+	out = append(out, w)
+	if rest.s != "" {
+		out = append(out, rest)
+	}
+	c.words = append(out, c.words[1:]...)
+}
+
+// splitSwitches turns "/s/q" into "/s" "/q" so handlers and rules see each
+// switch as a word of its own.
+func (lx *cmdLexer) splitSwitches(c *lexCmd) {
+	need := false
+	for i := 1; i < len(c.words); i++ {
+		if !c.words[i].quoted && strings.Count(c.words[i].s, "/") > 1 && cmdSwitchRun(c.words[i].s) {
+			need = true
+			break
+		}
+	}
+	if !need {
+		return
+	}
+	out := make([]arg, 0, len(c.words)+4)
+	out = append(out, c.words[0])
+	for i := 1; i < len(c.words); i++ {
+		w := c.words[i]
+		if w.quoted || strings.Count(w.s, "/") <= 1 || !cmdSwitchRun(w.s) {
+			out = append(out, w)
+			continue
+		}
+		for _, seg := range strings.Split(w.s[1:], "/") {
+			out = append(out, arg{s: "/" + seg})
+		}
+	}
+	c.words = out
 }

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"sync"
+	"time"
 
 	osquery "github.com/osquery/osquery-go"
 	"github.com/osquery/osquery-go/plugin/table"
@@ -63,7 +64,13 @@ func generator(src *source, def state.TableDef) table.GenerateFunc {
 		for attempt := 0; ; attempt++ {
 			h, err := src.acquire()
 			if err != nil {
-				return nil, fmt.Errorf("%s: %w", def.OsqueryName(), err)
+				// The file is there but is damaged, or is somewhere another
+				// account could have written it. Zero rows, as for no
+				// database: the heartbeat guard then fails every policy and
+				// the host joins "sensor unhealthy". A query error would
+				// leave Fleet with no answer at all, and a host with no
+				// answer is in no problem label.
+				return src.unusable(err), nil
 			}
 			if h == nil {
 				// No database: the sensor is not installed or has not
@@ -77,8 +84,14 @@ func generator(src *source, def state.TableDef) table.GenerateFunc {
 				return rows, nil
 			}
 			src.drop(h)
-			if attempt > 0 || ctx.Err() != nil {
+			if ctx.Err() != nil {
+				// The caller gave up. That says nothing about the database,
+				// so it must not read as an absent sensor.
 				return nil, fmt.Errorf("%s: %w", def.OsqueryName(), err)
+			}
+			if attempt > 0 {
+				// Opened, but could not be read on two handles in a row.
+				return src.unusable(cause(err)), nil
 			}
 		}
 	}
@@ -174,6 +187,10 @@ type source struct {
 	mu  sync.Mutex
 	cur *handle
 	fi  os.FileInfo
+
+	// What was last logged about an unusable database, and when.
+	logged   string
+	loggedAt time.Time
 }
 
 type handle struct {
@@ -197,7 +214,9 @@ func (s *source) acquire() (*handle, error) {
 		}
 		return nil, err
 	}
-	if s.cur != nil && os.SameFile(s.fi, fi) {
+	// Same file, same mode: a file made writable for others after it was
+	// opened goes through the open checks again and is refused there.
+	if s.cur != nil && os.SameFile(s.fi, fi) && s.fi.Mode() == fi.Mode() {
 		s.cur.refs++
 		return s.cur, nil
 	}
@@ -211,6 +230,45 @@ func (s *source) acquire() (*handle, error) {
 	}
 	s.cur, s.fi = &handle{st: st, refs: 1}, fi
 	return s.cur, nil
+}
+
+// unusableLogEvery is how often one reason for an unusable database is
+// logged again. osquery asks every table on every policy and label run, so
+// a line per query would bury the log.
+const unusableLogEvery = 10 * time.Minute
+
+// unusable is the answer for a database that exists but cannot be opened,
+// trusted or read: the reason goes to the log, where an operator can tell
+// this state from a missing database, and the table is empty.
+func (s *source) unusable(err error) []map[string]string {
+	reason := err.Error()
+	if len(reason) > 300 {
+		reason = reason[:300]
+	}
+	s.mu.Lock()
+	say := reason != s.logged || time.Since(s.loggedAt) >= unusableLogEvery
+	if say {
+		s.logged, s.loggedAt = reason, time.Now()
+	}
+	s.mu.Unlock()
+	if say {
+		Logf("state database %s cannot be used; serving empty tables until it can: %s", s.path, reason)
+	}
+	return []map[string]string{}
+}
+
+// cause returns the innermost error of a failed query. The store wraps it
+// with the table name, which would make one damaged file look like a
+// different reason per table.
+func cause(err error) error {
+	for i := 0; i < 8; i++ {
+		inner := errors.Unwrap(err)
+		if inner == nil {
+			break
+		}
+		err = inner
+	}
+	return err
 }
 
 // release drops a reference taken by acquire.

@@ -43,6 +43,10 @@ const (
 	// maxOpenTries bounds how far openSegment walks past segments that are
 	// full or unusable before giving up.
 	maxOpenTries = 32
+	// tornTailWait and tornTailChecks bound how long tornTail watches an
+	// unterminated end of a segment for another writer still at work.
+	tornTailWait   = 20 * time.Millisecond
+	tornTailChecks = 5
 )
 
 var errNotAppendable = errors.New("not a regular single-link file")
@@ -63,6 +67,9 @@ type filesSink struct {
 	// dirDirty is set when this process created a segment: the new
 	// directory entry is not durable until the directory itself is synced.
 	dirDirty bool
+	// tornTails counts segments found ending in a fragment another process
+	// left behind (see tornTail).
+	tornTails uint64
 }
 
 type openSegment struct {
@@ -72,6 +79,8 @@ type openSegment struct {
 	// torn is set when a write failed part way (disk full): a fragment
 	// without a newline is at the end of the file, and the next line must
 	// start with one or it would be glued to the fragment and lost with it.
+	// The fragment may also be an earlier process's: openSegment looks at
+	// the end of a segment it did not create.
 	torn bool
 }
 
@@ -131,6 +140,16 @@ func NewFiles(o FilesOptions) (Sink, error) {
 }
 
 func (s *filesSink) Name() string { return "files" }
+
+// TornTails returns how many segments this sink opened and found ending in
+// a fragment without a newline that an earlier process left (its write
+// failed part way). The fragment stays, as one unreadable line; the count
+// lets the daemon report that such a line exists.
+func (s *filesSink) TornTails() uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.tornTails
+}
 
 // Write appends each event as one line. A failure on one event does not stop
 // the rest of the batch; the returned error reports how many were not
@@ -258,6 +277,10 @@ func (s *filesSink) openSegment(stream string, bucket time.Time) (*openSegment, 
 			continue
 		}
 		seg := &openSegment{f: f, seg: segment{name: name, stream: stream, bucket: bucket, n: n}}
+		if !created && fi.Size() > 0 && tornTail(path, fi) {
+			seg.torn = true
+			s.tornTails++
+		}
 		if created {
 			s.dirDirty = true
 			// Retention runs when the log grows by a file, which is the
@@ -271,6 +294,52 @@ func (s *filesSink) openSegment(stream string, bucket time.Time) (*openSegment, 
 		last = errors.New("no appendable segment found")
 	}
 	return nil, fmt.Errorf("open segment for %s: %w", stream, last)
+}
+
+// tornTail reports whether an existing segment ends in a fragment without a
+// newline that no process is still writing: what a writer leaves when the
+// disk fills up during its write and it then exits. This writer's next line
+// must not be glued to it.
+//
+// A reader can also see another writer's line half way, since the file
+// grows while one write is in progress. So an unterminated end only counts
+// once the size has stopped moving; a healthy segment that several
+// processes append to must not get a blank line. When it cannot tell, the
+// answer is no. The waits happen only while the end is unterminated, never
+// for a segment that ends in a newline.
+func tornTail(path string, fi os.FileInfo) bool {
+	r, err := openRead(path)
+	if err != nil {
+		return false
+	}
+	defer r.Close()
+	tail := func() (size int64, terminated, ok bool) {
+		rfi, err := r.Stat()
+		if err != nil || !os.SameFile(fi, rfi) {
+			return 0, false, false
+		}
+		if rfi.Size() == 0 {
+			return 0, true, true
+		}
+		var b [1]byte
+		if _, err := r.ReadAt(b[:], rfi.Size()-1); err != nil {
+			return 0, false, false
+		}
+		return rfi.Size(), b[0] == '\n', true
+	}
+	size, terminated, ok := tail()
+	for i := 0; ok && !terminated && i < tornTailChecks; i++ {
+		time.Sleep(tornTailWait)
+		next, t, ok2 := tail()
+		if !ok2 || t {
+			return false
+		}
+		if next == size {
+			return true
+		}
+		size = next
+	}
+	return false
 }
 
 // closeSegment closes a segment this writer is done with (full, or its
@@ -349,14 +418,34 @@ func (s *filesSink) Close() error {
 	return errors.Join(errs...)
 }
 
-// Prune enforces RetainAge and RetainBytes now.
+// Prune enforces RetainAge and RetainBytes now. It first gives back the
+// descriptors of segments no further line can go to.
 func (s *filesSink) Prune() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
 		return ErrClosed
 	}
-	return s.prune()
+	err := s.releaseIdle()
+	return errors.Join(err, s.prune())
+}
+
+// releaseIdle closes the segments no further line can go to: their hour is
+// over, they are full, or they were deleted. A descriptor kept on a segment
+// that retention has removed would keep its content on disk for as long as
+// the stream stays silent, which is exactly when its last segment expires.
+func (s *filesSink) releaseIdle() error {
+	bucket := s.o.Now().UTC().Truncate(time.Hour)
+	var errs []error
+	for stream, seg := range s.open {
+		if s.usable(seg, bucket) {
+			continue
+		}
+		if err := s.closeSegment(stream); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // prune deletes whole segments, oldest first, and nothing else.
@@ -367,8 +456,12 @@ func (s *filesSink) Prune() error {
 // when it was written) sorts first for size pruning, otherwise it would be
 // kept forever while real data is deleted to make room for it.
 //
-// The newest segment of each stream is never deleted, whatever the limits
-// say: it is the one writers hold open.
+// The newest segment of each stream is the one writers hold open. The size
+// limit never deletes it. The age limit spares it only while its hour is
+// the current one: writers append to the current hour's segment and to no
+// other (appendLine, usable), so an older one will never be written again,
+// and on a machine whose agents have gone silent it would otherwise outlive
+// its retention for as long as the silence lasts.
 func (s *filesSink) prune() error {
 	now := s.o.Now().UTC()
 	segs, err := listSegments(s.o.Dir, "")
@@ -423,7 +516,8 @@ func (s *filesSink) prune() error {
 	rest := order[:0]
 	for _, g := range order {
 		expired := s.o.RetainAge > 0 && !future(g) && g.bucket.Add(time.Hour).Before(now.Add(-s.o.RetainAge))
-		if expired && newest[g.stream] != g.name && remove(g) {
+		inUse := newest[g.stream] == g.name && g.bucket.Equal(now.Truncate(time.Hour))
+		if expired && !inUse && remove(g) {
 			continue
 		}
 		rest = append(rest, g)

@@ -318,14 +318,31 @@ func TestFixtureModes(t *testing.T) {
 	if a := got[61]; !a.Bare || !a.PersistenceFree || a.Headless {
 		t.Errorf("claude env modes = %+v", a)
 	}
-	if a := got[62]; !a.HookFree || !a.PersistenceFree || !a.Headless {
+	// The hook-trust flag makes Codex run hooks nobody reviewed; it does
+	// not run without hooks.
+	if a := got[62]; a.HookFree || !a.HookTrustBypassed || !a.PersistenceFree || !a.Headless {
 		t.Errorf("codex modes = %+v", a)
 	}
-	if a, ok := got[63]; !ok || !a.HookFree {
+	if a := got[60]; a.HookTrustBypassed {
+		t.Errorf("claude --bare marked as a hook-trust bypass: %+v", a)
+	}
+	if a, ok := got[63]; !ok || !a.HookFree || a.HookTrustBypassed {
 		t.Errorf("aider (no hook dialect) = %+v %v", a, ok)
 	}
 	if a := got[64]; a.Bare || !contains(a.Flags, "--permission-mode bypassPermissions") {
 		t.Errorf("claude after -- = %+v", a)
+	}
+	// The labels rules and the coverage statement read.
+	starts := ofType(drain(m), event.TypeAgentProcessStart)
+	if e := byPID(starts, 62); e == nil || e.Labels["hook_trust_bypassed"] != "true" || e.Labels["hook_free"] != "" ||
+		!contains(e.Process.Flags, "--dangerously-bypass-hook-trust") {
+		t.Errorf("codex start with the hook-trust flag = %+v", e)
+	}
+	if e := byPID(starts, 63); e == nil || e.Labels["hook_free"] != "true" || e.Labels["hook_trust_bypassed"] != "" {
+		t.Errorf("aider start = %+v", e)
+	}
+	if e := byPID(starts, 60); e == nil || e.Labels["hook_free"] != "" || e.Labels["hook_trust_bypassed"] != "" {
+		t.Errorf("claude --bare start = %+v", e)
 	}
 }
 
@@ -386,10 +403,11 @@ func TestFixtureEditorAndLauncherParents(t *testing.T) {
 	if launcher.AgentID != "codex" || !contains(launcher.Flags, "--yolo") {
 		t.Fatalf("title launcher = %+v", launcher)
 	}
-	if !launcher.HookFree || !launcher.Headless || !launcher.PersistenceFree || !contains(launcher.Flags, "--dangerously-bypass-hook-trust") {
+	if launcher.HookFree || !launcher.HookTrustBypassed || !launcher.Headless || !launcher.PersistenceFree ||
+		!contains(launcher.Flags, "--dangerously-bypass-hook-trust") {
 		t.Errorf("payload traits not merged into the launcher: %+v", launcher)
 	}
-	if ap, ok := m.Attribute(732); !ok || ap.PID != 730 || !ap.HookFree {
+	if ap, ok := m.Attribute(732); !ok || ap.PID != 730 || !ap.HookTrustBypassed || ap.HookFree {
 		t.Errorf("Attribute(payload) = %+v %v", ap, ok)
 	}
 	execs := ofType(evs, event.TypeProcessExec)

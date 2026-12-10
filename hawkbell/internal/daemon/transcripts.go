@@ -57,6 +57,10 @@ type transcriptRunner struct {
 	savedAt  int64             // when the roots file was last written
 	loaded   bool
 	off      bool // the kill switch was on at the last look
+	// announced holds the unknown record types already reported. A tailer
+	// reports each once, but the runner replaces its tailer when it primes,
+	// and the new one would report them all again.
+	announced map[string]struct{}
 }
 
 const (
@@ -66,6 +70,9 @@ const (
 	admittedGrace = 7 * 24 * time.Hour
 	// admittedRefresh bounds how stale the persisted listing times get.
 	admittedRefresh = time.Hour
+	// maxUnknownAnnounced bounds the record types the runner remembers
+	// having announced; their names come from the session logs.
+	maxUnknownAnnounced = 256
 )
 
 func newTranscriptRunner(d *daemon) *transcriptRunner {
@@ -166,6 +173,27 @@ func (r *transcriptRunner) step(ctx context.Context) {
 	}
 	evs, probs, err := tl.Poll(ctx)
 	r.handle(evs, probs, err)
+	r.account(tl)
+}
+
+// account moves what a tailer read since it was last asked onto the
+// heartbeat, per log format: lines, and of those the records of a type the
+// parser does not know, the lines that are not JSON and the oversize lines
+// that were skipped. A new release of an agent that changes its log shows
+// here first, as unknown records of that format next to its line count.
+func (r *transcriptRunner) account(tl *transcript.Tailer) {
+	for format, st := range tl.TakeStats() {
+		if _, ok := transcript.ForFormat(format); !ok {
+			format = "other" // the name comes from the checkpoint store
+		}
+		for name, n := range map[string]uint64{
+			"lines": st.Lines, "unknown_records": st.Unknown, "malformed_records": st.Malformed, "oversize_lines": st.Oversize,
+		} {
+			if n > 0 {
+				r.d.board.add("transcript."+name+"."+format, n)
+			}
+		}
+	}
 }
 
 func (r *transcriptRunner) newTailer(fromStart bool, roots func() []transcript.Root) *transcript.Tailer {
@@ -199,13 +227,16 @@ func (r *transcriptRunner) prime(ctx context.Context, fresh []transcript.Root) {
 		if err := r.t.Commit(); err != nil {
 			r.d.board.add("transcript.checkpoint_errors", 1)
 		}
+		r.t.Close()
 		r.t = nil
 	}
 	r.mu.Unlock()
 	only := append([]transcript.Root(nil), fresh...)
 	p := r.newTailer(false, func() []transcript.Root { return only })
+	defer p.Close()
 	evs, probs, err := p.Poll(ctx)
 	r.handle(evs, probs, err)
+	r.account(p)
 	if err := p.Commit(); err != nil {
 		r.d.board.add("transcript.checkpoint_errors", 1)
 		return // admit again next time rather than read the files from the start
@@ -251,6 +282,9 @@ func (r *transcriptRunner) touch(listed []transcript.Root) {
 // reset drops every checkpoint so that the next step primes all roots.
 func (r *transcriptRunner) reset() {
 	r.mu.Lock()
+	if r.t != nil {
+		r.t.Close()
+	}
 	r.t = nil
 	r.mu.Unlock()
 	if err := os.Remove(r.stateFile); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -267,8 +301,24 @@ func (r *transcriptRunner) handle(evs []*event.Event, probs []transcript.Problem
 		d.ingest(evs...)
 	}
 	drift := false
+	errs := uint64(0)
 	for _, p := range probs {
 		switch p.Kind {
+		case transcript.ProblemUnknownRecord:
+			// A note, not an error of the collector: a record of a type
+			// the parser does not know was read and counted (account).
+			// The surface says the log's shape has changed; the type is
+			// counted and named in the log once, here, because the
+			// heartbeat has no room for names taken from session logs.
+			drift = true
+			if r.announce(p.Detail) {
+				d.board.add("transcript.unknown_record", 1)
+				d.log.Warn("session log record of a type its parser does not know", "detail", p.Detail, "path", p.Path)
+			}
+			continue
+		case transcript.ProblemArchiveAbandoned:
+			d.board.add("transcript."+p.Kind, 1)
+			d.log.Warn("compressed session log not read to its end", "detail", p.Detail, "path", p.Path)
 		case transcript.ProblemTruncated, transcript.ProblemReplaced, transcript.ProblemDeleted,
 			transcript.ProblemUnreadable, transcript.ProblemSchemaDrift,
 			transcript.ProblemSymlinkRefused, transcript.ProblemOwnerMismatch:
@@ -276,6 +326,7 @@ func (r *transcriptRunner) handle(evs []*event.Event, probs []transcript.Problem
 		default:
 			d.board.add("transcript.other", 1)
 		}
+		errs++
 		if p.Kind == transcript.ProblemSchemaDrift {
 			drift = true
 		}
@@ -286,7 +337,7 @@ func (r *transcriptRunner) handle(evs []*event.Event, probs []transcript.Problem
 	}
 	d.board.update("transcripts", func(s *event.SurfaceStatus) {
 		s.Status, s.Reason = "ok", ""
-		s.Errors += uint64(len(probs))
+		s.Errors += errs
 		if drift {
 			s.SchemaDrift = true
 		}
@@ -296,13 +347,28 @@ func (r *transcriptRunner) handle(evs []*event.Event, probs []transcript.Problem
 	})
 }
 
+// announce reports whether an unknown record type, identified by the note
+// the tailer wrote about it, is reported for the first time. Past the bound
+// nothing more is announced; the per-format counts keep growing.
+func (r *transcriptRunner) announce(detail string) bool {
+	if _, ok := r.announced[detail]; ok || len(r.announced) >= maxUnknownAnnounced {
+		return false
+	}
+	if r.announced == nil {
+		r.announced = map[string]struct{}{}
+	}
+	r.announced[detail] = struct{}{}
+	return true
+}
+
 // commit writes the checkpoints at shutdown, after the pipeline has
-// processed everything.
+// processed everything, and lets go of an archive the tailer was reading.
 func (r *transcriptRunner) commit() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.t != nil {
 		_ = r.t.Commit()
+		r.t.Close()
 	}
 }
 

@@ -195,7 +195,22 @@ var pathRules = []ruleGroup{
 	}},
 	// Scheduled Tasks are the Windows counterpart of cron.
 	{class: pcCron, os: osWindows, pats: []string{"/windows/system32/tasks/**", "/windows/tasks/**"}},
-	{class: pcLaunchd, pats: []string{"Library/LaunchAgents/**", "Library/LaunchDaemons/**"}},
+	// launchd loads jobs from these directories only, so the patterns are
+	// rooted: Library/LaunchDaemons inside a package root or a build tree
+	// is a staged file. A user's agents are under the home directory,
+	// /Users/<name> on macOS; the other home spellings are for records
+	// whose home is written the Linux way. /System/Volumes/Data and
+	// /Volumes/<name> are other names of the boot volume.
+	{class: pcLaunchd, pats: []string{
+		"/Library/LaunchAgents/**", "/Library/LaunchDaemons/**",
+		"/System/Library/LaunchAgents/**", "/System/Library/LaunchDaemons/**",
+		"/Users/*/Library/LaunchAgents/**", "/home/*/Library/LaunchAgents/**", "/root/Library/LaunchAgents/**",
+		"/var/root/Library/LaunchAgents/**", "/private/var/root/Library/LaunchAgents/**",
+		"/System/Volumes/Data/Library/LaunchAgents/**", "/System/Volumes/Data/Library/LaunchDaemons/**",
+		"/System/Volumes/Data/Users/*/Library/LaunchAgents/**",
+		"/Volumes/*/Library/LaunchAgents/**", "/Volumes/*/Library/LaunchDaemons/**",
+		"/Volumes/*/Users/*/Library/LaunchAgents/**",
+	}},
 	{class: pcSystemdUnit, pats: []string{
 		"/etc/systemd/**", "/usr/lib/systemd/**", "/lib/systemd/**", "/usr/local/lib/systemd/**",
 		"/run/systemd/system/**", ".config/systemd/**", ".local/share/systemd/**",

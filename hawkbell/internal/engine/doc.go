@@ -8,7 +8,10 @@
 //
 //  1. Exclusions first: privacy.Policy.Excluded on identity fields only,
 //     before any content is looked at. An excluded session stays excluded
-//     for its later records. Counted as ingest.excluded.
+//     for its later records, in daemon mode also across a restart
+//     (excluded.go: ExcludedFile under the checkpoint directory holds keyed
+//     digests of the excluded session keys, for ExcludedKeep after a
+//     session's last record). Counted as ingest.excluded.
 //  2. Identity: an OTel record (no account: loopback carries no peer
 //     identity) is attributed to the one live session with its host, agent
 //     and session id, or waits HoldFor for one (attribution.go). The
@@ -18,19 +21,34 @@
 //     Host forced to Options.Host (when set), Integrity "user" for every
 //     user-writable surface (hook, transcript, OTel, adapter) whatever the
 //     record claims, otherwise defaulted from Options and never above the
-//     pipeline's own integrity. Emitted and Sources are cleared (only the
+//     pipeline's own integrity. A ts more than LateAfter ahead of the
+//     sensor's clock, or before 1970, is replaced by the arrival time and
+//     kept in labels.ts_claimed (records.ts_clamped; findings from the
+//     record carry the label too): downstream schedules on ts, and a
+//     source must not be able to date a record out of the window anybody
+//     looks at. Emitted and Sources are cleared (only the
 //     pipeline sets them; detect mode keeps Sources); an unknown Tool.Kind
 //     becomes "other". Dedupe is derived for every surface from (host, user
 //     id, agent, session, tool-call id or keyed prompt digest and
-//     occurrence, type), replacing what a source set, so hook and transcript
-//     records of one call share it and two accounts never do; ID is derived
-//     when absent, from a keyed digest of the record (see Identity keys).
+//     occurrence or subagent id, type), replacing what a source set, so hook
+//     and transcript records of one call share it and two accounts never
+//     do; ID is derived when absent, from a keyed digest of the record (see
+//     Identity keys).
 //  3. One activity record per action, hook primary (correlate.go). A
 //     transcript or OTel tool or prompt record waits HoldFor (10 s) for its
 //     hook twin; unmatched, it is processed itself. The same prompt text
 //     submitted twice is two actions: each surface numbers its records of
 //     one text, and the k-th hook record pairs with the k-th transcript
-//     record. OTel tool and prompt records without a natural key only
+//     record. A hook tool record without a call id (Gemini CLI) pairs with
+//     its session-log twin by record type, tool name and input digest. The
+//     start and the stop of a subagent are one record each, whichever
+//     surfaces report them. A hook tool record that has the key of an
+//     earlier one and other content is a record of its own
+//     (correlate.key_collisions), not a replay. A session-log record of a
+//     tool the agent runs no hook for (toolmap.NoHook) is processed like
+//     any other and never counts as a call the hooks missed. A prompt
+//     nobody typed (origin.go) is evaluated and not counted as a prompt.
+//     OTel tool and prompt records without a natural key only
 //     corroborate in a session with hook or transcript records. OTel
 //     hook-run counts (claude_code.hook_execution_complete,
 //     gemini_cli.hook_call) are compared with the hook records received. A
@@ -46,8 +64,12 @@
 //     correlate.corroborated, which counts every corroborated record.
 //  4. Coverage per (agent, account) and per session, and the hook-bypass
 //     finding (coverage.go). The finding needs the process monitor
-//     (root-observed) to see the agent for the same account; with only
-//     self-reported surfaces it is a low-severity signal, one per session.
+//     (root-observed) to have seen the agent running for the same account
+//     while the session made the calls: a process that stopped is
+//     remembered for a little over a minute, so a run of a few seconds is
+//     still judged by its own process, and a process that started after
+//     the calls does not count. With only self-reported surfaces it is a
+//     low-severity signal, one per session.
 //     Only root-integrity process records from the process monitor or
 //     osquery change the process table. OTel records attributed through the
 //     session id never count as calls the hook missed.
@@ -87,9 +109,12 @@
 //     per writer and stream), Emitted (written more than LateAfter = 60 s after
 //     ts: a laptop that was offline, a transcript read late), checks the
 //     ENCODED line against output.max_line_bytes, and accounts per stream.
-//  11. State: inventory, posture, detections, summaries, coverage, agent
-//     processes and the heartbeat are applied to the state database in
-//     batches on Tick, after the same privacy pass as the outbox.
+//  11. State: inventory, posture, detections, summaries and the heartbeat
+//     are applied to the state database in batches, after the same privacy
+//     pass as the outbox: in daemon mode by the worker in the round that
+//     wrote them to the outbox (a daemon killed before its next Tick has
+//     shipped nothing Fleet cannot read), otherwise on Tick. Coverage and
+//     agent processes are computed from memory and rewritten on Tick.
 //  12. Heartbeat (health.go): per-stream {emitted, dropped, truncated,
 //     first_seq, last_seq} for the interval (stream.<name>.<field>), totals,
 //     surface status with schema drift (Options.Surfaces; last_event is the
@@ -205,8 +230,19 @@
 //     processed without an account (correlate.otel_unattributed), and so is
 //     an attributed record that does not fold into a twin
 //     (correlate.otel_unmatched). An OTel record of an excluded session is
-//     excluded. Attributed records do add the OTel surface to the
-//     account's session and coverage.
+//     excluded. An attributed record marks the account's session and
+//     coverage (the OTel surface, the last activity, the coverage clock)
+//     only when it carries the tool-call id of a call the account's own
+//     hook or session-log record also reported: a session id is no secret
+//     between local accounts. Telemetry without tool-call ids (Gemini
+//     CLI), or of a session that made no tool call, therefore does not
+//     show as a surface of the account. The hook-run counts such records
+//     report are compared with the account's hook records all the same.
+//     An attributed record that matches an exclusion itself (it names an
+//     excluded repository) is dropped; it excludes the account's session
+//     only with that same proof, so a session whose excluded repository
+//     only its telemetry reports stays monitored until a tool call of it
+//     is seen on both surfaces.
 //   - The secret-flow skeleton keeps host names except labels shaped like
 //     an encoding; a credential that is itself a plain lower-case word used
 //     as a host label is kept.

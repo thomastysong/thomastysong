@@ -13,6 +13,19 @@
 # full rule set and writes detections, health and inventory to stdout. Hook
 # stdout is the agent's control channel, so hooks never write records there.
 #
+# A daemon that stops while it starts (a data directory it can not use, a
+# configuration that does not load) stops the container here, with the
+# reason on stderr: without the daemon the hooks would spool to a directory
+# nobody reads while the container looks healthy. The wrapper watches the
+# daemon for HAWKBELL_START_WAIT seconds (default 1; start-up errors show
+# within milliseconds) before it runs the command; a daemon that stops
+# later is not noticed. HAWKBELL_DISABLE=1 runs the command without hawkbell.
+#
+# The wrapper runs only as the image's ENTRYPOINT. A Kubernetes pod that
+# sets `command:` (or `docker run --entrypoint`) replaces it: no daemon
+# starts and nothing says so. Use `args:` there, or name this script first
+# in the command.
+#
 # This is telemetry, not a tamper-proof control: anyone who can run commands
 # in the container as its user can stop the daemon or edit what it reads.
 # When the command exits the container stops and the daemon with it; records
@@ -22,5 +35,14 @@ set -eu
 HAWKBELL=${HAWKBELL_BIN:-/usr/local/bin/hawkbell}
 if [ "${HAWKBELL_DISABLE:-0}" != 1 ] && [ -x "$HAWKBELL" ]; then
 	"$HAWKBELL" run --config "${HAWKBELL_CONFIG:-/etc/hawkbell/hawkbell.yaml}" --log-format json &
+	pid=$!
+	sleep "${HAWKBELL_START_WAIT:-1}"
+	# Gone, or exited and not yet collected by this shell (state Z).
+	if ! kill -0 "$pid" 2>/dev/null || grep -q '^[0-9]* (.*) Z ' "/proc/$pid/stat" 2>/dev/null; then
+		code=0
+		wait "$pid" || code=$?
+		echo "hawkbell-entrypoint: the hawkbell daemon stopped while starting (exit $code); its own message is above. Stopping the container instead of running it without the sensor. HAWKBELL_DISABLE=1 runs the command without hawkbell." >&2
+		exit 1
+	fi
 fi
 exec "$@"

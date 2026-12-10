@@ -34,7 +34,11 @@
 //   - only complete, LF-terminated lines are parsed; a line longer than
 //     MaxLine is skipped without being buffered;
 //   - each line is decoded once with bounded bookkeeping, a parser never
-//     panics, and unknown record types are counted, not guessed at;
+//     panics, and unknown record types are counted, not guessed at: per
+//     file in its checkpoint, per format in Tailer.TakeStats, and each
+//     type is named once in an unknown_record Problem the first time a
+//     Tailer meets it, so a new release of an agent is visible long before
+//     more than half of a file is unknown (the schema_drift Problem);
 //   - truncation, replacement, in-place rewriting and deletion of a log that
 //     was being followed are reported as Problems, because an agent erasing
 //     its own tracks is itself a signal.
@@ -78,6 +82,25 @@
 // privacy-tier stripping are the redaction stage's job. Outcome.Error is a
 // closed-vocabulary code, never tool text.
 //
+// Codex records a tool call twice over: the model's call and its result
+// (function_call, custom_tool_call and their outputs), and a turn item
+// when the work is done (item_completed: CommandExecution, FileChange,
+// McpToolCall). With direct tools both carry the model's call id and the
+// call records are the event; the item only adds the exit code and
+// duration. In code mode, which Codex 0.172.0 uses for every bundled model
+// but one, the model's only call is the "exec" wrapper (JavaScript), and
+// what the script ran exists only as turn items under ids of their own,
+// which are also the ids Codex gives its hooks. Those items become the
+// tool.pre and tool.post of the command, patch or MCP call, emitted
+// together when the item completes; a FileChange is rebuilt into the
+// apply_patch envelope that makes it. Two labels (package toolmap) mark
+// records the engine must read differently: no_hook "true" on the wrapper
+// and on write_stdin, for which Codex runs no hook, and command_via
+// "stdin" on a write_stdin record, whose target.command is the text typed
+// into a process that was already running. In code mode a write_stdin call
+// is not recorded at all (it is a line of the wrapper's JavaScript), so
+// text typed into a running process is invisible there.
+//
 // Event ids are UUIDv7-shaped: the record timestamp, then a digest of what
 // identifies the event, never of its content (the id is serialized, and a
 // digest of a line that holds a prompt would let a reader confirm guesses
@@ -104,10 +127,19 @@
 // # Unsupported
 //
 //   - Incremental tailing of compressed (.zst) rollouts: they are archives
-//     and are read whole, once.
+//     and are read once, from the start. An archive counts against
+//     MaxPollBytes by what it expands to, so a large one is read over
+//     several polls, one archive at a time. One that expands to more than
+//     512 MiB is read up to there and then given up (ProblemArchiveAbandoned).
 //   - Claude Code tool outputs spilled to <session>/tool-results/ are not
 //     followed; the transcript line holds the truncated text.
 //   - Gemini CLI's logs.json prompt history is not read.
+//   - Gemini CLI logs text of its own as user messages: the session context
+//     it opens a session with and what hooks add to a turn. A user message
+//     part that starts with <session_context> or <hook_context> is taken
+//     for that and is not a prompt, so a prompt a person starts with one of
+//     these tags is not reported from the log (the BeforeAgent hook still
+//     reports it).
 //   - subagent.stop is not emitted for Claude Code, Codex or Gemini CLI: their
 //     logs record the parent's tool result, not a distinct stop record.
 //   - On platforms other than Linux, macOS, the BSDs and Windows there is no

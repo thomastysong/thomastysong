@@ -1,3 +1,44 @@
+# OpenSearch. id_key makes at-least-once delivery idempotent: hawkbell
+# record ids are deterministic, so a replayed chunk overwrites instead of
+# duplicating.
+#
+# INSTALL THE INDEX TEMPLATE BEFORE THE FIRST RECORD ARRIVES
+# (opensearch-index-template.json, next to this file):
+#
+#   curl -u "$USER:$PASSWORD" -X PUT -H 'Content-Type: application/json' \
+#     "https://$HOST:9200/_index_template/hawkbell" \
+#     --data-binary @opensearch-index-template.json
+#
+# It applies to an index named hawkbell or hawkbell-* when the index is
+# created; an index that already exists keeps its mapping (reindex it, or
+# write to a new name).
+#
+# Why: three objects in a record have key names that come from outside the
+# sensor: labels (operators, and agents through hook payloads), tool.input
+# (the agent's tool arguments, at the standard and full privacy profiles)
+# and detection.evidence (field names chosen by rules, your own included).
+# With dynamic mapping every new key name becomes a field of the index for
+# good, an index holds 1,000 fields by default, and some names are refused
+# outright (an empty one). The template stores each of the three as one
+# field of type `flat_object`. The objects the sensor
+# names itself (health.counters, summary.tool_calls, asset.detail) stay
+# with dynamic mapping, so their numbers stay numbers.
+#
+# NOT RUN AGAINST OPENSEARCH. The template is the Elasticsearch one with
+# `flattened` replaced by OpenSearch's `flat_object` (OpenSearch 2.7 and
+# later) and without ignore_above; before relying on it, install it and
+# send a record with a new label key to see that it is accepted. What the
+# Elasticsearch fragment did without and with its template, on
+# Elasticsearch 8.15.3, is in deploy/fluent-bit/VERIFIED.md
+# ("Elasticsearch"): without it 268 of 367 records arrived and the rest
+# were sent again without end.
+#
+# A record the destination refuses is never dropped: the bulk request is
+# answered 200 with an error per record, Fluent Bit sends the whole chunk
+# again, and with retry_limit no_limits it does so for good. Nothing counts
+# as dropped and storage.keep.rejected keeps no copy. `hawkbell doctor`
+# warns (shipper.retrying) when an output has sent more records again than
+# it has delivered; the destination's answer is in Fluent Bit's log.
 pipeline:
   outputs:
     - name: opensearch

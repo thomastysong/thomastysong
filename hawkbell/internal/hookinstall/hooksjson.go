@@ -131,6 +131,16 @@ func (sc hookScan) hawkbellHandlers() []handlerRef {
 	return out
 }
 
+// has reports whether the agent runs a hawkbell handler under event.
+func (sc hookScan) has(event string) bool {
+	for _, h := range sc.handlers {
+		if h.hawkbell && !h.shadowed && h.event == event {
+			return true
+		}
+	}
+	return false
+}
+
 // hawkbellAll returns every hawkbell handler, including those under a shadowed
 // duplicate event key: uninstall removes them all.
 func (sc hookScan) hawkbellAll() []handlerRef {

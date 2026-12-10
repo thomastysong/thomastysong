@@ -501,7 +501,7 @@ func (c *computer) analyzeParts(text string, d shellx.Dialect) (fx *shellx.Facts
 			fx = nil
 		}
 	}()
-	return shellx.AnalyzeWith(text, d, shellx.Options{OS: c.ctx.OS})
+	return shellx.AnalyzeWith(text, d, shellx.Options{OS: c.ctx.OS, Stored: true})
 }
 
 // foreignInterp is the interpreter each non-shell language is analysed

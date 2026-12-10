@@ -55,6 +55,16 @@ type Decision struct {
 	Action string // none | allow | deny | ask
 	Reason string
 	RuleID string
+	// Confirm, with Action "ask", asks for the agent's own confirmation
+	// dialog where the agent honours one its hook reference does not
+	// describe. Only the Gemini dialect reads it (see its respond); the
+	// other dialects ask wherever their agent documents it, whatever this
+	// says. It is for a deployment that opted in, and for a rule match
+	// only: an "ask" that stands in for a verdict hawkbell does not have
+	// (guard timeout, worker failure) must leave it false, because the
+	// dialog holds the tool call until somebody answers and in a headless
+	// run nobody can. As a second guard it has no effect without a RuleID.
+	Confirm bool
 }
 
 // Request is the context Respond needs about the invocation Parse decoded.
@@ -85,7 +95,8 @@ type Dialect interface {
 	Respond(req *Request, d Decision) (stdout []byte, stderr []byte, exitCode int)
 	// Events lists the agent hook event names hawkbell wants registered, and
 	// whether each should be registered async (pure telemetry) when the
-	// agent supports it.
+	// agent supports it. Every release of the agent hawkbell supports knows
+	// these names; events only newer releases know are in NewerEvents.
 	Events() []HookEvent
 }
 
@@ -102,6 +113,9 @@ type HookEvent struct {
 	Async bool
 	// Blocking marks events whose reply the agent honours as a gate.
 	Blocking bool
+	// Since is set only on the events NewerEvents returns: the first
+	// release of the agent that knows the event.
+	Since string
 }
 
 // impl is what each dialect file provides; guard adapts it to Dialect.
@@ -155,6 +169,135 @@ func All() []Dialect {
 		out = append(out, guard{d})
 	}
 	return out
+}
+
+// newerEvent is an event only newer releases of an agent know, and the
+// event it is registered after.
+type newerEvent struct {
+	ev    HookEvent
+	after string
+}
+
+// newer holds, per dialect id, the events hawkbell handles that are not
+// registered for every release.
+//
+// Claude Code added PreSkillShellCommand in 2.1.332. A release that does
+// not know a hook event named in a settings file does not skip it quietly:
+// before 2.1.101 the whole file is ignored, managed settings included, so
+// every hook in it stops running (seen with 2.1.42: a PreToolUse hook beside
+// an event of a later release did not run, and nothing was printed), and
+// from 2.1.101 to 2.1.331 "a settings file naming it opens a dialog at
+// start" (Claude Code changelog, 2.1.101 and 2.1.332). 2.1.332 itself
+// ignores an unknown event and keeps the rest of the file. So the event
+// must be registered only where the installed release is known to be
+// 2.1.332 or later.
+var newer = map[string][]newerEvent{
+	"claude": {
+		{ev: HookEvent{Name: "PreSkillShellCommand", Blocking: true, Since: "2.1.332"}, after: "PreToolUse"},
+	},
+}
+
+// NewerEvents lists the events of a dialect (dialect id or agent id) that
+// hawkbell parses and answers but that only newer releases of the agent
+// know, each with Since set. They are not in Dialect.Events: naming one in
+// the hook configuration of an older release can cost every hook in that
+// file. Register one only for an installation whose release is at least
+// Since (EventsFor does that).
+func NewerEvents(dialectID string) []HookEvent {
+	list := newer[aliases[strings.ToLower(strings.TrimSpace(dialectID))]]
+	if len(list) == 0 {
+		return nil
+	}
+	out := make([]HookEvent, len(list))
+	for i, n := range list {
+		out[i] = n.ev
+	}
+	return out
+}
+
+// EventsFor returns the events to register for one installation of an
+// agent: the dialect's Events, and each of its NewerEvents that the given
+// release of the agent knows, placed where it belongs in the list. A
+// version that is empty or does not read as a release number gets Events
+// only. It returns nil for an unknown dialect.
+func EventsFor(dialectID, agentVersion string) []HookEvent {
+	d, ok := Get(dialectID)
+	if !ok {
+		return nil
+	}
+	out := d.Events()
+	for _, n := range newer[d.ID()] {
+		if !ReleaseAtLeast(agentVersion, n.ev.Since) {
+			continue
+		}
+		at := len(out)
+		for i, he := range out {
+			if he.Name == n.after {
+				at = i + 1
+				break
+			}
+		}
+		out = append(out[:at], append([]HookEvent{n.ev}, out[at:]...)...)
+	}
+	return out
+}
+
+// ReleaseAtLeast reports whether version is a release number at or after
+// since. A release number is dot-separated decimal fields, optionally
+// after a "v"; whatever follows it ("2.1.332 (Claude Code)", a pre-release
+// suffix) is ignored and missing fields count as zero. A version that does
+// not start with a release number is not at least anything.
+func ReleaseAtLeast(version, since string) bool {
+	if since == "" {
+		return true
+	}
+	v, ok1 := releaseFields(version)
+	s, ok2 := releaseFields(since)
+	if !ok1 || !ok2 {
+		return false
+	}
+	for i := 0; i < len(v) || i < len(s); i++ {
+		var a, b int
+		if i < len(v) {
+			a = v[i]
+		}
+		if i < len(s) {
+			b = s[i]
+		}
+		if a != b {
+			return a > b
+		}
+	}
+	return true
+}
+
+// releaseFields reads the leading release number of s: up to eight fields
+// of up to nine digits.
+func releaseFields(s string) ([]int, bool) {
+	s = strings.TrimPrefix(strings.TrimSpace(s), "v")
+	end := 0
+	for end < len(s) && end < 80 && (s[end] >= '0' && s[end] <= '9' || s[end] == '.') {
+		end++
+	}
+	if end == 0 {
+		return nil, false
+	}
+	parts := strings.Split(s[:end], ".")
+	if len(parts) > 8 {
+		return nil, false
+	}
+	out := make([]int, len(parts))
+	for i, p := range parts {
+		if p == "" || len(p) > 9 {
+			return nil, false
+		}
+		n := 0
+		for _, c := range []byte(p) {
+			n = n*10 + int(c-'0')
+		}
+		out[i] = n
+	}
+	return out, true
 }
 
 // AgentIDFor maps a dialect id (or alias) to the agent id its events carry.

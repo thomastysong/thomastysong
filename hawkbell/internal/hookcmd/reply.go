@@ -68,13 +68,20 @@ func eventNameOf(payload []byte, flagEvent string, getenv func(string) string) s
 // without parsing the payload. Blocking comes from the dialect's own list of
 // events it gates; an event hawkbell does not register as blocking gets no
 // reply, which every agent reads as "proceed".
+//
+// The list includes the events only newer releases of the agent know
+// (hookio.NewerEvents; today Claude Code's PreSkillShellCommand). They are
+// kept out of Dialect.Events because an older release must not have them
+// registered, but a hook that is called with one was registered for it, and
+// a gated call whose payload could not be read must not pass in silence.
 func fallbackRequest(d hookio.Dialect, eventName string) *hookio.Request {
 	if d == nil || eventName == "" {
 		return nil
 	}
 	agentID, _ := hookio.AgentIDFor(d.ID())
 	req := &hookio.Request{AgentID: agentID, EventName: eventName}
-	for _, he := range d.Events() {
+	events := append(append([]hookio.HookEvent(nil), d.Events()...), hookio.NewerEvents(d.ID())...)
+	for _, he := range events {
 		// Case-insensitive: Copilot sends camelCase names (preToolUse) for
 		// the PascalCase events hawkbell registers, and no dialect has two
 		// events differing only in case.

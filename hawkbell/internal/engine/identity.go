@@ -90,16 +90,25 @@ func hasNaturalKey(ev *event.Event) bool {
 		return ev.Content != nil && ev.Content.PromptText != ""
 	case event.TypeSessionStart, event.TypeSessionEnd:
 		return ev.Session != nil && ev.Session.ID != ""
+	case event.TypeSubagentStart, event.TypeSubagentStop:
+		return ev.Session != nil && ev.Session.ID != "" && ev.Session.SubagentID != "" &&
+			ev.Session.SubagentID != sidechainID
 	}
 	return false
 }
 
+// sidechainID is what the Claude Code session-log parser calls a subagent
+// whose records carry no agent id (older versions wrote them into the main
+// session's file). It says "not the main agent" and names no particular
+// subagent, so it is not a key two records can share.
+const sidechainID = "sidechain"
+
 // naturalKey is the surface-independent identity of an activity record:
-// the agent's tool-call id, a keyed digest of the prompt text, or the
-// session for start and end. "" when there is none. Tool-call and session
-// ids are random values the agent generates, not content, so they are used
-// as they are: they are also what joins hawkbell records to the agent's own
-// telemetry.
+// the agent's tool-call id, a keyed digest of the prompt text, the
+// subagent's id for its start and stop, or the session for start and end.
+// "" when there is none. Tool-call, subagent and session ids are random
+// values the agent generates, not content, so they are used as they are:
+// they are also what joins hawkbell records to the agent's own telemetry.
 func (p *Pipeline) naturalKey(ev *event.Event) string {
 	if !hasNaturalKey(ev) {
 		return ""
@@ -111,6 +120,8 @@ func (p *Pipeline) naturalKey(ev *event.Event) string {
 		m := p.keyed(domPrompt)
 		m.Write([]byte(ev.Content.PromptText))
 		return "prompt:" + hex.EncodeToString(m.Sum(nil)[:16])
+	case event.TypeSubagentStart, event.TypeSubagentStop:
+		return "subagent:" + ev.Session.SubagentID
 	}
 	return "session"
 }

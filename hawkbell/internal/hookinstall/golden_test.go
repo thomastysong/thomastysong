@@ -69,6 +69,18 @@ func goldenCases() []goldenCase {
 		goldenCase{name: "claude-code-user-linux-timeout30", agent: "claude-code", scope: event.ScopeUser, goos: "linux", binary: unixBin,
 			mutate: func(o *Options) { o.Timeout = 30 }},
 	)
+	// With a Claude Code release that knows the hook event for the shell
+	// commands of skills, that event is registered too. Every case above
+	// passes no release and so pins what is written without that knowledge.
+	skillRelease := found(Release{Version: "2.1.332", Path: "/usr/lib/node_modules/@anthropic-ai/claude-code"})
+	out = append(out,
+		goldenCase{name: "claude-code-managed-linux-release-2.1.332", agent: "claude-code", scope: event.ScopeManaged, goos: "linux", binary: unixBin,
+			mutate: func(o *Options) { o.Installed = skillRelease }},
+		goldenCase{name: "claude-code-user-linux-release-2.1.332-guard-failclosed", agent: "claude-code", scope: event.ScopeUser, goos: "linux", binary: unixBin,
+			mutate: func(o *Options) { o.Installed, o.Guard, o.FailClosed = skillRelease, true, true }},
+		goldenCase{name: "claude-code-managed-windows-release-2.1.332", agent: "claude-code", scope: event.ScopeManaged, goos: "windows", binary: winBin,
+			mutate: func(o *Options) { o.Installed = skillRelease }},
+	)
 	return out
 }
 

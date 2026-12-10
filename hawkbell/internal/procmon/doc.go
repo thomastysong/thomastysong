@@ -117,7 +117,8 @@
 // Source process (osquery rows keep Source osquery), Fidelity observed,
 // Integrity root when the monitor runs privileged. AgentProc attributes
 // without a contract field are labels: headless, bare, hook_free,
-// persistence_free, lifecycle_parent, config_home, parent_agent, evidence.
+// hook_trust_bypassed, persistence_free, lifecycle_parent, config_home,
+// parent_agent, evidence.
 // A process.exec of a process that is itself an agent (a nested agent, a
 // relaunch, the payload of an npx-style launcher) carries its risky flags
 // in Process.Flags. A launcher root's AgentProc absorbs its payload's
@@ -232,7 +233,7 @@
 //   - HookFree cannot see Gemini CLI's hooksConfig.enabled=false: it is a
 //     settings-file key, reported by discovery as the hooks_disabled risk
 //     flag, not visible on the command line or in the environment.
-//   - The headless, bare, hook-free and persistence-free tables in
+//   - The headless, bare, hook-trust and persistence-free tables in
 //     traits.go cover claude-code, codex, gemini-cli, copilot-cli,
 //     cursor-agent and kiro-cli; entries not checked against a primary
 //     source are marked UNVERIFIED there, as are the URL handler list and

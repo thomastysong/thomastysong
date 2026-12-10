@@ -123,9 +123,10 @@ func (a *analyzer) runLex(c *lexCmd, in flow, origin string, depth int, d Dialec
 			r := c.redirs[i]
 			if r.op == ">" && !r.target.dyn {
 				// "> file" on its own truncates the file.
+				used := len(a.uses)
 				a.write(r.target.s)
 				if !pseudoPath(r.target.s) {
-					a.destructive("truncate_file")
+					a.emptiedBy(used)
 				}
 				continue
 			}

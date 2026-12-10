@@ -165,7 +165,7 @@ func buildVocabulary() {
 		},
 		"Persistence": {
 			"cron", "launchd", "systemd", "shell_profile", "registry_run", "scheduled_task",
-			"ssh_authorized_keys", "git_hook", "login_item", "at_job",
+			"ssh_authorized_keys", "ssh_remote_authorized_keys", "git_hook", "login_item", "at_job",
 		},
 		"DefenseEvasion": {
 			"stop_security_tool", "disable_gatekeeper", "disable_sip", "defender_tamper",
@@ -194,6 +194,7 @@ func buildVocabulary() {
 		"ProcRoot": {"read", "write", "delete", "change", "alias", "execute"},
 		"GitOps": {
 			"push", "push_force", "remote_add", "config_credential", "clone", "commit_no_verify",
+			"config_exec_key",
 		},
 		"PkgInstall.Manager": {
 			"npm", "pnpm", "yarn", "bun", "pip", "uv", "pipx", "cargo", "go", "gem", "brew", "apt",

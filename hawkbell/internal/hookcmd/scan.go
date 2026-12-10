@@ -75,6 +75,111 @@ func topLevelStrings(b []byte, want ...string) map[string]string {
 	}
 }
 
+// topLevelStringList returns the string elements of the array that key
+// holds at the top level of a JSON object: at most max of them, each of at
+// most maxScanValue bytes; elements that are not strings are skipped. Like
+// topLevelStrings it never recurses and never fails: input that stops
+// making sense yields what was read before. A repeated key takes its last
+// array.
+func topLevelStringList(b []byte, key string, max int) []string {
+	var out []string
+	b = bytes.TrimPrefix(b, []byte{0xEF, 0xBB, 0xBF})
+	i := skipWS(b, 0)
+	if i >= len(b) || b[i] != '{' {
+		return nil
+	}
+	i++
+	for {
+		i = skipWS(b, i)
+		if i >= len(b) {
+			return out
+		}
+		switch b[i] {
+		case ',':
+			i++
+			continue
+		case '"':
+		default:
+			return out // '}' or garbage
+		}
+		ks, ke, ok := stringEnd(b, i)
+		if !ok {
+			return out
+		}
+		k, kok := decodeString(b[ks:ke])
+		i = skipWS(b, ke)
+		if i >= len(b) || b[i] != ':' {
+			return out
+		}
+		i = skipWS(b, i+1)
+		if i >= len(b) {
+			return out
+		}
+		switch b[i] {
+		case '"':
+			_, ve, ok := stringEnd(b, i)
+			if !ok {
+				return out
+			}
+			i = ve
+		case '{', '[':
+			if b[i] == '[' && kok && k == key {
+				out = stringElements(b, i, max)
+			}
+			next, ok := skipComposite(b, i)
+			if !ok {
+				return out
+			}
+			i = next
+		default: // number, true, false, null
+			for i < len(b) && b[i] != ',' && b[i] != '}' && !isWS(b[i]) {
+				i++
+			}
+		}
+	}
+}
+
+// stringElements reads the string elements of the array that starts at
+// b[i].
+func stringElements(b []byte, i, max int) []string {
+	var out []string
+	i++
+	for len(out) < max {
+		i = skipWS(b, i)
+		if i >= len(b) {
+			break
+		}
+		switch b[i] {
+		case ',':
+			i++
+		case ']':
+			return out
+		case '"':
+			vs, ve, ok := stringEnd(b, i)
+			if !ok {
+				return out
+			}
+			if ve-vs <= maxScanValue+2 {
+				if v, ok := decodeString(b[vs:ve]); ok {
+					out = append(out, v)
+				}
+			}
+			i = ve
+		case '{', '[':
+			next, ok := skipComposite(b, i)
+			if !ok {
+				return out
+			}
+			i = next
+		default: // number, true, false, null, or garbage
+			for i < len(b) && b[i] != ',' && b[i] != ']' && !isWS(b[i]) {
+				i++
+			}
+		}
+	}
+	return out
+}
+
 func wanted(k string, want []string) bool {
 	for _, w := range want {
 		if k == w {

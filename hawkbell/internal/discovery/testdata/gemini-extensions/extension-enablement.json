@@ -1,0 +1,7 @@
+{
+  "demo-ext": {
+    "overrides": [
+      "/home/alice/*"
+    ]
+  }
+}

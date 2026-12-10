@@ -226,13 +226,42 @@ func TestRespondGemini(t *testing.T) {
 		eq(t, f+" exit", code, 0)
 		eq(t, f+" stderr", stderr, "")
 		eq(t, f+" reply", m, map[string]any{"decision": "deny", "reason": denyMsg})
-		// No ask in Gemini: warn only.
+		// An ask is a warning unless the caller opts in: Gemini CLI
+		// documents no ask decision.
 		m, _, _ = reply(t, "gemini", f, nil, ask)
 		eq(t, f+" ask", m, map[string]any{"systemMessage": askMsg})
 	}
-	m, _, _ := reply(t, "gemini", "gemini/BeforeTool.json", nil, allow)
+	// Opted in (Decision.Confirm): BeforeTool gets the decision Gemini CLI
+	// 0.71.1 turns into its own confirmation dialog, with the reason as
+	// the text shown in it; a prompt has no such dialog and stays a warning.
+	confirm := ask
+	confirm.Confirm = true
+	m, stderr, code := reply(t, "gemini", "gemini/BeforeTool.json", nil, confirm)
+	eq(t, "confirm exit", code, 0)
+	eq(t, "confirm stderr", stderr, "")
+	eq(t, "confirm BeforeTool", m, map[string]any{"decision": "ask", "systemMessage": askMsg})
+	m, _, _ = reply(t, "gemini", "gemini/BeforeAgent.json", nil, confirm)
+	eq(t, "confirm BeforeAgent", m, map[string]any{"systemMessage": askMsg})
+	// An ask that names no rule stands in for a verdict hawkbell did not
+	// reach (guard timeout, worker failure). It never holds the call, even
+	// when the caller set the switch by mistake.
+	fallback := Decision{Action: ActionAsk, Reason: "no verdict in time", Confirm: true}
+	m, _, _ = reply(t, "gemini", "gemini/BeforeTool.json", nil, fallback)
+	eq(t, "confirm without a rule", m, map[string]any{"systemMessage": "hawkbell: no verdict in time"})
+	// The switch changes nothing but an ask.
+	for _, d := range []Decision{deny, allow, none} {
+		plain, _, _ := reply(t, "gemini", "gemini/BeforeTool.json", nil, d)
+		d.Confirm = true
+		with, _, _ := reply(t, "gemini", "gemini/BeforeTool.json", nil, d)
+		eq(t, "confirm with action "+d.Action, with, plain)
+	}
+	m, _, _ = reply(t, "gemini", "gemini/BeforeTool.json", nil, allow)
 	eq(t, "allow", m, map[string]any{"decision": "allow"})
 	m, _, _ = reply(t, "gemini", "gemini/AfterTool.json", nil, deny)
+	if m != nil {
+		t.Errorf("AfterTool is not gated, got %v", m)
+	}
+	m, _, _ = reply(t, "gemini", "gemini/AfterTool.json", nil, confirm)
 	if m != nil {
 		t.Errorf("AfterTool is not gated, got %v", m)
 	}

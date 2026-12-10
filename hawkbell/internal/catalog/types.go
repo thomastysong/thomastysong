@@ -194,6 +194,10 @@ type Hooks struct {
 // be "*" to match any key at that level, and a segment containing dots is
 // written in double quotes. Op is eq | ne | exists | contains | in. See Eval
 // for the exact comparison rules.
+//
+// Discovery evaluates the file, plist and registry probes. No component
+// evaluates env probes yet, so they are reference data: a flag a detection
+// relies on needs a probe on a file as well.
 type Setting struct {
 	File     OSPaths `yaml:"file,omitempty" json:"file,omitzero"`
 	Format   string  `yaml:"format" json:"format"`

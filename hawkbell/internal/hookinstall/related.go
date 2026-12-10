@@ -29,6 +29,20 @@ type related struct {
 	// file sets it.
 	hooksOff     *bool
 	hooksOffFile string
+	// Gemini CLI only. disabled holds the hooksConfig.disabled lists of the
+	// settings files that were read (they merge, so each one counts);
+	// userOffFile names the user's file when it sets hooksConfig.enabled
+	// to false, for a target in the system tier; noUser is set when that
+	// file could not be looked for (no home directory given).
+	// disabledBy is the file among them whose list names hawkbell's hook.
+	disabled    []disabledList
+	disabledBy  string
+	userOffFile string
+	noUser      bool
+	// Codex user scope only: what the config.toml beside hooks.json holds
+	// of Codex's own record of trusted hooks, and where that file is.
+	trust     trustRecord
+	trustFile string
 	// checked lists the files that were read, for Status.Detail.
 	checked []string
 	// unread lists files that exist but could not be read or parsed, with
@@ -123,6 +137,29 @@ type relFile struct {
 	managed bool
 }
 
+// trustRecord is what is known of Codex's record of the hooks a user
+// trusted. Codex runs a hook from a user's hooks.json only when the user's
+// config.toml holds hooks.state."<file>:<event>:<group>:<handler>" with a
+// trusted_hash that matches the hook as it is now. The hash is Codex's
+// own; whether a record still matches is not something this package can
+// compute, but a config.toml with no record at all settles it.
+// VERIFIED with Codex 0.172.0: ten tables appear after trusting ten hooks
+// in /hooks, none exist before (2026-11-28).
+type trustRecord uint8
+
+const (
+	trustUnknown trustRecord = iota // config.toml could not be read
+	trustNone                       // no config.toml, or no trusted hook in it
+	trustSome                       // records exist; their hashes are not checked
+)
+
+// codexUserConfig reports whether f is the config.toml that holds the
+// trust records for a Codex user-scope target.
+func codexUserConfig(t target, f relFile) bool {
+	return t.dialect == "codex" && t.scope == event.ScopeUser && !f.managed &&
+		filepath.Dir(f.path) == t.dir() && strings.EqualFold(filepath.Base(f.path), "config.toml")
+}
+
 // inspectRelated reads the related files, through the same confined walk
 // as the target. Files that are missing cannot register a hook; files that
 // exist but cannot be read or parsed are listed in unread.
@@ -137,7 +174,14 @@ func inspectRelated(t target, o Options) related {
 	}
 	for _, f := range relatedFiles(t, o) {
 		st := readFile(f.path, o.Root)
+		userConfig := codexUserConfig(t, f)
+		if userConfig {
+			r.trustFile = f.path
+		}
 		if !st.exists {
+			if userConfig {
+				r.trust = trustNone
+			}
 			continue
 		}
 		if st.refused != "" {
@@ -150,6 +194,12 @@ func inspectRelated(t target, o Options) related {
 			if err != nil {
 				r.unread = append(r.unread, f.path+" is "+err.Error())
 				continue
+			}
+			if userConfig {
+				r.trust = trustNone
+				if td.trusted > 0 {
+					r.trust = trustSome
+				}
 			}
 			_, _, sensors := td.counts()
 			for _, s := range sensors {
@@ -184,16 +234,16 @@ func inspectRelated(t target, o Options) related {
 			}
 		}
 		if f.managed && t.dialect == "gemini" {
-			if b, ok := geminiHooksEnabled(d); ok {
-				off := !b
-				r.hooksOff, r.hooksOffFile = &off, f.path
-			}
+			r.geminiSwitches(f.path, d, true)
 		}
 		if haveSpec && r.otelPinned == "" && f.managed {
 			if c := spec.conflicts(d); len(c) > 0 {
 				r.otelPinned = f.path + " (" + strings.Join(c, ", ") + ")"
 			}
 		}
+	}
+	if pinsHooksOn(t) {
+		r.geminiUser(t, o)
 	}
 	return r
 }

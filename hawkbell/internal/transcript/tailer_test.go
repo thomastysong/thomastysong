@@ -376,10 +376,16 @@ func TestTailGeminiDedupeSurvivesRestartAndRewrite(t *testing.T) {
 	tl = e.tailer()                                          // restart in between
 	evs, _ = mustPoll(t, tl)
 	wantSeq(t, evs, "tool.post run_shell_command ok")
-	// The call's name and class survive the restart; its input and target
-	// do not, because the checkpoint store never holds content.
-	if evs[0].Session.ID != "7b1c2d3e-0000-4000-8000-000000000001" || evs[0].Tool.Kind != event.ToolShell || evs[0].Tool.InputSHA256 == "" || evs[0].Target != nil {
+	// The call's name and class survive the restart in the checkpoint
+	// store, which never holds content. Its input and target are not taken
+	// from there: Gemini CLI repeats the arguments in the record of the
+	// finished call, and they are read from it.
+	if evs[0].Session.ID != "7b1c2d3e-0000-4000-8000-000000000001" || evs[0].Tool.Kind != event.ToolShell || evs[0].Tool.InputSHA256 == "" ||
+		evs[0].Target == nil || evs[0].Target.Command != "ls -la" {
 		t.Errorf("post after restart = %+v %+v %+v", evs[0].Session, evs[0].Tool, evs[0].Target)
+	}
+	if b, err := os.ReadFile(e.state); err != nil || strings.Contains(string(b), "ls -la") {
+		t.Errorf("checkpoint store holds the command (read error: %v)", err)
 	}
 
 	// Gemini CLI rewrites the file (temp + rename) with re-serialized
@@ -603,7 +609,10 @@ func TestTailAllFormatsTogether(t *testing.T) {
 	}
 	tl := e.tailer()
 	evs, probs := mustPoll(t, tl)
-	if len(probs) != 0 {
+	// The fixtures end with records of made-up types (one in the Claude
+	// log, three in the Codex one, one in Copilot's, two in Gemini's):
+	// each type is named once and there is no other problem.
+	if n := len(unknownNotes(probs)); n != 7 || len(probs) != 7 {
 		t.Fatalf("problems: %+v", probs)
 	}
 	byAgent := map[string]int{}

@@ -76,11 +76,15 @@ func shadowOf(t target, o Options, rel related, selfOff *bool) shadowReport {
 		r.checked = append(r.checked, "allowManagedHooksOnly and disableAllHooks in the managed settings files and this file")
 		r.blind = append(r.blind, "server-managed settings and MDM policy (not visible from these files)", "project settings")
 	case t.dialect == "gemini":
-		// System settings outrank user and project settings.
+		// System settings outrank user and project settings, for the keys
+		// they set.
 		switch {
 		case t.scope != event.ScopeUser && selfOff != nil && *selfOff:
 			r.shadowed = true
 			r.why = "hooksConfig.enabled is false in this file, which turns off every hook"
+		case t.scope != event.ScopeUser && selfOff == nil && rel.userOffFile != "":
+			r.shadowed = true
+			r.why = "hooksConfig.enabled is false in " + rel.userOffFile + " and this file does not set it"
 		case t.scope == event.ScopeUser && rel.hooksOff != nil && *rel.hooksOff:
 			r.shadowed = true
 			r.why = "hooksConfig.enabled is false in " + rel.hooksOffFile + ", which outranks user settings"
@@ -88,8 +92,21 @@ func shadowOf(t target, o Options, rel related, selfOff *bool) shadowReport {
 			r.shadowed = true
 			r.why = "hooksConfig.enabled is false in this file (a project's settings can turn hooks back on)"
 		}
+		if !r.shadowed && rel.disabledBy != "" {
+			r.shadowed = true
+			r.why = "hooksConfig.disabled in " + rel.disabledBy + " lists hawkbell's hook, so Gemini CLI does not run it (the lists of all settings files merge; no file can take an entry back)"
+		}
 		r.checked = append(r.checked, "hooksConfig.enabled in the system settings")
-		r.blind = append(r.blind, "GEMINI_CLI_SYSTEM_SETTINGS_PATH, which can point Gemini CLI at another system file")
+		if rel.noUser {
+			r.checked = append(r.checked, "hooksConfig.disabled in the system settings")
+			r.blind = append(r.blind, "hooksConfig in the user settings (no home directory given)")
+		} else {
+			r.checked = append(r.checked, "hooksConfig.disabled in the system and user settings")
+		}
+		r.blind = append(r.blind,
+			"GEMINI_CLI_SYSTEM_SETTINGS_PATH, which can point Gemini CLI at another system file",
+			"project settings (a hook listed in hooksConfig.disabled there does not run, and hooksConfig.enabled false there turns every hook off unless the system settings set it to true)",
+			"folder trust (trustedFolders.json in the user's .gemini directory): Gemini CLI runs no settings hook in a folder the user marked untrusted")
 	case t.dialect == "codex" && t.scope == event.ScopeUser:
 		if rel.managedOnly != "" {
 			r.shadowed = true
@@ -97,7 +114,17 @@ func shadowOf(t target, o Options, rel related, selfOff *bool) shadowReport {
 		}
 		r.checked = append(r.checked, "allow_managed_hooks_only in requirements.toml")
 		codexMDM(&r, o, "it can set allow_managed_hooks_only")
-		r.blind = append(r.blind, "whether the user trusted the hooks in /hooks")
+		switch rel.trust {
+		case trustNone:
+			// Not "shadowed": nothing outranks the file, the user has yet
+			// to answer. The fact still leads the detail.
+			r.why = joinWhy(r.why, "Codex has no trust record for any hook of this user (no hooks.state entry in "+rel.trustFile+"): it runs none of these hooks until the user has trusted them in /hooks (or starts it with --dangerously-bypass-hook-trust, which skips that review for every hooks file, a repository's included; the hawkbell daemon reports such a run as HB-COV-004)")
+			r.checked = append(r.checked, "hooks.state in the user's config.toml")
+		case trustSome:
+			r.blind = append(r.blind, "whether the trust recorded in "+rel.trustFile+" (hooks.state) covers these hooks and still matches them: Codex compares a hash of each hook's command and timeout, and skips a hook that changed since")
+		default:
+			r.blind = append(r.blind, "whether the user trusted the hooks in /hooks")
+		}
 	case t.dialect == "codex":
 		// codex-rs/config/src/config_requirements.rs: a higher requirements
 		// source that defines hooks replaces this one as a whole.
@@ -107,6 +134,13 @@ func shadowOf(t target, o Options, rel related, selfOff *bool) shadowReport {
 		r.blind = append(r.blind, rel.unread...)
 	}
 	return r
+}
+
+func joinWhy(a, b string) string {
+	if a == "" {
+		return b
+	}
+	return a + "; " + b
 }
 
 // codexMDM reports the requirements sources that outrank requirements.toml:

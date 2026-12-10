@@ -144,7 +144,7 @@ func parseCopilot(c *lineCtx) error {
 	}
 	if !copilotHandled[env.Type] {
 		if !copilotKnown[env.Type] {
-			st.Unknown++
+			st.unknown(env.Type)
 		}
 		return nil
 	}
@@ -428,7 +428,7 @@ func (c *lineCtx) copilotPermission(d *copilotData, ts time.Time) {
 		if strings.HasPrefix(kind, "denied-") {
 			oc.Decision, oc.DecisionSource = "deny", "policy"
 		} else {
-			c.st.Unknown++
+			c.st.unknown("permission:" + kind)
 			return
 		}
 	}

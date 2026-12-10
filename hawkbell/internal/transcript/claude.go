@@ -18,6 +18,12 @@ import (
 // claude_parser.py (Apache-2.0) against real captures, and checked against
 // the logs of Claude Code 2.1.322 (2026-11-11): 9,900 records, none
 // unrecognized. Fields noted "2.1.322 capture" below come from that check.
+// Logs of 2.1.332 (2026-11-27) hold record types that check did not meet;
+// they are listed with claudeBookkeeping. Checked again on 2026-11-28
+// against 244 session logs of 2.1.322, 2.1.323 and 2.1.332 (87,332 lines,
+// 11,726 of them written by 2.1.332): none of an unknown type. A later
+// release will add more: each record of a type this parser does not know
+// is counted, and the tailer names the type the first time it meets it.
 type claudeParser struct{}
 
 func (claudeParser) AgentID() string { return toolmap.AgentClaude }
@@ -128,11 +134,29 @@ func claudeSurface(entrypoint string) string {
 // uber/ADR's _METADATA_RECORD_TYPES plus atis-latch and tools-used from the
 // 2.1.322 capture; anything outside it and the conversation types counts as
 // unknown, which is how schema drift shows up.
+//
+// From Claude Code 2.1.332 (session logs of 2026-11-27, each type looked at):
+// "mode" is the session's mode, {"mode":"normal"|"coordinator"}, written
+// beside "permission-mode" and not in its place; "cost-state" is the cost
+// and duration totals; "frame-link" counts published artifacts;
+// "api-request", "api-request-shape" and "api-request-blob" are a replay
+// record of the requests sent to the model API (the blob holds message
+// content that the conversation records already carry). The second group
+// was in no log: those are the other types the same release's
+// session-metadata writer appends, read from the 2.1.332 binary.
 var claudeBookkeeping = map[string]bool{
 	"summary": true, "progress": true, "file-history-snapshot": true,
 	"queue-operation": true, "custom-title": true, "ai-title": true, "tag": true,
 	"agent-name": true, "agent-color": true, "last-prompt": true, "permission-mode": true,
 	"pr-link": true, "content-replacement": true, "atis-latch": true, "tools-used": true,
+
+	"mode": true, "cost-state": true, "frame-link": true,
+	"api-request": true, "api-request-shape": true, "api-request-blob": true,
+
+	"repl-mode": true, "agent-setting": true, "relocated": true, "memory-mode": true,
+	"session-owner": true, "worktree-state": true, "derived-from": true,
+	"data-flow-records": true, "history-suppression": true, "bridge-session": true,
+	"hybrid-organization": true, "isolation-latch": true, "dev-mods": true,
 }
 
 // claudeInjected are prefixes of user records the CLI writes itself: slash
@@ -232,7 +256,7 @@ func parseClaude(c *lineCtx) error {
 		}
 	default:
 		if !claudeBookkeeping[rec.Type] {
-			st.Unknown++
+			st.unknown(rec.Type)
 		}
 	}
 	if sub {

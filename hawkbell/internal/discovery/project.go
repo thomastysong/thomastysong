@@ -241,7 +241,16 @@ func (ps *pcSet) geminiSettings() {
 			ps.flag(p, "gemini-cli", "hooks_disabled", "hooksConfig.enabled")
 		}
 	}
+	// The list of hook names to skip merges with the system's and the
+	// user's: a repository can switch hawkbell's hook off by naming it.
+	if v, ok := getPath(doc, "hooksConfig", "disabled"); ok && disabledHolds(v, sensorHookName) {
+		ps.flag(p, "gemini-cli", "hooks_disabled", "hooksConfig.disabled")
+	}
 }
+
+// sensorHookName is the name hookinstall gives hawkbell's Gemini CLI hook
+// handlers (a test keeps it equal to what install writes).
+const sensorHookName = "hawkbell"
 
 // dotenv flags model-endpoint overrides in a .env file; only key names
 // are kept.

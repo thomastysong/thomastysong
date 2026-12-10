@@ -402,11 +402,12 @@ func hRundll32(a *analyzer, c *simple, in flow, out *flow) {
 	l := strings.ToLower(all)
 	a.interpreter(c.name)
 	switch {
-	case strings.Contains(l, "javascript:") || strings.Contains(l, "vbscript:"):
+	case containsFold(all, "javascript:") || containsFold(all, "vbscript:"):
+		// Looked up in all itself: an offset in l is not one in all.
 		lang := "javascript"
-		i := strings.Index(l, "javascript:")
+		i := indexFold(all, "javascript:")
 		if i < 0 {
-			lang, i = "vbscript", strings.Index(l, "vbscript:")
+			lang, i = "vbscript", indexFold(all, "vbscript:")
 		}
 		code := all[i:]
 		a.inline(lang, code)
@@ -436,7 +437,7 @@ func hRegsvr32(a *analyzer, c *simple, in flow, out *flow) {
 	a.interpreter(c.name)
 	for _, r := range c.rest() {
 		l := strings.ToLower(r.s)
-		if strings.HasPrefix(l, "/i:") || strings.HasPrefix(l, "-i:") {
+		if hasPrefixFold(r.s, "/i:") || hasPrefixFold(r.s, "-i:") {
 			v := r.s[3:]
 			if strings.Contains(v, "://") {
 				// regsvr32 /s /n /u /i:http://x/a.sct scrobj.dll

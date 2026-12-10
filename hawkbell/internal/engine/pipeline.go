@@ -71,6 +71,7 @@ type Pipeline struct {
 	sessions   map[string]*list.Element // of *session, LRU by wall time
 	lru        *list.List
 	excluded   map[string]struct{}
+	exclMem    *excludedMemory // excluded sessions across restarts (excluded.go)
 	corr       *correlator
 	cov        map[covKey]*covEntry
 	covPerUser map[string]int
@@ -254,6 +255,14 @@ func New(o Options) (*Pipeline, error) {
 		p.ctr.baselineErrors++
 	}
 
+	var exErr error
+	p.exclMem, exErr = openExcludedMemory(excludedPath(cfg, o.Mode), p.idKey, o.Now())
+	if exErr != nil {
+		// Unreadable, or written under another identity key: start with
+		// what could be used and report it.
+		p.ctr.excludedMemErrors++
+	}
+
 	p.ruleOpts = rules.Options{
 		Now:          o.Now,
 		SuppressFor:  cfg.Rules.SuppressFor.D(),
@@ -407,7 +416,8 @@ func (p *Pipeline) worker() {
 		// pmu is taken before the queue is swapped, so a Tick that holds
 		// pmu has seen every event queued before it started.
 		p.pmu.Lock()
-		if p.disabledNow(true) {
+		disabled := p.disabledNow(true)
+		if disabled {
 			// Pulled after these records were queued: they are dropped and
 			// counted like any input that arrives while the switch is on.
 			p.dropQueued()
@@ -415,6 +425,18 @@ func (p *Pipeline) worker() {
 			p.drainLocked()
 		}
 		p.flushWrites()
+		if !disabled {
+			// The state database gets a record in the round that wrote it
+			// to the outbox. Waiting for the next Tick would leave a
+			// window in which the process can die (out of memory, power)
+			// with the finding shipped and nothing in the table Fleet
+			// reads; the collectors do not replay it at the next start.
+			// Not while the switch is on: the store is left alone then.
+			p.applyState()
+			// A newly excluded session is remembered in the same round,
+			// for the same reason.
+			p.saveExcluded(p.o.Now(), false)
+		}
 		p.pmu.Unlock()
 	}
 }
@@ -499,6 +521,7 @@ func (p *Pipeline) tickLocked(now time.Time, closing bool) {
 	p.adoptPending(now)
 	p.releaseHeld(now, closing)
 	p.checkBypass(now)
+	p.pruneProcs(now)
 	p.sweepSessions(now, closing)
 	p.corr.expire(now)
 	if p.heartbeatDue(now) || closing {
@@ -506,6 +529,7 @@ func (p *Pipeline) tickLocked(now time.Time, closing bool) {
 	}
 	p.flushWrites()
 	p.flushState(now)
+	p.saveExcluded(now, closing)
 	if p.bl.Dirty() && p.blPath != "" && (closing || now.Sub(p.lastBLSave) >= baselineSaveGap) {
 		if err := p.bl.Save(); err != nil {
 			p.ctr.baselineErrors++
@@ -570,6 +594,9 @@ func (p *Pipeline) Close() error {
 				errs = append(errs, fmt.Errorf("baseline: %w", err))
 			}
 		}
+		// Also when the kill switch came on after a session was excluded:
+		// the last Tick wrote nothing then.
+		p.saveExcluded(p.o.Now(), true)
 		p.closeErr = errors.Join(errs...)
 	})
 	return p.closeErr

@@ -1,6 +1,46 @@
-# Elasticsearch / OpenSearch. id_key makes at-least-once delivery
-# idempotent: hawkbell record ids are deterministic, so a replayed chunk
-# overwrites instead of duplicating.
+# Elasticsearch. id_key makes at-least-once delivery idempotent: hawkbell
+# record ids are deterministic, so a replayed chunk overwrites instead of
+# duplicating.
+#
+# INSTALL THE INDEX TEMPLATE BEFORE THE FIRST RECORD ARRIVES
+# (elasticsearch-index-template.json, next to this file):
+#
+#   curl -u "$USER:$PASSWORD" -X PUT -H 'Content-Type: application/json' \
+#     "https://$HOST:9200/_index_template/hawkbell" \
+#     --data-binary @elasticsearch-index-template.json
+#
+# It applies to an index named hawkbell or hawkbell-* when the index is
+# created; an index that already exists keeps its mapping (reindex it, or
+# write to a new name).
+#
+# Why: three objects in a record have key names that come from outside the
+# sensor: labels (operators, and agents through hook payloads), tool.input
+# (the agent's tool arguments, at the standard and full privacy profiles)
+# and detection.evidence (field names chosen by rules, your own included).
+# With dynamic mapping every new key name becomes a field of the index for
+# good, an index holds 1,000 fields by default, and some names are refused
+# outright (an empty one). The template stores each of the three as one
+# field of type `flattened`, still searchable by
+# key (labels.team: x) as keywords. The objects the sensor
+# names itself (health.counters, summary.tool_calls, asset.detail) stay
+# with dynamic mapping, so their numbers stay numbers.
+#
+# Measured with this fragment, Fluent Bit 5.2.0 and Elasticsearch 8.15.3
+# (deploy/fluent-bit/VERIFIED.md, "Elasticsearch"): 367 records, of which
+# 120 activity records carried 16 new label keys and 16 new tool-input keys
+# each and one finding an empty key name. Without the template 268 arrived,
+# the index stopped at 990 fields, and the chunk with the refused records
+# was sent again and again with nothing dropped. With the template all 367
+# arrived, in 251 fields, with no retry. ignore_above is in the template
+# because a 44 KB value in such a field was refused without it; the daemon
+# cuts string fields at 4 KiB, so its own records stay far below that.
+#
+# A record the destination refuses is never dropped: the bulk request is
+# answered 200 with an error per record, Fluent Bit sends the whole chunk
+# again, and with retry_limit no_limits it does so for good. Nothing counts
+# as dropped and storage.keep.rejected keeps no copy. `hawkbell doctor`
+# warns (shipper.retrying) when an output has sent more records again than
+# it has delivered; the destination's answer is in Fluent Bit's log.
 pipeline:
   outputs:
     - name: es

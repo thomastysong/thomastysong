@@ -212,9 +212,10 @@ func recordOutput(ev *event.Event, text string) {
 }
 
 // outputText flattens the many shapes a tool result takes into text:
-// a plain string; Claude Code's {stdout,stderr}; Copilot's
-// {textResultForLlm}; Gemini's {llmContent,returnDisplay,error}; MCP content
-// blocks [{type:"text",text}]; anything else as compact JSON.
+// a plain string; Claude Code's {stdout,stderr} and, for the Read tool,
+// {type,file:{filePath,content,...}}; Copilot's {textResultForLlm}; Gemini's
+// {llmContent,returnDisplay,error}; MCP content blocks [{type:"text",text}];
+// anything else as compact JSON.
 func outputText(v any) string {
 	switch t := v.(type) {
 	case nil:
@@ -227,6 +228,13 @@ func outputText(v any) string {
 		}
 	case map[string]any:
 		o := obj(t)
+		if s, ok := o.sub("file")["content"].(string); ok && !o.has("stdout") && !o.has("stderr") {
+			// What a file read returned is the file's text with its own
+			// lines. As compact JSON it would be one line, and whatever
+			// reads tool output line by line (a value captured from a
+			// KEY=VALUE line of a credential file) would find nothing.
+			return s
+		}
 		var parts []string
 		add := func(v any) {
 			if s := leafText(v); s != "" {
@@ -379,10 +387,9 @@ func unknownEvent(ev *event.Event) {
 }
 
 // responseOutcome derives a tool.post outcome from the result value when it
-// carries a recognizable status: an exit code (top level or under metadata,
-// as in Codex function-call output), success:false, MCP's isError, or
-// Claude Code's interrupted flag. def is the status when nothing says
-// otherwise.
+// is an object that carries a recognizable status: an exit code (top level
+// or under metadata), success:false, MCP's isError, or Claude Code's
+// interrupted flag. def is the status when nothing says otherwise.
 func responseOutcome(resp any, def string) *event.Outcome {
 	out := &event.Outcome{Status: def}
 	m, ok := resp.(map[string]any)
@@ -404,8 +411,11 @@ func responseOutcome(resp any, def string) *event.Outcome {
 	if okFlag, present := o.boolean("success"); present && !okFlag {
 		out.Status = "error"
 	}
-	if bad, _ := o.boolean("isError", "is_error"); bad {
+	if bad, present := o.boolean("isError", "is_error"); bad {
 		out.Status = "error"
+	} else if present && out.Status == "unknown" {
+		// An MCP result that says it is not an error.
+		out.Status = "ok"
 	}
 	if stopped, _ := o.boolean("interrupted"); stopped {
 		out.Status = "interrupted"
@@ -414,6 +424,38 @@ func responseOutcome(resp any, def string) *event.Outcome {
 		out.DurationMS = int64(secs * 1000)
 	}
 	return out
+}
+
+// codexTextOutcome reads the status line that heads a Codex tool result
+// when the result is text Codex formatted: "Exit code: N", then the wall
+// time and the output, which is what Codex 0.172.0 hands a hook for
+// apply_patch. A shell command's result is the command's own output, so a
+// first line of that form there is something the command printed and says
+// nothing about how it ended.
+func codexTextOutcome(ev *event.Event, resp any) {
+	s, ok := resp.(string)
+	if !ok || ev.Tool == nil || ev.Tool.Kind == event.ToolShell || ev.Outcome == nil {
+		return
+	}
+	line := s
+	if i := strings.IndexByte(line, '\n'); i >= 0 {
+		line = line[:i]
+	}
+	digits, ok := strings.CutPrefix(strings.TrimRight(line, "\r"), "Exit code: ")
+	if !ok || len(digits) > 6 {
+		return
+	}
+	code, err := strconv.Atoi(digits)
+	if err != nil {
+		return
+	}
+	ev.Outcome.ExitCode = &code
+	if code == 0 {
+		ev.Outcome.Status = "ok"
+		return
+	}
+	ev.Outcome.Status = "error"
+	ev.Outcome.Error = "exit code " + strconv.Itoa(code)
 }
 
 func firstNum(a, b obj, keys ...string) (float64, bool) {

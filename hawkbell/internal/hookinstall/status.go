@@ -8,6 +8,7 @@ import (
 
 	"github.com/thomastysong/thomastysong/hawkbell/internal/catalog"
 	"github.com/thomastysong/thomastysong/hawkbell/internal/event"
+	"github.com/thomastysong/thomastysong/hawkbell/internal/hookio"
 )
 
 // Status audits the hook files of the requested agents. With o.Scope empty
@@ -119,13 +120,26 @@ func statusOf(t target, o Options) State {
 	// meaningful once hawkbell's registration is there.
 	if c.state == checkOK || c.state == checkModified {
 		rel := inspectRelated(t, o)
+		if t.dialect == "gemini" {
+			if d, err := parseJSON(cur.data); err == nil {
+				rel.geminiOwn(d)
+				rel.disabledBy = rel.namedOff(geminiHookKeys(scanHooks(d, t.kind)))
+			}
+		}
 		sh := shadowOf(t, o, rel, hooksOffIn(t, cur.data))
 		if sh.shadowed && c.state == checkOK {
 			st.Status = StatusShadowed
 		}
+		rs := releaseStatusOf(t, o, registeredIn(t, cur))
+		// Ahead of the other unknowns: this one names a gap in what the
+		// hooks cover, and callers that print one line cut the end off.
+		sh.blind = append(rs.blind, sh.blind...)
 		if d := sh.detail(); d != "" {
 			detail = append(detail, d)
 		}
+		// First, like an insecure file: a release the hooks do not work
+		// with is not something the rest of the detail may bury.
+		detail = append(rs.warn, detail...)
 		if managed {
 			if why := insecureManaged(t, o); why != "" {
 				st.Status = StatusInsecure
@@ -159,6 +173,12 @@ type check struct {
 // caller's binary or, without one, the binary already in the file. With
 // legacy it renders what a release before the missing-binary guard wrote.
 func wantFor(t target, o Options, installed string, legacy bool) ([]entry, bool) {
+	return wantWith(t, o, installed, legacy, nil)
+}
+
+// wantWith is wantFor for a given list of events (nil: the ones registered
+// for every release of the agent).
+func wantWith(t target, o Options, installed string, legacy bool, evs []hookio.HookEvent) ([]entry, bool) {
 	bin := o.Binary
 	if bin == "" {
 		bin = installed
@@ -169,7 +189,7 @@ func wantFor(t target, o Options, installed string, legacy bool) ([]entry, bool)
 	return dialects[t.dialect].entries(params{
 		binary: bin, agentID: t.cmdAgent, goos: o.GOOS,
 		timeout: o.Timeout, guard: o.Guard, failClosed: o.FailClosed,
-		legacy: legacy,
+		legacy: legacy, events: evs,
 	})
 }
 
@@ -209,6 +229,53 @@ func legacyDetailFor(t target, o Options, bin string) string {
 	return legacyRunsCurrent
 }
 
+// earlierDetail recognises hawkbell entries that differ from what install
+// writes now but were not edited: exactly what a release before the
+// missing-binary guard wrote, what an earlier release wrote when it still
+// registered an event this one does not ask for, or what install writes for
+// another release of the agent. It returns the detail that says so, "" for
+// anything else.
+func earlierDetail(t target, o Options, sc hookScan, evs []hookio.HookEvent) string {
+	bin := sc.binary()
+	same := func(legacy bool, list []hookio.HookEvent) bool {
+		w, ok := wantWith(t, o, bin, legacy, list)
+		if !ok {
+			return false
+		}
+		st, _ := sc.compare(w, t.kind)
+		return st == contentOK
+	}
+	if same(true, evs) {
+		return legacyDetailFor(t, o, bin)
+	}
+	if gone := retired[t.dialect]; len(gone) > 0 {
+		with := append(append([]hookio.HookEvent(nil), evs...), gone...)
+		switch {
+		case same(true, with):
+			return legacyDetailFor(t, o, bin)
+		case same(false, with):
+			names := make([]string, 0, len(gone))
+			for _, he := range gone {
+				names = append(names, he.Name)
+			}
+			return legacyPrefix + " that also registered " + strings.Join(names, ", ") + ", which install no longer asks " + t.product.Name + " for; install again to update"
+		}
+	}
+	if have := eventsAsIn(t.dialect, sc.has); same(false, have) {
+		return otherReleaseDetail(t, o, have, evs)
+	}
+	return ""
+}
+
+// retired lists, per dialect, the events earlier releases of hawkbell
+// registered and this one does not: Gemini CLI runs PreCompress before
+// every model request, compressing or not, so the entry cost a hook
+// process per request. A file that still has such an entry is an earlier
+// release's output, which install replaces, not an edited one.
+var retired = map[string][]hookio.HookEvent{
+	"gemini": {{Name: "PreCompress"}},
+}
+
 func checkJSON(t target, o Options, data []byte) check {
 	d, err := parseJSON(data)
 	if err != nil {
@@ -224,7 +291,8 @@ func checkJSON(t target, o Options, data []byte) check {
 		c.state = checkNone
 		return c
 	}
-	want, ok := wantFor(t, o, sc.binary(), false)
+	evs := eventsFor(t, o, sc.has)
+	want, ok := wantWith(t, o, sc.binary(), false, evs)
 	if !ok {
 		c.state, c.detail = checkModified, "the hawkbell entries name no binary hawkbell can recognise"
 		return c
@@ -235,10 +303,8 @@ func checkJSON(t target, o Options, data []byte) check {
 		c.state = checkOK
 	default:
 		c.state, c.detail = checkModified, diff
-		if old, ok := wantFor(t, o, sc.binary(), true); ok {
-			if st, _ := sc.compare(old, t.kind); st == contentOK {
-				c.detail = legacyDetailFor(t, o, sc.binary())
-			}
+		if d := earlierDetail(t, o, sc, evs); d != "" {
+			c.detail = d
 		}
 	}
 	if t.kind == kindFlat {
@@ -247,8 +313,23 @@ func checkJSON(t target, o Options, data []byte) check {
 			c.detail = joinNonEmpty(c.detail, `"version" is not 1, so the agent rejects the whole file`)
 		}
 	}
+	if c.state == checkOK && pinsHooksOn(t) {
+		switch pinOf(d) {
+		case pinAbsent:
+			c.state, c.detail = checkModified, unpinnedDetail
+		case pinOther:
+			c.detail = pinOtherNote
+		}
+	}
 	return c
 }
+
+// unpinnedDetail is the Status detail of a Gemini CLI system settings file
+// whose hawkbell entries are right but which does not set
+// hooksConfig.enabled: what releases before the pin wrote. It starts like
+// the other details for an earlier release's output, so an upgrade
+// recognises the file as one to write again.
+const unpinnedDetail = legacyPrefix + " that did not pin hooksConfig.enabled to true in the system settings (or the key was removed since): a user or project settings file can turn every hook off; install again to update"
 
 func checkTOML(t target, o Options, data []byte) check {
 	td, err := parseTOML(data)

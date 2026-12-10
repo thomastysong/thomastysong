@@ -501,7 +501,9 @@ func TestIngestDuringCloseIsAccounted(t *testing.T) {
 }
 
 // OTel prompt records without text (the agents' default) corroborate the
-// hook's prompt record instead of duplicating it.
+// hook's prompt record instead of duplicating it. Such a record names the
+// session and carries no call id, so it does not put its surface on the
+// account's session either (otelaccount_test.go).
 func TestOTelPromptWithoutTextCorroborates(t *testing.T) {
 	h := newHarness(t, func(c *config.Config, o *Options) { c.Privacy.Profile = "standard" })
 	h.ingest(hook(event.TypePromptSubmit, "op", prompt("refactor the parser")))
@@ -516,7 +518,7 @@ func TestOTelPromptWithoutTextCorroborates(t *testing.T) {
 		t.Errorf("one prompt, %d prompt.submit activity records:\n%s", n, dump(h.out.ofType(event.TypePromptSubmit)))
 	}
 	for _, s := range h.out.ofType(event.TypeSessionSummary) {
-		if s.Summary.Final && (s.Summary.Prompts != 1 || len(s.Summary.Surfaces) != 2) {
+		if s.Summary.Final && (s.Summary.Prompts != 1 || len(s.Summary.Surfaces) != 1 || s.Summary.Surfaces[0] != event.SourceHook) {
 			t.Errorf("summary counts %d prompts, surfaces %v", s.Summary.Prompts, s.Summary.Surfaces)
 		}
 	}

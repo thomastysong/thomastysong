@@ -71,10 +71,14 @@ type AgentProc struct {
 	// Bare records Claude Code bare mode (--bare or CLAUDE_CODE_SIMPLE).
 	// Managed-tier tool hooks still run under it, so it is not HookFree.
 	Bare bool
-	// HookFree is set when no hawkbell hook can be expected to fire: a
-	// documented hook-trust bypass (codex --dangerously-bypass-hook-trust),
-	// or an agent whose catalog entry has no hook dialect.
+	// HookFree is set when no hawkbell hook can be expected to fire: an
+	// agent whose catalog entry has no hook dialect.
 	HookFree bool
+	// HookTrustBypassed is set when the run accepts hooks without the
+	// agent's trust review (codex --dangerously-bypass-hook-trust). Hooks
+	// do run under it, so it is not HookFree; what it adds is that hooks
+	// from a repository run unreviewed.
+	HookTrustBypassed bool
 	// PersistenceFree is set when the run writes no transcript
 	// (--no-session-persistence, codex --ephemeral,
 	// CLAUDE_CODE_SKIP_PROMPT_HISTORY).

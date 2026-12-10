@@ -2,6 +2,7 @@ package transcript
 
 import (
 	"encoding/json"
+	"sort"
 	"strings"
 	"time"
 
@@ -17,6 +18,9 @@ import (
 // Each line is {"timestamp","type","payload"} (recorder.rs RolloutLineRef);
 // the item shapes are codex-rs/protocol/src/{protocol,models}.rs. The oldest
 // rollouts wrote response items at the top level without the envelope.
+// Checked on 2026-11-28 against 287 rollouts written by Codex CLI 0.172.0
+// with a local stand-in for the model API (6,377 lines, direct tools and
+// code mode): none of an unknown type.
 type codexParser struct{}
 
 func (codexParser) AgentID() string { return toolmap.AgentCodex }
@@ -84,17 +88,48 @@ type codexPayload struct {
 	Action    any    `json:"action"`
 
 	// event_msg
-	Message any    `json:"message"`
-	Kind    string `json:"kind"`
-	Reason  string `json:"reason"`
-	Item    *struct {
-		Type    string `json:"type"`
-		Content any    `json:"content"`
-	} `json:"item"`
-	ExitCode *int  `json:"exit_code"`
-	Duration any   `json:"duration"`
-	Success  *bool `json:"success"`
-	Result   any   `json:"result"`
+	Message     any            `json:"message"`
+	Kind        string         `json:"kind"`
+	Reason      string         `json:"reason"`
+	Item        *codexTurnItem `json:"item"`
+	StartedAtMS any            `json:"started_at_ms"`
+	ExitCode    *int           `json:"exit_code"`
+	Duration    any            `json:"duration"`
+	Success     *bool          `json:"success"`
+	Result      any            `json:"result"`
+}
+
+// codexTurnItem is the item of an item_completed event: a typed prompt, an
+// agent message, or one thing a turn did. The shapes of the three that are
+// tool activity are those Codex 0.172.0 writes (captured 2026-11-27); the
+// fields that differ by item type are left generic, so an item in a shape
+// this parser has not seen costs that item, not the line.
+type codexTurnItem struct {
+	Type    string `json:"type"`
+	ID      string `json:"id"`
+	Content any    `json:"content"`
+
+	// CommandExecution: {command: [shell, "-lc", script], source, status,
+	// aggregated_output, exit_code, duration}.
+	Command  any    `json:"command"`
+	Source   string `json:"source"`
+	Status   string `json:"status"`
+	Output   any    `json:"aggregated_output"`
+	ExitCode *int   `json:"exit_code"`
+	Duration any    `json:"duration"`
+
+	// FileChange: {changes: {path: {type, content | unified_diff}}, status,
+	// stdout, stderr}.
+	Changes any `json:"changes"`
+	Stdout  any `json:"stdout"`
+	Stderr  any `json:"stderr"`
+
+	// McpToolCall: {server, tool, arguments, status, result, duration}.
+	Server    string `json:"server"`
+	Tool      string `json:"tool"`
+	Arguments any    `json:"arguments"`
+	Result    any    `json:"result"`
+	Error     any    `json:"error"`
 }
 
 // Top-level rollout item types that carry nothing this parser emits.
@@ -135,6 +170,14 @@ reasoning_raw_content_delta collab_agent_spawn_begin collab_agent_spawn_end coll
 collab_agent_interaction_end collab_waiting_begin collab_waiting_end collab_close_begin collab_close_end
 collab_resume_begin collab_resume_end sub_agent_activity`)
 
+// codexTurnItemKnown are the turn item types that are not tool activity.
+// UserMessage and AgentMessage are in every 0.172.0 rollout.
+// UNVERIFIED: the others, which are the remaining TurnItem variants of
+// codex-rs/protocol/src/items.rs and were in no capture. An item type
+// outside this set and the three that are emitted counts as unknown.
+var codexTurnItemKnown = toSet(`UserMessage AgentMessage HookPrompt Plan Reasoning WebSearch ImageGeneration
+ContextCompaction`)
+
 func toSet(words string) map[string]bool {
 	m := map[string]bool{}
 	for _, w := range strings.Fields(words) {
@@ -164,7 +207,7 @@ func parseCodex(c *lineCtx) error {
 	switch rec.Type {
 	case "session_meta", "turn_context", "response_item", "event_msg":
 		if p == nil {
-			st.Unknown++
+			st.unknown(rec.Type)
 			return nil
 		}
 	}
@@ -199,7 +242,7 @@ func parseCodex(c *lineCtx) error {
 				return nil
 			}
 		}
-		st.Unknown++
+		st.unknown(rec.Type)
 	}
 	return nil
 }
@@ -215,7 +258,7 @@ func codexIsItem(t string) bool {
 
 func (c *lineCtx) codexMeta(m *codexPayload, recTS string, ts time.Time) {
 	if m.ID == "" {
-		c.st.Unknown++
+		c.st.unknown("session_meta")
 		return
 	}
 	st := c.st
@@ -447,6 +490,8 @@ func (c *lineCtx) codexItem(it *codexPayload, ts time.Time, flat bool) {
 			e = c.toolPre(ts, name, it.CallID, kind, server, tool, input)
 		}
 		c.codexPosture(e)
+		c.codexToolLabels(e)
+		c.codexCalled(it.CallID)
 	case "local_shell_call":
 		id := it.CallID
 		if id == "" {
@@ -454,6 +499,7 @@ func (c *lineCtx) codexItem(it *codexPayload, ts time.Time, flat bool) {
 		}
 		e := c.toolPre(ts, "local_shell", id, event.ToolShell, "", "", anyObject(it.Action))
 		c.codexPosture(e)
+		c.codexCalled(id)
 	case "web_search_call":
 		// Runs on the provider side and is recorded once, complete.
 		input := anyObject(it.Action)
@@ -499,7 +545,7 @@ func (c *lineCtx) codexItem(it *codexPayload, ts time.Time, flat bool) {
 				oc.Status, oc.Error = statusError, "tool_error"
 			}
 		}
-		c.toolPost(ts, it.CallID, text, oc)
+		c.codexToolLabels(c.toolPost(ts, it.CallID, text, oc))
 	case "message":
 		// In enveloped rollouts user-role messages are mostly context the
 		// CLI injects (AGENTS.md, environment); the typed prompt arrives as
@@ -511,7 +557,7 @@ func (c *lineCtx) codexItem(it *codexPayload, ts time.Time, flat bool) {
 		}
 	default:
 		if !codexItemKnown[it.Type] {
-			c.st.Unknown++
+			c.st.unknown("response_item:" + it.Type)
 		}
 	}
 }
@@ -642,10 +688,7 @@ func (c *lineCtx) codexEvent(ev *codexPayload, ts time.Time) {
 			c.codexPrompt(ts, anyString(ev.Message))
 		}
 	case "item_completed":
-		// Paginated history mode records the typed prompt as a turn item.
-		if ev.Item != nil && ev.Item.Type == "UserMessage" {
-			c.codexPrompt(ts, anyText(ev.Item.Content))
-		}
+		c.codexTurnItem(ev, ts)
 	case "task_started", "turn_started":
 		if ev.TurnID != "" {
 			st.setExtra("turn_id", clip(ev.TurnID, maxIDLen))
@@ -681,7 +724,7 @@ func (c *lineCtx) codexEvent(ev *codexPayload, ts time.Time) {
 		}
 	default:
 		if !codexEventKnown[ev.Type] {
-			st.Unknown++
+			st.unknown("event_msg:" + ev.Type)
 		}
 	}
 }
@@ -700,6 +743,302 @@ func (c *lineCtx) codexTurnEnd(p *codexPayload, ts time.Time, aborted bool) {
 		switch p.Reason {
 		case "interrupted", "replaced", "review_ended", "budget_limited":
 			e.Outcome.Error = p.Reason
+		}
+	}
+}
+
+// codexToolLabels marks a record of a tool Codex runs no hook for (the
+// code-mode wrapper, write_stdin), so that the missing hook record is not
+// read as a hook that was bypassed, and a record whose command is text
+// typed into a process that was already running. The result of a call is
+// marked from the tool's name, which is what survives a restart.
+func (c *lineCtx) codexToolLabels(e *event.Event) {
+	if e == nil || e.Tool == nil {
+		return
+	}
+	if toolmap.NoHook(c.agent, e.Tool.Name) {
+		c.label(e, toolmap.LabelNoHook, "true")
+	}
+	if toolmap.TypedInput(c.agent, e.Tool.Name) && e.Target != nil && e.Target.Command != "" {
+		c.label(e, toolmap.LabelCommandVia, "stdin")
+	}
+}
+
+// codexCallSeen prefixes the ids of tool calls in the file's set of ids
+// already turned into records.
+const codexCallSeen = "call:"
+
+// codexCalled notes that a record of the call with this id has been made
+// from the model's own call record.
+func (c *lineCtx) codexCalled(id string) {
+	if id != "" {
+		c.st.remember(codexCallSeen + clip(id, maxIDLen))
+	}
+}
+
+// codexTurnItem handles an item_completed event.
+//
+// Paginated history mode records the typed prompt as a UserMessage item.
+//
+// CommandExecution, FileChange and McpToolCall items are what a turn ran.
+// When the model calls tools directly, the item carries the id of the
+// model's call (function_call, custom_tool_call), which has produced the
+// record already; the item then only completes the result with the exit
+// code and duration. In code mode the model's one call is the "exec"
+// wrapper, whose input is JavaScript, and the commands, patches and MCP
+// calls that script made exist only as these items, under ids of their own
+// ("exec-<uuid>", the tool_use_id Codex gives its hooks for the same
+// call). An item is written when its work is done, so the call and its
+// result are emitted together, once per id.
+func (c *lineCtx) codexTurnItem(ev *codexPayload, ts time.Time) {
+	it := ev.Item
+	if it == nil {
+		c.st.unknown("item")
+		return
+	}
+	switch it.Type {
+	case "UserMessage":
+		c.codexPrompt(ts, anyText(it.Content))
+		return
+	case "CommandExecution":
+		// UNVERIFIED: the tag of ExecCommandSource::UserShell, a command
+		// the user ran from the prompt line. It is not the agent's call.
+		if it.Source == "user_shell" {
+			return
+		}
+	case "FileChange":
+	case "McpToolCall":
+		if it.Server == "" {
+			c.st.unknown("item:" + it.Type)
+			return
+		}
+	default:
+		if !codexTurnItemKnown[it.Type] {
+			c.st.unknown("item:" + it.Type)
+		}
+		return
+	}
+	id := clip(it.ID, maxIDLen)
+	if id == "" {
+		// Nothing to pair the record with its hook twin, or to tell a
+		// repeated item from a new one.
+		c.st.unknown("item:" + it.Type)
+		return
+	}
+	if c.st.remember(codexCallSeen + id) {
+		if c.st.Pending[id] != nil {
+			// The call's result has not been written yet.
+			h := c.st.hint(id)
+			if it.ExitCode != nil {
+				h.exit = it.ExitCode
+			}
+			if d := anyDuration(it.Duration); d > 0 {
+				h.durMS = d
+			}
+			if it.Status == "failed" {
+				failed := true
+				h.failed = &failed
+			}
+		}
+		return
+	}
+
+	started := codexItemStart(ev.StartedAtMS, ts)
+	var pre *event.Event
+	var out string
+	oc := codexItemOutcome(it.Status, it.ExitCode)
+	switch it.Type {
+	case "CommandExecution":
+		// Named as the tool that runs commands in this mode; the hook
+		// calls the same call "Bash" with {"command": <script>}, the
+		// shape the input is given here so both surfaces hash it alike.
+		pre = c.toolPre(started, "exec_command", id, event.ToolShell, "", "", codexCommandInput(it.Command))
+		out = anyString(it.Output)
+	case "FileChange":
+		var input map[string]any
+		if patch := codexChangesPatch(it.Changes); patch != "" {
+			input = map[string]any{"input": patch}
+		}
+		pre = c.toolPre(started, "apply_patch", id, event.ToolFileEdit, "", "", input)
+		out = strings.TrimSpace(anyString(it.Stdout) + "\n" + anyString(it.Stderr))
+	case "McpToolCall":
+		name := "mcp__" + it.Server
+		if it.Tool != "" {
+			name += "__" + it.Tool
+		}
+		pre = c.toolPre(started, name, id, event.ToolMCP, it.Server, it.Tool, anyObject(it.Arguments))
+		res := anyObject(it.Result)
+		out = codexOutputText(it.Result)
+		if out == "" {
+			out = anyString(anyObject(it.Error)["message"])
+		}
+		if (anyBool(res["isError"]) || it.Error != nil) && oc.Status != statusError {
+			oc.Status, oc.Error = statusError, "tool_error"
+		}
+	}
+	c.codexPosture(pre)
+	oc.DurationMS = anyDuration(it.Duration)
+	c.toolPost(ts, id, out, oc)
+}
+
+// codexItemStart returns when a turn item started: the event's
+// started_at_ms when it is a plausible time before the record's own, else
+// the record's time.
+func codexItemStart(v any, ts time.Time) time.Time {
+	ms, ok := v.(float64)
+	if !ok || ts.IsZero() || !(ms > 0 && ms < 1e14) {
+		return ts
+	}
+	start := time.UnixMilli(int64(ms)).UTC()
+	if start.After(ts) || ts.Sub(start) > 7*24*time.Hour {
+		return ts
+	}
+	return start
+}
+
+// codexItemOutcome maps a turn item's status (completed | failed | declined
+// | in_progress) and exit code to an outcome.
+func codexItemOutcome(status string, exit *int) *event.Outcome {
+	oc := &event.Outcome{Status: statusUnknown}
+	switch status {
+	case "completed":
+		oc.Status = statusOK
+	case "failed":
+		oc.Status, oc.Error = statusError, "tool_error"
+	case "declined":
+		// Refused before it ran; the item does not say by whom.
+		return &event.Outcome{Status: statusDenied, Decision: "deny"}
+	}
+	if exit != nil {
+		oc.ExitCode = exit
+		if *exit != 0 {
+			oc.Status, oc.Error = statusError, "exit_code"
+		} else if oc.Status == statusUnknown {
+			oc.Status = statusOK
+		}
+	}
+	return oc
+}
+
+// codexCommandInput renders a CommandExecution item's command as the tool
+// input {"command": <command line>}: the script of a [shell, "-lc", script]
+// argv, any other argv quoted, or the string when it is one.
+func codexCommandInput(v any) map[string]any {
+	line := ""
+	switch t := v.(type) {
+	case string:
+		line = t
+	case []any:
+		argv := make([]string, 0, len(t))
+		for _, a := range t {
+			if s, ok := a.(string); ok && len(argv) < 4096 {
+				argv = append(argv, s)
+			}
+		}
+		line = toolmap.CommandFromArgv(argv)
+	}
+	if line == "" {
+		return nil
+	}
+	return map[string]any{"command": line}
+}
+
+// Bounds on the patch rebuilt from a FileChange item.
+const (
+	codexMaxChanges = 64      // files kept, the number of paths a record lists
+	codexMaxPatch   = 1 << 20 // bytes of content and hunk lines
+)
+
+// codexChangesPatch renders the changes of a FileChange item
+// ({path: {"type":"add","content"} | {"type":"delete"} | {"type":"update",
+// "unified_diff","move_path"}}) as the apply_patch envelope that makes
+// them, so a file change made from code mode is the same record, with the
+// same content to analyse, as an apply_patch call made directly. Paths are
+// in sorted order (the item is an object, which has none).
+// UNVERIFIED: the delete and update shapes, read from FileChange in
+// codex-rs/protocol/src/protocol.rs; only "add" was in a capture. A change
+// of any other type is listed as an update without hunks: the file was
+// touched.
+func codexChangesPatch(v any) string {
+	changes := anyObject(v)
+	if len(changes) == 0 {
+		return ""
+	}
+	paths := make([]string, 0, len(changes))
+	for p, ch := range changes {
+		if codexPatchPath(p) && anyObject(ch) != nil {
+			paths = append(paths, p)
+		}
+	}
+	if len(paths) == 0 {
+		return ""
+	}
+	sort.Strings(paths)
+	if len(paths) > codexMaxChanges {
+		paths = paths[:codexMaxChanges]
+	}
+	var b strings.Builder
+	b.WriteString("*** Begin Patch\n")
+	for _, p := range paths {
+		ch := anyObject(changes[p])
+		switch typ, _ := ch["type"].(string); typ {
+		case "add":
+			b.WriteString("*** Add File: " + p + "\n")
+			content := anyString(ch["content"])
+			for content != "" && b.Len() < codexMaxPatch {
+				line := content
+				if i := strings.IndexByte(content, '\n'); i >= 0 {
+					line, content = content[:i], content[i+1:]
+				} else {
+					content = ""
+				}
+				b.WriteString("+" + strings.TrimSuffix(line, "\r") + "\n")
+			}
+		case "delete":
+			b.WriteString("*** Delete File: " + p + "\n")
+		default:
+			b.WriteString("*** Update File: " + p + "\n")
+			if to := anyString(ch["move_path"]); codexPatchPath(to) {
+				b.WriteString("*** Move to: " + to + "\n")
+			}
+			codexWriteHunks(&b, anyString(ch["unified_diff"]))
+		}
+	}
+	b.WriteString("*** End Patch\n")
+	return b.String()
+}
+
+// codexPatchPath reports whether p can be a path line of a patch: not
+// empty, bounded, and on one line, so it cannot add lines of its own.
+func codexPatchPath(p string) bool {
+	return p != "" && len(p) <= maxCWDLen && !strings.ContainsAny(p, "\r\n")
+}
+
+// codexWriteHunks appends the hunks of a unified diff in apply_patch form:
+// "@@ -a,b +c,d @@" becomes a bare "@@" (apply_patch reads what follows
+// the marker as a line to anchor on), context, added and removed lines are
+// kept, and file header lines, "\ No newline at end of file" and anything
+// else that is not a change line are dropped.
+func codexWriteHunks(b *strings.Builder, diff string) {
+	inHunk := false
+	for diff != "" && b.Len() < codexMaxPatch {
+		line := diff
+		if i := strings.IndexByte(diff, '\n'); i >= 0 {
+			line, diff = diff[:i], diff[i+1:]
+		} else {
+			diff = ""
+		}
+		line = strings.TrimSuffix(line, "\r")
+		switch {
+		case strings.HasPrefix(line, "@@"):
+			inHunk = true
+			b.WriteString("@@\n")
+		case !inHunk:
+			// "--- a/x" and "+++ b/x" come before the first hunk.
+		case line == "":
+			b.WriteString(" \n")
+		case line[0] == ' ' || line[0] == '+' || line[0] == '-':
+			b.WriteString(line + "\n")
 		}
 	}
 }

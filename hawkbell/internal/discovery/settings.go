@@ -90,7 +90,7 @@ func (s *scanner) scanManagedFacts() {
 		for _, st := range p.Settings {
 			switch st.Format {
 			case "env":
-				continue // a process property: the process monitor's job
+				continue // a process property, not a file: not evaluated here
 			case "registry":
 				if s.goos != "windows" {
 					continue

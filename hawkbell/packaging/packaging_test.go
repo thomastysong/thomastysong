@@ -882,7 +882,9 @@ func TestDaemonSet(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ConfigMap hawkbell.yaml: %v", err)
 	}
-	if cfg.DataDir != "/var/lib/hawkbell" || !cfg.Output.Stdout || cfg.Privacy.Profile != "minimal" {
+	// The data directory is a subdirectory of the emptyDir, never the mount
+	// point (TestNodeSensorDataDirBelowEmptyDir).
+	if cfg.DataDir != "/var/lib/hawkbell/data" || !cfg.Output.Stdout || cfg.Privacy.Profile != "minimal" {
 		t.Errorf("ConfigMap config: data_dir %q stdout %v profile %q", cfg.DataDir, cfg.Output.Stdout, cfg.Privacy.Profile)
 	}
 	if config.On(cfg.Sources.Transcripts.Enabled, true) || config.On(cfg.Sources.Scan.Enabled, true) || !config.On(cfg.Sources.Processes.Enabled, true) {
@@ -890,12 +892,12 @@ func TestDaemonSet(t *testing.T) {
 	}
 	// The in-image configuration the examples write.
 	for _, rel := range []string{"deploy/kubernetes/in-image/Dockerfile.example", "deploy/kubernetes/in-image/devcontainer-feature/install.sh"} {
-		if !strings.Contains(read(t, rel), `printf 'data_dir: /var/lib/hawkbell\noutput:\n  stdout: true\n'`) {
+		if !strings.Contains(read(t, rel), `printf 'data_dir: /var/lib/hawkbell/data\noutput:\n  stdout: true\n'`) {
 			t.Errorf("%s: in-image configuration changed; check it with config.Load", rel)
 		}
 	}
 	f2 := filepath.Join(t.TempDir(), "in-image.yaml")
-	if err := os.WriteFile(f2, []byte("data_dir: /var/lib/hawkbell\noutput:\n  stdout: true\n"), 0o600); err != nil {
+	if err := os.WriteFile(f2, []byte("data_dir: /var/lib/hawkbell/data\noutput:\n  stdout: true\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := config.Load(f2, "/var/lib/hawkbell"); err != nil {

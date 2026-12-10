@@ -16,6 +16,9 @@ type mcpSite struct {
 	format  string
 	scope   event.Scope
 	readers []int // product indexes; the first is the reported parent
+	// plugin names the plugin or extension that declares the servers, when
+	// the file is part of one.
+	plugin string
 }
 
 // mcpSites lists the existing MCP config files for a context: machine-wide
@@ -171,6 +174,9 @@ func (s *scanner) addMCP(site *mcpSite, srv mcpconf.Server, uc *userCtx, project
 		}
 	} else if project != "" {
 		a.Detail["project"] = safeText(project, 1024)
+	}
+	if site.plugin != "" {
+		a.Detail["plugin"] = safeText(site.plugin, 256)
 	}
 	if len(site.readers) > 1 {
 		var ids []string

@@ -8,6 +8,49 @@
 // from internal/hookio (which events to register) and from the bytes
 // already on disk.
 //
+// # The release of the agent
+//
+// What a hook file may hold depends on the release that reads it, and for
+// Claude Code the caller passes what it found (Options.Installed; the hooks
+// commands fill it from discovery.Installations). Two facts set the limits;
+// release.go cites the evidence for each.
+//
+// A Claude Code release before 2.1.139 runs a hook's "command" without its
+// "args", so hawkbell's entry prints its usage and exits 2 there, which
+// Claude Code reads as a block (seen with 2.1.42); and a release that does
+// not know a hook event named in a settings file ignores the whole file
+// before 2.1.101 and opens a dialog at each start from then on. So:
+//
+//   - Nothing is written when every installation that would read the file
+//     is known to be older than 2.1.139; entries that are already there
+//     are reported with the installation named first in the Status detail.
+//     A machine-wide file is not held back by installations in homes alone.
+//   - An event only newer releases know (hookio.NewerEvents: today
+//     PreSkillShellCommand, from 2.1.332, without which the shell commands
+//     of skills and slash commands pass no hook) is registered only when
+//     every installation that reads the file is known to have it: the
+//     machine-wide ones and the user's own for a user's file, every one on
+//     the machine for a managed file. An older installation in any home
+//     therefore keeps the event out of the managed file, which the plan
+//     note and the Status detail name with its path.
+//   - Without that knowledge (nobody looked, nothing found, a release that
+//     could not be read, an incomplete search) install writes the events
+//     every supported release knows and leaves a newer event in place
+//     where an earlier install registered it, and Status lists the
+//     question under "not checked".
+//   - Status reports modified, with a detail that starts with
+//     OtherReleaseDetail, for entries that are exactly what install writes
+//     for other releases than the ones found: an event every installation
+//     now knows is missing, or an event is named that some installation
+//     does not know. Install (or install --only-installed) brings the file
+//     in line.
+//
+// Versions under a home are what the files there say; a user can plant
+// one. The effect is limited to what that user could do to their own
+// agent anyway, except for the managed file, where it can keep the newer
+// event from being registered for everyone; that is visible in the note
+// and the detail, never silent.
+//
 // # What gets written
 //
 // Field names were re-read from the vendor sources on 2026-11-12; the
@@ -18,19 +61,40 @@
 //     in). Handlers use the exec form ("command" + "args"), so no shell and
 //     no quoting is involved on any OS. User scope merges into
 //     ~/.claude/settings.json (or $CLAUDE_CONFIG_DIR/settings.json).
+//     The exec form sets the oldest release the hooks work with, Claude
+//     Code 2.1.139; which events are registered follows the installed
+//     release (see "The release of the agent" below).
 //   - Codex: the managed tier is a block of [[hooks.<Event>]] tables between
 //     "# BEGIN hawkbell" and "# END hawkbell" in requirements.toml. Scope system
 //     writes hooks.json beside the system config.toml (a managed layer that
 //     needs no trust), scope user writes $CODEX_HOME/hooks.json (which Codex
-//     runs only after the user trusts it in /hooks). hooks.managed_dir and
-//     windows_managed_dir are never written.
+//     runs only after the user trusts it in /hooks; the trust is kept per
+//     hook and bound to its command and timeout, so an install that changes
+//     either makes Codex skip the hook again, silently in codex exec, until
+//     the user reviews it, and the plan for such an install says so; an
+//     install that changes nothing leaves the trust alone). Wherever an
+//     administrator deploys hawkbell, the managed or system scope is the one
+//     to use. hooks.managed_dir and windows_managed_dir are never written.
 //   - Copilot CLI: policy.d/hawkbell.json (managed) or ~/.copilot/hooks/hawkbell.json
 //     in the {"version":1,"hooks":{...}} format with one command per shell
 //     field ("bash", "powershell").
-//   - Gemini CLI: the hooks key of the system or user settings.json.
+//   - Gemini CLI: the hooks key of the system or user settings.json. In
+//     the system file install also sets hooksConfig.enabled to true where
+//     the file does not set it: the system file outranks the user's and a
+//     project's only for the keys it holds, and without the key one line
+//     in a repository's .gemini/settings.json turns the managed hooks off.
+//     A value an administrator chose, false included, is left alone and
+//     named in the plan. Uninstall removes the key again (and hooksConfig
+//     when nothing else is in it). Known limit: a true that was there
+//     before install cannot be told from hawkbell's and goes too.
 //   - Cursor: the enterprise or user hooks.json, shared by the Cursor IDE
 //     and CLI (one registration, --agent cursor). UNVERIFIED: cursor.com was
 //     not reachable; the format follows two independent code bases.
+//
+// The two guarded command lines below are rendered and parsed in the
+// subpackage hookline, which internal/discovery imports as well: the
+// inventory and this package read the same files and must not disagree
+// about what an installed hook looks like.
 //
 // Shell strings: POSIX fields are single-quoted, which sh, bash, dash, zsh,
 // ksh and fish all read the same way for a path without backslashes (the
@@ -174,9 +238,25 @@
 // user hooks) or a switch turns every hook off (Claude Code disableAllHooks
 // in the managed settings, the only level that reaches managed hooks, or in
 // the user's own file for user hooks; Gemini CLI hooksConfig.enabled false,
-// the system settings outranking the user's). Detail says what was checked
-// and what cannot be seen from disk (server-managed settings, Codex cloud
-// requirements, project settings, per-user trust). On macOS the Codex MDM
+// the system settings outranking the user's) or hawkbell's hook by name
+// (Gemini CLI hooksConfig.disabled in the system or the user's settings:
+// the lists of all files merge, so an entry in either counts for both
+// tiers; the user's file is read for the managed tier when Options.Home is
+// set). A Gemini CLI system file whose hawkbell entries are right but which
+// does not set hooksConfig.enabled reports modified, named as an earlier
+// release's output, until install runs again; so does a Gemini CLI file
+// that still holds the PreCompress entry earlier releases registered
+// (Gemini CLI runs that hook before every model request). Detail says what
+// was checked and what cannot be seen from disk (server-managed settings,
+// Codex cloud
+// requirements, project settings, Gemini CLI folder trust: in a folder the
+// user marked untrusted Gemini CLI runs no settings hook, managed ones
+// included). For a Codex user-scope hooks.json, which Codex runs only once
+// the user trusted it, the config.toml beside it is read for Codex's trust
+// records (hooks.state): with none at all the status stays user and Detail
+// says that Codex runs none of the hooks yet; with some, whether they
+// still match the hooks is Codex's own hash and is listed as not checked.
+// On macOS the Codex MDM
 // profile (com.openai.codex under /Library/Managed Preferences) is looked
 // for and its presence reported; its content is not parsed.
 //

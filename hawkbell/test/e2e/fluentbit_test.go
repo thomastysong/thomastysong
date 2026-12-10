@@ -12,6 +12,11 @@
 // and the measuring tests (HTTPStatus, TailDBLoss, TailDBLocking,
 // StorageMetricsStartup) record what Fluent Bit does and print the numbers
 // with -v; results are in deploy/fluent-bit/VERIFIED.md.
+//
+// TestFluentBitKubernetesFragment runs deploy/fluent-bit/kubernetes.yaml
+// over the node sensor's container log as a node stores it, in containerd's
+// CRI format and in Docker's json-file format (no cluster: the files are
+// written by the test).
 package e2e
 
 import (
@@ -997,6 +1002,339 @@ func TestFluentBitOversizeRecord(t *testing.T) {
 	defer rcv.mu.Unlock()
 	if tr, _ := rcv.extra[e.ID]["truncated"].([]any); len(tr) == 0 {
 		t.Errorf("shrunk record does not list truncated fields: %v", rcv.extra[e.ID]["truncated"])
+	}
+}
+
+// k8sChunk is where a container runtime splits a long line: containerd's
+// max_container_log_line_size and Docker's json-file driver both default to
+// 16 KiB.
+const k8sChunk = 16 << 10
+
+// k8sFrame frames one line a container wrote the way the node's runtime
+// stores it in the container's log file. format "cri" is containerd's and
+// CRI-O's: "<time> <stream> <P|F> <text>", P for every piece of a long line
+// but the last. format "docker" is the json-file driver's: one JSON object
+// per piece, the last one's "log" ending in a newline.
+func k8sFrame(format, stream, line string, at time.Time) string {
+	var b strings.Builder
+	ts := at.UTC().Format("2006-01-02T15:04:05.000000000Z")
+	for first := true; first || line != ""; first = false {
+		piece := line
+		if len(piece) > k8sChunk {
+			piece = piece[:k8sChunk]
+		}
+		line = line[len(piece):]
+		last := line == ""
+		if format == "cri" {
+			flag := "P"
+			if last {
+				flag = "F"
+			}
+			fmt.Fprintf(&b, "%s %s %s %s\n", ts, stream, flag, piece)
+			continue
+		}
+		if last {
+			piece += "\n"
+		}
+		j, _ := json.Marshal(struct {
+			Log    string `json:"log"`
+			Stream string `json:"stream"`
+			Time   string `json:"time"`
+		}{piece, stream, ts})
+		b.Write(j)
+		b.WriteByte('\n')
+	}
+	return b.String()
+}
+
+// k8sNode lays out /var/log as a kubelet does: the log under
+// pods/<namespace>_<pod>_<uid>/<container>/0.log and the name the fragment
+// tails, containers/<pod>_<namespace>_<container>-<id>.log, a symbolic link
+// to it.
+func k8sNode(t *testing.T, logDir, namespace, pod, container, body string) {
+	t.Helper()
+	rel := filepath.Join("pods", namespace+"_"+pod+"_0b7c7a0e-52f6-4d0a-9f43-1c2d3e4f5a6b", container)
+	if err := os.MkdirAll(filepath.Join(logDir, rel), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(logDir, "containers"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(logDir, rel, "0.log"), []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(logDir, "containers", pod+"_"+namespace+"_"+container+"-"+strings.Repeat("ab12", 16)+".log")
+	if err := os.Symlink(filepath.Join("/var/log", rel, "0.log"), link); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// k8sFluentBit runs the image on the unmodified kubernetes.yaml with the
+// given outputs, logDir as the node's /var/log (read-only) and the tail
+// database on stateDir (the hostPath the fragment asks for).
+func k8sFluentBit(t *testing.T, logDir, stateDir, outputs string) (start func(), stop func(graceful bool), logs func() string) {
+	t.Helper()
+	cfg := t.TempDir()
+	frag, err := os.ReadFile(filepath.Join(repoRoot(t), "deploy", "fluent-bit", "kubernetes.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	main := `service:
+  flush: 1
+  grace: 2
+  log_level: info
+  storage.path: /var/lib/fluent-bit/storage
+  storage.sync: normal
+  scheduler.base: 1
+  scheduler.cap: 2
+includes:
+  - kubernetes.yaml
+  - outputs.yaml
+`
+	for name, body := range map[string][]byte{"kubernetes.yaml": frag, "main.yaml": []byte(main), "outputs.yaml": []byte(outputs)} {
+		if err := os.WriteFile(filepath.Join(cfg, name), body, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	name := fmt.Sprintf("hawkbell-e2e-k8s-%d", time.Now().UnixNano())
+	t.Cleanup(func() { exec.Command("docker", "rm", "-f", name).Run() })
+	start = func() {
+		t.Helper()
+		exec.Command("docker", "rm", "-f", name).Run()
+		out, err := exec.Command("docker", "run", "-d", "--name", name, "--network", "host",
+			"-v", cfg+":/cfg:ro", "-v", logDir+":/var/log:ro", "-v", stateDir+":/var/lib/fluent-bit",
+			image, "/fluent-bit/bin/fluent-bit", "-c", "/cfg/main.yaml").CombinedOutput()
+		if err != nil {
+			t.Fatalf("docker run: %v %s", err, out)
+		}
+	}
+	stop = func(graceful bool) {
+		if graceful {
+			exec.Command("docker", "stop", "-t", "10", name).Run()
+		} else {
+			exec.Command("docker", "kill", "-s", "KILL", name).Run()
+		}
+		exec.Command("docker", "rm", "-f", name).Run()
+	}
+	logs = func() string {
+		out, _ := exec.Command("docker", "logs", name).CombinedOutput()
+		return string(out)
+	}
+	return start, stop, logs
+}
+
+// k8sStdout is what the node sensor writes to its stdout for evs: one line
+// per record, from the daemon's own stdout sink.
+func k8sStdout(t *testing.T, evs []*event.Event) []string {
+	t.Helper()
+	var buf bytes.Buffer
+	if err := sink.NewStdout(&buf, "native").Write(evs); err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSuffix(buf.String(), "\n"), "\n")
+	if len(lines) != len(evs) {
+		t.Fatalf("%d lines for %d events", len(lines), len(evs))
+	}
+	return lines
+}
+
+// TestFluentBitKubernetesFragment: deploy/fluent-bit/kubernetes.yaml, as
+// shipped, over the node sensor's container log in both formats a node
+// writes. Every record on the sensor's stdout must arrive parsed, tagged
+// hawkbell.<kind>, with its own timestamp as event time, a record longer
+// than the runtime's 16 KiB line limit put together again; the daemon's log
+// lines on stderr and other pods' logs must not arrive at all; a stdout
+// line that is not a record must be visible as hawkbell.parse_error. The
+// fragment once named the wrong key and parsed nothing: every line stayed
+// on the input tag as the runtime's envelope.
+func TestFluentBitKubernetesFragment(t *testing.T) {
+	requireFluentBit(t)
+	base := time.Date(2026, 11, 27, 21, 23, 36, 0, time.UTC) // whole second: the fraction must still be written
+	kinds := []event.Kind{event.KindActivity, event.KindDetection, event.KindHealth, event.KindSummary, event.KindPosture, event.KindInventory}
+	for _, format := range []string{"cri", "docker"} {
+		t.Run(format, func(t *testing.T) {
+			var evs []*event.Event
+			for i, k := range kinds {
+				evs = append(evs, mkEvent(k, i, base.Add(time.Duration(i)*time.Second)))
+			}
+			// Longer than one runtime line: stored in three pieces.
+			long := mkEvent(event.KindActivity, 100, base.Add(10*time.Second))
+			long.Target.Command = "echo " + strings.Repeat("A", 2*k8sChunk+500)
+			evs = append(evs, long)
+			lines := k8sStdout(t, evs)
+			if len(lines[len(lines)-1]) <= 2*k8sChunk {
+				t.Fatalf("the long record is %d bytes: not split in three", len(lines[len(lines)-1]))
+			}
+
+			stderr := `{"time":"2026-11-27T21:23:35.9Z","level":"INFO","msg":"hawkbell starting","kind":"detection","id":"stderr-line"}`
+			var body strings.Builder
+			body.WriteString(k8sFrame(format, "stderr", stderr, base))
+			for i, l := range lines {
+				body.WriteString(k8sFrame(format, "stdout", l, base.Add(time.Duration(i)*time.Second)))
+				if i == 2 {
+					body.WriteString(k8sFrame(format, "stderr", stderr, base))
+					body.WriteString(k8sFrame(format, "stdout", "not json at all", base))
+				}
+			}
+			logDir, stateDir := t.TempDir(), t.TempDir()
+			os.Chmod(logDir, 0o755)
+			k8sNode(t, logDir, "hawkbell", "hawkbell-node-sensor-x7k2p", "hawkbell", body.String())
+			// Other pods' logs hold lines that would pass for records: a
+			// workload in another namespace, and one named like the sensor.
+			foreign := mkEvent(event.KindDetection, 200, base)
+			other := k8sFrame(format, "stdout", k8sStdout(t, []*event.Event{foreign})[0], base)
+			k8sNode(t, logDir, "default", "web-1", "app", other)
+			k8sNode(t, logDir, "default", "hawkbell-node-sensor-fake", "hawkbell", other)
+
+			port := freePort(t)
+			rcv := newReceiver()
+			rcv.start(t, port)
+			defer rcv.stop()
+			start, _, logs := k8sFluentBit(t, logDir, stateDir, "pipeline:\n  outputs:\n"+httpOutput("all", "match: 'hawkbell.*'", port))
+			start()
+			waitFor(t, 60*time.Second, func() bool { return rcv.unique() >= len(evs)+1 }, func() string {
+				rcv.mu.Lock()
+				defer rcv.mu.Unlock()
+				return fmt.Sprintf("%d of %d records arrived; tags %v\n%s", len(rcv.ids), len(evs)+1, rcv.tags, logs())
+			})
+			time.Sleep(3 * time.Second) // anything that should not arrive has had its chance
+			rcv.mu.Lock()
+			defer rcv.mu.Unlock()
+			for i, e := range evs {
+				if tag := rcv.tags[e.ID]; tag != "hawkbell."+string(e.Kind) {
+					t.Errorf("record %d (%s): tag %q, want hawkbell.%s", i, e.Kind, tag, e.Kind)
+				}
+				if n := rcv.ids[e.ID]; n != 1 {
+					t.Errorf("record %d (%s) arrived %d times", i, e.Kind, n)
+				}
+				want := float64(e.TS.UnixNano()) / 1e9
+				if d := rcv.dates[e.ID]; d < want-0.001 || d > want+0.001 {
+					t.Errorf("record %d (%s): event time %f, want %f (the runtime's or ingestion time used?)", i, e.Kind, d, want)
+				}
+			}
+			tgt, _ := rcv.extra[long.ID]["target"].(map[string]any)
+			if cmd, _ := tgt["command"].(string); cmd != long.Target.Command {
+				t.Errorf("the record split by the runtime arrived with a command of %d bytes, want %d", len(cmd), len(long.Target.Command))
+			}
+			var parseErrors int
+			for id, tag := range rcv.tags {
+				switch {
+				case strings.HasPrefix(id, "parse_error:not json at all"):
+					parseErrors++
+					if tag != "hawkbell.parse_error" {
+						t.Errorf("the stdout line that is not a record has tag %q, want hawkbell.parse_error", tag)
+					}
+				case tag == "hawkbell.k8s" || tag == "hawkbell.parse_error" || id == "" || id == "stderr-line" || id == foreign.ID:
+					t.Errorf("arrived and should not have: tag %q id %q record %v", tag, id, rcv.extra[id])
+				}
+			}
+			if parseErrors != 1 {
+				t.Errorf("%d parse_error records, want 1", parseErrors)
+			}
+			if len(rcv.ids) != len(evs)+1 {
+				t.Errorf("%d distinct records arrived, want %d", len(rcv.ids), len(evs)+1)
+			}
+			if !t.Failed() {
+				t.Logf("EVIDENCE kubernetes.yaml over a %s log: %d of %d stdout records parsed and tagged by kind (one stored by the runtime in 3 pieces), 1 unparsable stdout line on hawkbell.parse_error, 2 stderr lines and 2 other pods' logs not delivered", format, len(evs), len(evs))
+			}
+		})
+	}
+}
+
+// TestFluentBitKubernetesFragmentRestart: Fluent Bit restarts on the node,
+// with its state directory kept (the hostPath the fragment asks for).
+//
+// A restart with nothing new to read must deliver nothing again. The
+// kubelet's /var/log/containers entries are symbolic links, and with
+// db.compare_filename, which the fragment once set as the outbox inputs
+// do, Fluent Bit 5.2.0 did not find such a file in its tail database again
+// and read it from the head at every start.
+//
+// Records read while the destination is unreachable must arrive after a
+// restart. The fragment moves each record to its hawkbell.<kind> tag with
+// rewrite_tag, and the records then wait in that filter's own buffer: in
+// memory unless emitter_storage.type says otherwise, where a restart loses
+// everything read and not yet delivered, although the tail input buffers
+// on the file system.
+func TestFluentBitKubernetesFragmentRestart(t *testing.T) {
+	requireFluentBit(t)
+	const n, more = 500, 300
+	for _, graceful := range []bool{false, true} {
+		t.Run(map[bool]string{false: "SIGKILL", true: "graceful stop"}[graceful], func(t *testing.T) {
+			now := time.Now().UTC()
+			frame := func(from, count int) string {
+				var evs []*event.Event
+				for i := from; i < from+count; i++ {
+					evs = append(evs, mkEvent(event.KindDetection, i, now.Add(time.Duration(i)*time.Microsecond)))
+				}
+				var b strings.Builder
+				for _, l := range k8sStdout(t, evs) {
+					b.WriteString(k8sFrame("cri", "stdout", l, now))
+				}
+				return b.String()
+			}
+			logDir, stateDir := t.TempDir(), t.TempDir()
+			os.Chmod(logDir, 0o755)
+			k8sNode(t, logDir, "hawkbell", "hawkbell-node-sensor-x7k2p", "hawkbell", frame(0, n))
+			logFile := mustGlob(t, filepath.Join(logDir, "pods", "*", "hawkbell", "0.log"))
+			readTo := func(size int64) func() bool {
+				return func() bool {
+					db, err := sql.Open("sqlite", "file:"+filepath.Join(stateDir, "hawkbell-node.db")+"?mode=ro")
+					if err != nil {
+						return false
+					}
+					defer db.Close()
+					var off int64
+					return db.QueryRow("select max(offset) from in_tail_files").Scan(&off) == nil && off >= size
+				}
+			}
+			port := freePort(t)
+			start, stop, logs := k8sFluentBit(t, logDir, stateDir, "pipeline:\n  outputs:\n"+httpOutput("siem", "match: 'hawkbell.*'", port))
+
+			// Destination up: everything arrives once.
+			rcv := newReceiver()
+			rcv.start(t, port)
+			start()
+			waitFor(t, 60*time.Second, func() bool { return rcv.unique() >= n }, func() string {
+				return fmt.Sprintf("delivered %d of %d\n%s", rcv.unique(), n, logs())
+			})
+
+			// A restart with nothing new: nothing arrives again.
+			stop(true)
+			start()
+			waitFor(t, 30*time.Second, func() bool { return strings.Contains(logs(), "inotify_fs_add") }, func() string { return "the tail input did not start\n" + logs() })
+			time.Sleep(5 * time.Second)
+			if got := rcv.total(); got != n {
+				t.Errorf("after a restart with nothing new to read, %d records had arrived for %d written: the log was read again from its head", got, n)
+			}
+
+			// Destination down: more records are read, Fluent Bit stops,
+			// the destination comes back, Fluent Bit starts.
+			rcv.stop()
+			f, err := os.OpenFile(logFile, os.O_APPEND|os.O_WRONLY, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.WriteString(frame(n, more))
+			f.Close()
+			fi, _ := os.Stat(logFile)
+			waitFor(t, 60*time.Second, readTo(fi.Size()), func() string { return "the appended records were not read\n" + logs() })
+			time.Sleep(2 * time.Second) // let failed flushes happen
+			stop(graceful)
+			rcv2 := newReceiver()
+			rcv2.start(t, port)
+			defer rcv2.stop()
+			start()
+			waitFor(t, 90*time.Second, func() bool { return rcv2.unique() >= more }, func() string {
+				return fmt.Sprintf("delivered %d of the %d records read while the destination was down\n%s", rcv2.unique(), more, logs())
+			})
+			time.Sleep(3 * time.Second)
+			if got := rcv2.unique(); got != more {
+				t.Errorf("%d distinct records arrived after the restart, want the %d read while the destination was down", got, more)
+			}
+			t.Logf("EVIDENCE kubernetes.yaml restarts: %d delivered, %d in total after a restart with nothing new; %d read with the destination down, then stopped (graceful=%v): %d of %d delivered after the restart (%d in total)",
+				n, rcv.total(), more, graceful, rcv2.unique(), more, rcv2.total())
+		})
 	}
 }
 

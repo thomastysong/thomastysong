@@ -25,6 +25,7 @@ const (
 	maxInputKeys = 64
 	maxKeyLen    = 128
 	maxScanLen   = 256 << 10 // text scanned for patch headers and URLs
+	maxTyped     = 64 << 10  // text typed into a running process, as a command
 )
 
 // KindWithInput is Kind refined by the tool input, for the few tools whose
@@ -114,6 +115,9 @@ func Target(agentID, toolName string, kind event.ToolKind, input map[string]any)
 		// The working directory is deliberately not a Target.Path: path
 		// classification would read it as a file the command touched.
 		t.Command = commandOf(input)
+		if t.Command == "" && TypedInput(agentID, toolName) {
+			t.Command = typedCommand(input["chars"])
+		}
 	case event.ToolFileRead, event.ToolFileWrite, event.ToolFileEdit, event.ToolFileList:
 		fillPaths(t, input)
 		if t.Path == "" && kind == event.ToolFileEdit {
@@ -204,6 +208,72 @@ func commandOf(input map[string]any) string {
 		}
 	}
 	return ""
+}
+
+// typedCommand turns the text a tool writes to a running process into the
+// command it amounts to when that process is a shell: the lines as typed,
+// without the line end that submits the last one. Carriage returns are line
+// ends on a terminal. Other control characters drive the terminal (Ctrl-C,
+// Ctrl-U, escape sequences) and are not part of any word; they are dropped
+// so that one of them in front of a command cannot hide its first word from
+// the shell rules. Line editing (backspace, history recall) is not
+// modelled.
+//
+// A line that is one bare word is left out. Target.Command is serialized,
+// and one word typed into a running process is far more often the answer
+// to what the process asked (a password, a token for --password-stdin, a
+// yes) than a command; as a command it could only start a program by its
+// bare name. A word counts as more than that, and is kept, when it holds a
+// shell operator or expansion or starts like a path to run. Text with no
+// line left (an empty poll for output, a bare interrupt, an answer) is no
+// command.
+func typedCommand(v any) string {
+	s, _ := v.(string)
+	if s == "" {
+		return ""
+	}
+	// Twice the cap leaves room for what is dropped below.
+	s = cut(s, 2*maxTyped)
+	var b strings.Builder
+	b.Grow(len(s))
+	line := make([]byte, 0, 256)
+	flush := func() {
+		l := strings.TrimRight(string(line), " \t")
+		line = line[:0]
+		if w := strings.TrimLeft(l, " \t"); w == "" || bareWord(w) {
+			return
+		}
+		if b.Len() > 0 {
+			b.WriteByte('\n')
+		}
+		b.WriteString(l)
+	}
+	for i := 0; i < len(s); i++ {
+		switch c := s[i]; {
+		case c == '\r' || c == '\n':
+			flush()
+		case c == '\t' || c >= 0x20 && c != 0x7f:
+			line = append(line, c)
+		}
+	}
+	flush()
+	return cut(b.String(), maxTyped)
+}
+
+// bareWord reports whether w, a line without surrounding blanks, is a
+// single word that a shell would at most run as a program by that name:
+// no blank, no operator, redirection, substitution or brace expansion, and
+// not a path.
+func bareWord(w string) bool {
+	if strings.ContainsAny(w, " \t|&;<>()$`{}") {
+		return false
+	}
+	for _, p := range []string{"/", "./", "../", "~"} {
+		if strings.HasPrefix(w, p) {
+			return false
+		}
+	}
+	return true
 }
 
 // CommandFromArgv renders an argv as one command line. Codex's shell tool

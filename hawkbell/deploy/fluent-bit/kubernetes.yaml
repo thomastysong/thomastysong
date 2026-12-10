@@ -2,19 +2,50 @@
 #
 # The node sensor writes one JSON record per line to its own stdout; the
 # kubelet stores it in /var/log/containers like any other container log.
-# This fragment picks out the sensor's container log, strips the CRI framing
-# and parses the record. Merge it into the Fluent Bit Helm chart's config
-# (config.inputs / config.filters) or a ConfigMap you mount.
+# This fragment picks out the sensor's container log, strips the runtime's
+# framing (containerd and CRI-O's CRI format, or Docker's json-file), drops
+# the daemon's own log lines (stderr), parses each record and gives it the
+# tag hawkbell.<kind>, as the outbox inputs do (hawkbell-inputs.yaml). A
+# stdout line that is not a record arrives as hawkbell.parse_error. Merge
+# it into the Fluent Bit Helm chart's config (config.inputs /
+# config.filters) or a ConfigMap you mount, with service.storage.path set.
 #
-# The tail DB MUST be on a hostPath: on an emptyDir it is lost with the pod,
-# and with read_from_head a lost tail DB replays every file still on disk.
-# Measured with the outbox inputs (hawkbell-inputs.yaml), not this fragment:
-# 5,000 records delivered, tail DBs deleted, Fluent Bit restarted: all 5,000
-# delivered again, 10,000 received (deploy/fluent-bit/VERIFIED.md,
-# "Measurements added 2026-11-12"). hawkbell record ids are deterministic,
-# so a destination that deduplicates on "id" absorbs replays.
+# What it adds to a record is nothing: no pod metadata. A `kubernetes`
+# filter on these tags would add the SENSOR pod's name and namespace, not
+# the watched workload's; a record names the workload by container.id and
+# container.pod_uid.
 #
-# UNTESTED on a real cluster in this release (see docs/LIMITATIONS.md).
+# The tail DB and service.storage.path MUST be on a hostPath: on an
+# emptyDir they are lost with the pod, and with read_from_head a lost tail
+# DB replays every file still on disk. Measured with the outbox inputs
+# (hawkbell-inputs.yaml), not this fragment: 5,000 records delivered, tail
+# DBs deleted, Fluent Bit restarted: all 5,000 delivered again, 10,000
+# received (deploy/fluent-bit/VERIFIED.md, "Measurements added
+# 2026-11-12"). Record ids are derived from a key in the sensor's data
+# directory, so a destination that deduplicates on "id" absorbs replays of
+# what one sensor pod wrote. A new sensor pod has a new key
+# (deploy/kubernetes/configmap.yaml): the findings it reports again for
+# agent processes that are still running have new ids.
+#
+# Two settings differ from the outbox inputs, each from a failure seen with
+# Fluent Bit 5.2.0 (deploy/fluent-bit/VERIFIED.md, "Kubernetes fragment"):
+#
+#  * no db.compare_filename: the kubelet's /var/log/containers entries are
+#    symbolic links, and with db.compare_filename the file was not found in
+#    the tail database after a restart and was read again from its head
+#    (500 records delivered, restart, 1,000 received). Without it a file
+#    whose inode number a later log file reuses while Fluent Bit is down
+#    can lose its head; the outbox inputs keep the setting for that reason.
+#  * emitter_storage.type filesystem: rewrite_tag hands each record to a
+#    buffer of its own, which is in memory by default. Records read while
+#    the destination was unreachable were then lost at a restart (0 of 300
+#    delivered) although the tail input buffers on the file system.
+#
+# Run with Fluent Bit 5.2.0 over log files written in both formats, in the
+# kubelet's directory layout (test/e2e/fluentbit_test.go,
+# TestFluentBitKubernetesFragment*). Not run in a cluster in this form: an
+# earlier version with only the parser's key corrected was, see
+# deploy/fluent-bit/VERIFIED.md.
 parsers:
   - name: hawkbell_ndjson
     format: json
@@ -27,22 +58,37 @@ pipeline:
     - name: tail
       alias: hawkbell_node
       path: /var/log/containers/hawkbell-node-*_hawkbell_*.log
-      multiline.parser: cri
+      # Both built-in parsers put the line the container wrote in "log" and
+      # the stream's name in "stream"; a line the runtime split (16 KiB by
+      # default in both) is put together again.
+      multiline.parser: docker, cri
       tag: hawkbell.k8s
       db: /var/lib/fluent-bit/hawkbell-node.db
       db.locking: false
-      db.compare_filename: true
       read_from_head: true
       refresh_interval: 5
       buffer_max_size: 1M
       skip_long_lines: on
       storage.type: filesystem
   filters:
+    # stderr carries the daemon's log, not records.
+    - name: grep
+      match: hawkbell.k8s
+      exclude: stream ^stderr$
     - name: parser
       match: hawkbell.k8s
-      key_name: message
+      key_name: log
       parser: hawkbell_ndjson
       reserve_data: off
     - name: rewrite_tag
       match: hawkbell.k8s
       rule: '$kind ^(activity|detection|inventory|posture|health|summary)$ hawkbell.$kind false'
+      emitter_name: hawkbell_node_kind
+      emitter_storage.type: filesystem
+    # A stdout line the parser could not read still has its "log" key;
+    # hawkbell records never have one.
+    - name: rewrite_tag
+      match: hawkbell.k8s
+      rule: '$log ^.*$ hawkbell.parse_error false'
+      emitter_name: hawkbell_node_parse_error
+      emitter_storage.type: filesystem

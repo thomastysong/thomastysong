@@ -50,8 +50,12 @@ func TestStateAppliedOnTick(t *testing.T) {
 		hook(event.TypeToolPre, "st1", shell("c", "git status")),                         // signal: below the floor, not stored
 		hook(event.TypeSessionEnd, "st1"),
 	)
-	if n := len(rows(t, st, "detections")); n != 0 {
-		t.Fatalf("state written before Tick: %d rows", n)
+	// Records reach the store as the worker writes them (stateflush_test.go);
+	// the heartbeat and the tables computed from memory wait for a Tick.
+	for _, table := range []string{"health", "coverage", "agent_processes"} {
+		if n := len(rows(t, st, table)); n != 0 {
+			t.Fatalf("%s written before Tick: %d rows", table, n)
+		}
 	}
 	h.endWindow()
 	h.tick()

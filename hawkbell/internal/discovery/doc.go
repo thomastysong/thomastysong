@@ -30,8 +30,20 @@
 //     set); transcript found | none | relocated; native OTel enabled |
 //     disabled | unsupported. A hook entry is hawkbell's only when every
 //     command of the handler runs a hawkbell binary (hawkbell, hawkbell.exe) with
-//     exactly "hook --agent <id>", in the exec form or one of the quoted
-//     shapes hookinstall writes; the words alone prove nothing. For Claude
+//     exactly "hook --agent <id>", in the exec form or one of the shell
+//     shapes hookinstall writes; the words alone prove nothing. The two
+//     lines that first check that the binary is there are read by the
+//     package that renders them (internal/hookinstall/hookline) and count
+//     only with the checked and the run path the same file. For Gemini CLI
+//     "disabled" follows the agent's own rules: hooksConfig.enabled as the
+//     highest file that sets it says (the system file outranks the user's,
+//     so a user's false is void where a managed install set it to true),
+//     and hooksConfig.disabled, the merged list of hook names, naming
+//     hawkbell's hook in the system or the user file. A project's settings
+//     are reported on the project (hooks_disabled, and
+//     project:hooks_disabled on the agent). Folder trust is not read: in a
+//     folder the user marked untrusted Gemini CLI runs no settings hook,
+//     and the status here does not show it. For Claude
 //     Code, hawkbell's entry in the managed-settings.d drop-in is reported
 //     "modified" (Detail hooks_shadowed_by=mdm_policy) when an MDM policy
 //     is present: with the default managedSourcesBehavior first-wins the
@@ -68,9 +80,16 @@
 //     %CLAUDE_PROJECT_DIR%\x.cmd); merely naming the project directory is
 //     not enough.
 //   - Skills (folder hash byte-compatible with uber/ADR), plugins (Claude
-//     Code marketplace, version, commit pin and enabled state), subagents,
-//     commands and rules/instruction files, with hidden_unicode,
-//     injection_markers, dropper_text and quarantined flags.
+//     Code marketplace, version, commit pin and enabled state; Gemini CLI
+//     extensions, one plugin asset per directory of ~/.gemini/extensions
+//     with version, install type, source host or path, commit pin and
+//     whether it is enabled for sessions started in the home directory),
+//     subagents, commands and rules/instruction files, with hidden_unicode,
+//     injection_markers, dropper_text and quarantined flags. What a plugin
+//     or extension brings (MCP servers, hooks, skills, subagents, commands)
+//     is reported with scope plugin and Detail["plugin"] naming it. A
+//     linked Gemini CLI extension is read at its source only inside the
+//     user's home; elsewhere it is named and its content left unread.
 //   - Project control files (kind project_config) and CI agents in GitHub
 //     workflows (ci_untrusted_trigger), for projects enumerated from the
 //     agents' own state: ~/.claude.json and transcript cwds, Codex
@@ -82,6 +101,18 @@
 //     time of its own, since the agent rewrites the whole file. The home
 //     (or a directory above it) is never scanned as a project, by Scan or
 //     ScanProject: its files are the user's own configuration.
+//
+// # Installed releases
+//
+// Installations answers a narrower question for one product: every place
+// it is installed at, machine-wide and per home, with the release each
+// place states (the package manifest, the version directory a launcher
+// link points at, a Cellar or Caskroom directory). Hook registration asks
+// it for Claude Code, whose settings format depends on the release. The
+// inventory keeps one best release per owner; Installations keeps every
+// place, at most 32 per owner, and says when its list may be partial. A
+// place that does not state a release (a plain binary, a link out of its
+// tree) is listed without one: no program is run to ask it.
 //
 // # Differential inventory
 //
@@ -168,8 +199,10 @@
 //   - Binary hashing and code-signature verification (Asset.Signer stays
 //     empty).
 //   - Browser extensions: browser profiles are personal directories.
-//   - "env" settings probes: they describe a running process and belong to
-//     the process monitor.
+//   - "env" settings probes: they describe a running process, not a file,
+//     and nothing evaluates them yet (the process monitor reads the
+//     catalog's marker variables only). A flag that only such a probe can
+//     raise is never set; the catalog tests list those flags.
 //   - POSIX ACLs (setfacl) that let another account write a file are not
 //     read: the owner rule sees mode bits only.
 //   - Windows: file ownership is not checked (ACLs, not uids), the
@@ -183,7 +216,12 @@
 //     by path (attributes only, sharing delete); Linux has no equivalent.
 //   - Git worktrees whose .git is a file: their config is not followed.
 //   - Codex hooks declared inside a project's config.toml are read; their
-//     trust state (persisted per hook) is not.
+//     trust state (persisted per hook) is not. The same holds for a user's
+//     hooks.json: hooks "user" says hawkbell's entries are there, not that
+//     the user trusted them in /hooks, without which Codex skips them.
+//   - Gemini CLI folder trust (trustedFolders.json) is not read, and of an
+//     extension only the manifest, hooks, skills, subagents and commands
+//     are: its context file, policies and themes are not inventoried.
 //
 // Data provenance: the skill folder hash and the negative-control and
 // canary test methods follow uber/ADR (Apache-2.0); the CI agent action

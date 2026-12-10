@@ -73,9 +73,11 @@ func planTarget(t target, o Options, m mode) []Plan {
 	var action, note string
 	var after []byte
 	if m == modeInstall {
+		evs := eventsFor(t, o, registeredIn(t, cur))
 		want, ok := dialects[t.dialect].entries(params{
 			binary: o.Binary, agentID: t.cmdAgent, goos: o.GOOS,
 			timeout: o.Timeout, guard: o.Guard, failClosed: o.FailClosed,
+			events: evs,
 		})
 		if !ok {
 			p.Action, p.Note = ActionUnsupported, "hookio lists no events for this agent"
@@ -97,6 +99,13 @@ func planTarget(t target, o Options, m mode) []Plan {
 				action, after, note = ActionUnsupported, nil, why
 			}
 		}
+		if action != ActionUnsupported && action != ActionUnchanged {
+			// Entries that are already there are reported with a warning
+			// (releaseNotes); only a write is refused.
+			if why := releaseRefusal(t, releasesFor(t, o), func(name string) bool { return listsEvent(evs, name) }); why != "" {
+				action, after, note = ActionUnsupported, nil, why
+			}
+		}
 		if action != ActionUnsupported && t.scope != event.ScopeUser {
 			p.loads = managedLoads(t, o.GOOS)
 			problems := managedProblems(t, o)
@@ -110,7 +119,17 @@ func planTarget(t target, o Options, m mode) []Plan {
 			}
 		}
 		if action != ActionUnsupported {
+			if t.dialect == "gemini" {
+				if d, err := parseJSON(cur.data); cur.exists && err == nil {
+					rel.geminiOwn(d)
+				}
+				rel.disabledBy = rel.namedOff(map[string]bool{sensorName: true})
+			}
 			installNotes(t, o, rel, n)
+			releaseNotes(t, o, evs, n)
+			if action == ActionMerge && t.dialect == "codex" && t.scope == event.ScopeUser && holdsHawkbell(t, cur) {
+				n.add(codexRetrustNote)
+			}
 			if t.dialect == "codex" {
 				if op := planCodexOTel(t, o, m, rel); op != nil {
 					extra = append(extra, *op)
@@ -142,6 +161,40 @@ func planTarget(t target, o Options, m mode) []Plan {
 	}
 	p.Note = n.String()
 	return append([]Plan{p}, extra...)
+}
+
+// codexRetrustNote goes on a plan that rewrites hawkbell entries already in a
+// user's Codex hooks.json. Codex keeps the user's trust per hook, as a hash
+// of what the hook runs (hooks.state."<file>:<event>:<group>:<handler>"
+// trusted_hash in the user's config.toml); the hash covers the command and
+// the timeout. An entry whose text changes reads "modified" to Codex,
+// which then skips it: the TUI asks for a review at start, codex exec says
+// nothing. An install that leaves the bytes alone leaves the trust alone.
+// VERIFIED with Codex 0.172.0 (hooks/list after a reinstall with another
+// timeout and with another binary path, 2026-11-28).
+const codexRetrustNote = "the hawkbell hooks in this file change (command, binary path or timeout): Codex ties the user's trust to each hook's text and skips the changed hooks, without a message in codex exec, until the user reviews them in /hooks and chooses to trust them again; the managed and system scopes need no trust"
+
+// registeredIn returns hookScan.has for the file a plan starts from, nil
+// when it holds no hook entry that can be read.
+func registeredIn(t target, cur fileState) func(event string) bool {
+	if !cur.exists || t.kind == kindTOML {
+		return nil
+	}
+	d, err := parseJSON(cur.data)
+	if err != nil {
+		return nil
+	}
+	return scanHooks(d, t.kind).has
+}
+
+// holdsHawkbell reports whether the file a plan starts from already has
+// hawkbell entries.
+func holdsHawkbell(t target, cur fileState) bool {
+	if !cur.exists || t.kind == kindTOML {
+		return false
+	}
+	d, err := parseJSON(cur.data)
+	return err == nil && len(scanHooks(d, t.kind).hawkbellAll()) > 0
 }
 
 // readTarget reads the hook file the way Apply will reach it, so a plan

@@ -41,6 +41,15 @@ spec:
     spec:
       serviceAccountName: hawkbell-node-sensor
       automountServiceAccountToken: false
+      # Without a priority class the pod has priority 0 and can not preempt:
+      # after a rollout or a node restart on a node whose requests are all
+      # taken it stays Pending, and any waiting workload pod gets the
+      # requests the old sensor pod freed. The node is then not watched, and
+      # the only signs are the DaemonSet's numberUnavailable and that node's
+      # missing heartbeats. A cluster that admits the system classes only
+      # where a ResourceQuota names them needs one in this namespace, or a
+      # PriorityClass of its own here (README.md).
+      priorityClassName: system-node-critical
       # The host pid namespace: every process on the node, with its
       # /proc/<pid>/{cmdline,environ,cgroup,cwd,root}.
       hostPID: true
@@ -94,8 +103,10 @@ spec:
           args: ["run", "--config", "/etc/hawkbell/hawkbell.yaml", "--log-format", "json"]
           env:
             # Host identity: the container has no machine-id or DMI of its
-            # own, so the node name is host.id in records; the log pipeline
-            # adds the pod.
+            # own, so the node name is host.id in records. What the cluster's
+            # log agent adds to them is this sensor pod's name and namespace,
+            # not the watched workload's: a record names the workload by
+            # container.id and container.pod_uid only (README.md).
             - name: HAWKBELL_HOST_ID
               valueFrom:
                 fieldRef:
@@ -131,6 +142,9 @@ spec:
             - name: config
               mountPath: /etc/hawkbell
               readOnly: true
+            # The kubelet creates it owned by root, mode 0777: the daemon's
+            # data directory is a subdirectory it creates itself (data_dir
+            # in configmap.yaml), never this mount point.
             - name: data
               mountPath: /var/lib/hawkbell
       # No hostPath volume: nothing of the node's file system is mounted.

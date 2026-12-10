@@ -12,11 +12,15 @@
 //	          or userinfo, no prompt text, no tool input or output (only
 //	          input_keys, lengths rounded up to a power of four, keyed
 //	          digests of values of at least 32 characters), process.args
-//	          through classify.RedactArgs.
+//	          through classify.RedactArgs, with the prompt operands of an
+//	          agent's command line replaced by "[WITHHELD:prompt:<n>B]"
+//	          (agentargs.go).
 //	full      adds prompt text, web search queries, tool input (via
 //	          classify.RedactMap) and the head of tool output, all redacted.
 //
 // In every profile: paths under the acting user's home become "~/...";
+// the userinfo of a URL is dropped from URL fields and replaced by a
+// marker wherever a URL stands inside other text (urluserinfo.go);
 // session.transcript is dropped; invalid UTF-8 is replaced and
 // labels.lossy=true is set; the encoded line is forced under MaxLine by
 // cutting the largest fields first and naming them in "truncated"; and a
@@ -24,6 +28,16 @@
 // Privacy field carries the profile name on every record, detection
 // context included; context, which always uses the standard field policy,
 // also says so in labels.context_policy.
+//
+// Text an agent types into a running process (labels.command_via=stdin)
+// is tool input, not a command line, although it arrives in
+// target.command: outside full it is replaced by
+// "[WITHHELD:stdin:<n>B]" on activity records, in the local ring and in
+// detection context, and shown redacted as a command line only in a
+// finding whose rule names the command, or a feature read from it, as
+// evidence. In full it ships redacted as a command line, with every line
+// that is one bare word (an answer to a prompt) replaced by
+// "[WITHHELD:stdin]" (typed.go).
 //
 // # Detection context
 //
@@ -61,6 +75,20 @@
 // Every recovered secret is then searched for in plain, reversed and
 // encoded (base64, hex, escapes, UTF-16LE) form; a secret that cannot be
 // located reduces the command to program and flag names.
+//
+// Some credentials have neither a provider format nor a secret name in
+// front of them. The flag table also covers curl -b/--cookie strings, jq
+// --arg NAME VALUE under a secret NAME, and generated values under a name
+// or flag that ends in "key" (STRIPE_KEY=, --key, -k); a last pass over
+// command lines, argument vectors, tool input values, configuration
+// values and free-text content (literals.go) covers passwords in SQL
+// account statements and expect scripts, and generated tokens without
+// any label. "Generated" is a test of texture (looksGenerated): base62 or
+// base64url text of 24 characters or more (20 under a "key" name) with
+// upper case, lower case and digits mixed and no word-like runs. It leaves
+// hex digests, commit ids, UUIDs, identifiers, paths, host names and
+// base64 of readable text alone, and it is not applied to identifier
+// fields (tool-use ids and request ids are generated tokens too).
 //
 // Every emitted byte of a command has been seen by every view: at most
 // 64 KiB is analysed, and where a view stops early (shellx's command and
@@ -104,8 +132,10 @@
 // the tenant, so keyed digests and pseudonyms protect against readers of
 // the log store and against linkage across tenants, not against someone
 // with root on an endpoint. In daemonless mode the hook has no key and
-// emits no digests. Pseudonymization covers identity fields and home
-// directory paths, not free text that happens to contain a name.
+// emits no digests. Pseudonymization covers identity fields, home
+// directory paths and the text of a posture check (where the record's own
+// account names are replaced: the sensor writes that text itself), not
+// other free text that happens to contain a name.
 //
 // # Exclusions and evidence
 //
@@ -136,7 +166,18 @@
 // found). Text a shell command writes into an ordinary file (not a
 // credential file) is redacted by pattern only, so a password in a
 // project config file written by heredoc is found only when it is
-// labelled ("password=x") or recognisable. A secret that is transformed by something the redactor cannot
+// labelled ("password=x") or recognisable. A token without a label is
+// found only when it looks generated: one made of hex digits only (it
+// reads as a digest), one with "." or "/" in it, one shorter than 24
+// characters, and the few percent of random tokens that happen to read
+// like words (measured by TestLooksGeneratedRates: about 8% at 24
+// characters, 3% at 40) are not. A prompt on an agent's command line is
+// masked in process.args; inside a shell command line ("sh -c 'claude -p
+// ...'", target.command) it is a command line and ships as one. Typed
+// text of several words that is not a command (a passphrase of several
+// words, a sentence) is redacted only as a command line where it is
+// emitted at all: in full, and in a finding that names it as evidence. A
+// secret that is transformed by something the redactor cannot
 // decode (compression, encryption, arithmetic) and was never seen
 // structurally cannot be found. Windows 8.3 short names of a home
 // directory are not rewritten to "~".

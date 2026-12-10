@@ -295,6 +295,7 @@ func rootLabels(ap *AgentProc) map[string]string {
 	set("headless", ap.Headless)
 	set("bare", ap.Bare)
 	set("hook_free", ap.HookFree)
+	set("hook_trust_bypassed", ap.HookTrustBypassed)
 	set("persistence_free", ap.PersistenceFree)
 	if ap.LifecycleParent != "" {
 		l["lifecycle_parent"] = ap.LifecycleParent

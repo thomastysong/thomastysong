@@ -170,6 +170,60 @@ func distinctReason(i int) string {
 	return string(b)
 }
 
+// TestHookErrorCounterNamesAreAClosedSet: whatever reason a user writes into
+// their own spool, the reader's problem becomes one of eight counter names
+// (hookcmd's seven reasons and "other"), each raised by one per line. That
+// bound is what makes the one health line a spool may carry tolerable.
+func TestHookErrorCounterNamesAreAClosedSet(t *testing.T) {
+	f := newFixture(t)
+	d, _ := f.unitDaemon()
+	r := &spoolRunner{d: d, standing: map[string]time.Time{}}
+	reasons := []string{
+		hookcmd.ReasonWorkerStart, hookcmd.ReasonWorkerTimeout, hookcmd.ReasonWorkerCrash, hookcmd.ReasonBadReply,
+		hookcmd.ReasonSpool, hookcmd.ReasonRender, hookcmd.ReasonStdin,
+		"", "other", "hook_", "hook_all_clear", "hook_worker_crash ", "HOOK_WORKER_CRASH", "hook_worker_crash\n",
+		"detections", "outbox.dropped", "state.evicted.detections", "../hook_worker_crash", strings.Repeat("hook_", 2000),
+	}
+	for i := 0; i < 500; i++ {
+		reasons = append(reasons, "hook_"+distinctReason(i))
+	}
+	var probs []spool.Problem
+	for _, reason := range reasons {
+		probs = append(probs, spool.Problem{Kind: "hook_error", Detail: reason})
+	}
+	if n := r.count(probs); n != uint64(len(probs)) {
+		t.Fatalf("counted %d of %d", n, len(probs))
+	}
+	allowed := map[string]bool{"hook_errors.other": true}
+	for reason := range hookReasons {
+		allowed["hook_errors."+reason] = true
+	}
+	if len(allowed) != 8 {
+		t.Fatalf("the closed set has %d names, the documentation says 8: %v", len(allowed), allowed)
+	}
+	var total uint64
+	for name, v := range d.board.counters() {
+		if !strings.HasPrefix(name, "hook_errors.") {
+			if name == "detections" || strings.HasPrefix(name, "outbox.") || strings.HasPrefix(name, "state.") {
+				t.Errorf("a spool line reached the daemon's own counter %s", name)
+			}
+			continue
+		}
+		if !allowed[name] {
+			t.Errorf("counter name outside the closed set: %q", name)
+		}
+		total += v
+	}
+	if total != uint64(len(probs)) {
+		t.Errorf("hook_errors.* sum to %d for %d lines: a line must count once", total, len(probs))
+	}
+	for reason := range hookReasons {
+		if got := d.board.get("hook_errors." + reason); got != 1 {
+			t.Errorf("hook_errors.%s = %d, want 1", reason, got)
+		}
+	}
+}
+
 func TestHookReasonKey(t *testing.T) {
 	for in, want := range map[string]string{
 		hookcmd.ReasonWorkerCrash: hookcmd.ReasonWorkerCrash,

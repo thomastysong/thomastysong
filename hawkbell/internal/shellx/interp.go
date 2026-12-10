@@ -512,11 +512,13 @@ func (a *analyzer) mshta(c *simple, d *interpDef) {
 		a.f.Downloads, a.f.DownloadAndExecute = true, true
 		a.interpreter(c.name)
 	}
-	if i := strings.Index(l, "vbscript:"); i >= 0 {
+	// The offsets are taken in rest itself: lower-casing changes the byte
+	// length of some runes, so an offset in l is not one in rest.
+	if i := indexFold(rest, "vbscript:"); i >= 0 {
 		a.interpreter(c.name)
 		a.inline("vbscript", rest[i+len("vbscript:"):])
 		a.foreign("vbscript", rest[i+len("vbscript:"):], OriginInlinePrefix+c.name, c.depth+1)
-	} else if i := strings.Index(l, "javascript:"); i >= 0 {
+	} else if i := indexFold(rest, "javascript:"); i >= 0 {
 		a.interpreter(c.name)
 		a.inline("javascript", rest[i+len("javascript:"):])
 		a.foreign("javascript", rest[i+len("javascript:"):], OriginInlinePrefix+c.name, c.depth+1)
@@ -549,11 +551,14 @@ func (a *analyzer) pwshLaunch(c *simple, d *interpDef, in flow) {
 			a.stdinCode(c, d, in)
 			return
 		}
-		p := strings.ToLower(s[1:])
-		val := ""
+		// Split at the colon before lower-casing: lower-casing changes the
+		// byte length of some runes, so an offset in the lower-cased name is
+		// not one in s.
+		p, val := s[1:], ""
 		if j := strings.IndexByte(p, ':'); j > 0 {
-			p, val = p[:j], s[j+2:]
+			p, val = p[:j], p[j+1:]
 		}
+		p = strings.ToLower(p)
 		switch {
 		case psPrefix(p, "encodedcommand", 1) || p == "ec":
 			enc := val
@@ -635,8 +640,9 @@ func (a *analyzer) cmdLaunch(c *simple, d *interpDef, in flow) {
 			}
 			return
 		}
-		if strings.HasPrefix(l, "/c") && len(l) > 2 || strings.HasPrefix(l, "/k") && len(l) > 2 {
-			// cmd /c"command": no space after the switch.
+		if len(args[i].s) > 2 && (hasPrefixFold(args[i].s, "/c") || hasPrefixFold(args[i].s, "/k")) {
+			// cmd /c"command": no space after the switch. The switch is
+			// matched in the argument itself, where it is two bytes long.
 			rest := append([]arg{{s: args[i].s[2:], dyn: args[i].dyn, t: args[i].t}}, args[i+1:]...)
 			a.runCode(c, d, joinArgs(rest), anyTaint(rest), anyDyn(rest), in)
 			return

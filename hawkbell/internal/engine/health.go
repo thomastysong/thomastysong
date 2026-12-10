@@ -29,7 +29,10 @@ type counters struct {
 	covUnknownAgent, untrustedProcess, unknownVocab              uint64
 	firstSeenHosts, firstSeenMCP                                 uint64
 	identityKeyErrors                                            uint64
+	excludedMemErrors                                            uint64
 	corroborated, corroboratedLate                               uint64
+	sigMatched, keyCollisions, twinScanned                       uint64
+	tsClamped                                                    uint64
 }
 
 func b2u(b bool) uint64 {
@@ -111,12 +114,16 @@ func (p *Pipeline) totals() map[string]uint64 {
 		"correlate.uncorrelatable":           c.uncorrelatable,
 		"correlate.corroborated":             c.corroborated,
 		"correlate.corroborated_after_write": c.corroboratedLate,
+		"correlate.signature_matched":        c.sigMatched,
+		"correlate.key_collisions":           c.keyCollisions,
+		"correlate.twin_scanned":             c.twinScanned,
 		"session.synthesized_start":          c.synthesized,
 		"session.summaries":                  c.summaries,
 		"activity.suppressed":                c.activitySuppressed,
 		"detections.below_min_class":         c.belowMinClass,
 		"detections.context":                 c.contextRecords,
 		"records.late":                       c.late,
+		"records.ts_clamped":                 c.tsClamped,
 		"records.withheld":                   c.withheld,
 		"records.emit_refused":               c.emitRefused,
 		"records.linecap_dropped":            c.lineDrops,
@@ -131,6 +138,7 @@ func (p *Pipeline) totals() map[string]uint64 {
 		"state.errors":                       c.stateErrors,
 		"baseline.errors":                    c.baselineErrors,
 		"identity.key_errors":                c.identityKeyErrors,
+		"excluded.memory_errors":             c.excludedMemErrors,
 		"identity.key_stored":                b2u(p.keyStored),
 		"baseline.keys":                      uint64(p.bl.Len()),
 		"coverage.bypass_findings":           c.bypassFindings,

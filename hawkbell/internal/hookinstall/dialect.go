@@ -33,6 +33,9 @@ type params struct {
 	// missing-binary guard (see guardMode); Status uses it to name such
 	// entries. Install never writes it.
 	legacy bool
+	// events are the events to register (eventsFor); nil means the ones
+	// the hookio dialect lists for every release of the agent.
+	events []hookio.HookEvent
 }
 
 // entry is the registration for one hook event.
@@ -110,16 +113,21 @@ var notificationEvents = map[string]bool{
 }
 
 // entries renders the registration for every event the hookio dialect asks
-// for. Guard mode does not change which events are registered or how: the
-// hook path decides between observing and gating from its own
-// configuration. It only enables fail-closed handling where asked for.
+// for (or for p.events). Guard mode does not change which events are
+// registered or how: the hook path decides between observing and gating
+// from its own configuration. It only enables fail-closed handling where
+// asked for.
 func (d dialectSpec) entries(p params) ([]entry, bool) {
-	hd, ok := hookio.Get(d.id)
-	if !ok {
-		return nil, false
+	evs := p.events
+	if evs == nil {
+		hd, ok := hookio.Get(d.id)
+		if !ok {
+			return nil, false
+		}
+		evs = hd.Events()
 	}
 	var out []entry
-	for _, ev := range hd.Events() {
+	for _, ev := range evs {
 		if ev.Name == "" {
 			continue
 		}

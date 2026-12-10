@@ -1,0 +1,2 @@
+{"name": "demo-ext", "version": "1.0.0", "description": "demo extension",
+ "mcpServers": {"extsrv": {"command": "python3", "args": ["/opt/demo/mcp_server.py"]}}}

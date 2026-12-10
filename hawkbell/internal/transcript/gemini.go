@@ -135,7 +135,7 @@ func parseGemini(c *lineCtx) error {
 		c.geminiMetaRecord(rec.geminiMeta)
 		c.geminiMessages(rec.Messages)
 	default:
-		st.Unknown++
+		st.unknown("")
 	}
 	return nil
 }
@@ -204,7 +204,7 @@ func (c *lineCtx) geminiMessage(m *geminiMessage) {
 		if m.ID != "" && st.remember("m:"+clip(m.ID, maxIDLen)) {
 			return
 		}
-		if text := anyText(m.Content); text != "" {
+		if text := geminiPromptText(m.Content); text != "" {
 			c.prompt(ts, text)
 		}
 	case "gemini":
@@ -217,7 +217,7 @@ func (c *lineCtx) geminiMessage(m *geminiMessage) {
 	case "info", "error", "warning":
 		// The CLI's own notices.
 	default:
-		st.Unknown++
+		st.unknown("message:" + m.Type)
 	}
 }
 
@@ -255,6 +255,17 @@ func (c *lineCtx) geminiToolCall(m *geminiMessage, tc *geminiToolCall, idx int, 
 		if tc.AgentID != "" && e.Session.SubagentID == "" {
 			e.Session.SubagentID = clip(tc.AgentID, maxIDLen)
 		}
+		// The record of the finished call carries the arguments as the tool
+		// ran them, which is also what the AfterTool hook reports. A tool
+		// may fill in defaults while it runs (grep_search adds its context
+		// size), so they can differ from the ones the call was scheduled
+		// with, which the tool.pre above was built from.
+		if input := anyObject(tc.Args); len(input) > 0 && e.Tool.Name != "" {
+			e.Tool.InputSHA256 = toolmap.InputHash(input)
+			e.Tool.InputKeys = toolmap.InputKeys(input)
+			e.Content.ToolInput = input
+			e.Target = toolmap.Target(c.agent, e.Tool.Name, e.Tool.Kind, input)
+		}
 	}
 }
 
@@ -285,6 +296,44 @@ func (c *lineCtx) geminiPatch(p *geminiPatch) {
 			c.toolPost(time.Time{}, id, text, oc)
 		}
 	}
+}
+
+// geminiOwnText reports whether a text recorded under the user's role was
+// written by the CLI: the description of the environment that opens every
+// session (<session_context>) and the context a BeforeAgent hook returned
+// (<hook_context>). Gemini CLI itself tells its own messages from the
+// user's by these two openings. A prompt the user starts with one of them
+// is therefore not reported from the log; the BeforeAgent hook reports it.
+func geminiOwnText(s string) bool {
+	s = strings.TrimSpace(s)
+	return strings.HasPrefix(s, "<session_context>") || strings.HasPrefix(s, "<hook_context>")
+}
+
+// geminiPromptText is what the user typed in a user message: its text
+// without the parts the CLI wrote, "" when it wrote all of it.
+func geminiPromptText(content any) string {
+	if parts, ok := content.([]any); ok {
+		var typed []any
+		for i, part := range parts {
+			if !geminiOwnText(anyText(part)) {
+				if typed != nil {
+					typed = append(typed, part)
+				}
+				continue
+			}
+			if typed == nil {
+				typed = append(make([]any, 0, len(parts)), parts[:i]...)
+			}
+		}
+		if typed != nil {
+			content = typed
+		}
+	}
+	text := anyText(content)
+	if geminiOwnText(text) {
+		return ""
+	}
+	return text
 }
 
 func geminiHasFunctionResponse(content any) bool {

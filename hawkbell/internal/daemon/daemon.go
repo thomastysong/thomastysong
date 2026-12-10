@@ -224,8 +224,9 @@ func newDaemon(cfg *config.Config, log *slog.Logger, env runEnv) (_ *daemon, err
 		// database; Fleet's freshness policy fails, which is the signal.
 		log.Error("state database unavailable; Fleet tables will not be updated", "path", cfg.StateDB(), "error", serr)
 		d.board.add("state.open_failed", 1)
-	} else {
-		d.store = st
+	} else if err := d.useStore(st); err != nil {
+		st.Close()
+		return nil, fmt.Errorf("daemon: privacy: %w", err)
 	}
 
 	// The identity key keys every content-derived id (engine identity.go)
@@ -279,7 +280,7 @@ func newDaemon(cfg *config.Config, log *slog.Logger, env runEnv) (_ *daemon, err
 		HostIDSource:  d.hostIDSource,
 		Disabled:      env.disabled,
 		Surfaces:      d.board.surfaces,
-		Gauges:        d.board.counters,
+		Gauges:        d.gauges,
 		HomeOf:        d.users.homeOf,
 		IdentityKey:   idKey,
 	})
@@ -513,6 +514,7 @@ func (d *daemon) maintenanceLoop(ctx context.Context) error {
 		case <-t.C:
 		}
 		now := d.env.now()
+		d.releaseOutbox()
 		d.pruneOutbox(now)
 		if p, ok := d.local.(sink.Pruner); ok {
 			if err := p.Prune(); err != nil {
@@ -535,10 +537,61 @@ func (d *daemon) maintenanceLoop(ctx context.Context) error {
 				d.log.Warn("state prune failed", "error", err)
 			}
 		}
+		d.reportEvictions()
+		d.reportTornTails()
 		if now.Sub(lastBundle) >= bundleCheckEvery {
 			lastBundle = now
 			d.bundle.check()
 		}
+	}
+}
+
+// releaseOutbox has the outbox sink give back descriptors it holds on
+// segments whose hour is over, before the pruner runs: a segment the pruner
+// removes while the sink still has it open would stay on disk, unlinked,
+// until the stream's next record. The sink's own retention is switched off
+// for the outbox (openSinks), so its Prune deletes nothing.
+func (d *daemon) releaseOutbox() {
+	if p, ok := d.files.(sink.Pruner); ok {
+		if err := p.Prune(); err != nil {
+			d.board.add("outbox.prune_errors", 1)
+		}
+	}
+}
+
+// reportTornTails publishes outbox.torn_tails: segments found ending in a
+// fragment of a record that an earlier process could not finish writing
+// (disk full). The record after it is intact; the fragment is one
+// unreadable line a shipper will report.
+func (d *daemon) reportTornTails() {
+	if t, ok := d.files.(interface{ TornTails() uint64 }); ok {
+		if n := t.TornTails(); n > 0 {
+			d.board.set("outbox.torn_tails", n)
+		}
+	}
+}
+
+// gauges is engine.Options.Gauges: the board's counters, after the ones
+// that are read from the sink and the state store were brought up to date,
+// so that a heartbeat does not report them one maintenance pass late (or
+// never, for a daemon that stops before its first pass). Both reads take
+// no lock the pipeline could be waiting behind.
+func (d *daemon) gauges() map[string]uint64 {
+	d.reportEvictions()
+	d.reportTornTails()
+	return d.board.counters()
+}
+
+// reportEvictions publishes how many rows the state database's row caps
+// have dropped since start, per table (state.evicted.<table>). A table
+// osquery reads is capped, so a flood of rows pushes older ones out; that
+// must be visible in the heartbeat, not only as rows missing from Fleet.
+func (d *daemon) reportEvictions() {
+	if d.store == nil {
+		return
+	}
+	for table, n := range d.store.Evicted() {
+		d.board.set("state.evicted."+table, n)
 	}
 }
 

@@ -61,6 +61,52 @@ type evidence struct {
 	version  string
 	verRank  int
 	pids     []int
+	// sites are the places the product was found installed at, each with
+	// the release read there. version above is the best single answer for
+	// the inventory; a caller that must know every release (Installations)
+	// reads these.
+	sites    []site
+	sitesCut bool
+}
+
+// site is one place a product is installed at.
+type site struct {
+	// path is the package directory, version directory or binary.
+	path string
+	// via is the link in a bin directory that led to path, if one did.
+	via string
+	// version is the release read there, "" when the place does not tell.
+	version string
+}
+
+// maxSites bounds the places kept per owner and product: a home can hold
+// any number of planted ones.
+const maxSites = 32
+
+// addSite records a place once; a second sighting of the same place fills
+// in what the first did not know.
+func (e *evidence) addSite(path, via, version string) {
+	if path == "" {
+		return
+	}
+	version = safeVersion(version)
+	for i := range e.sites {
+		if e.sites[i].path != path {
+			continue
+		}
+		if e.sites[i].version == "" {
+			e.sites[i].version = version
+		}
+		if e.sites[i].via == "" {
+			e.sites[i].via = via
+		}
+		return
+	}
+	if len(e.sites) >= maxSites {
+		e.sitesCut = true
+		return
+	}
+	e.sites = append(e.sites, site{path: path, via: via, version: version})
 }
 
 func (e *evidence) add(class string, weak bool) {

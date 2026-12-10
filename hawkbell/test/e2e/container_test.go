@@ -24,6 +24,15 @@
 //     payload through the registered command, the detection on the
 //     container's stdout.
 //
+//   - TestContainerInImageVolumes builds in-image/Dockerfile.example as it
+//     is written (base image and binary source substituted) and runs it
+//     with a read-only root and a volume shaped like a kubelet's emptyDir,
+//     without and with fsGroup, and with a data directory the daemon can
+//     not use, where the entrypoint wrapper must stop the container.
+//
+// The data volume of every sensor container is a tmpfs with the owner and
+// mode a kubelet gives an emptyDir (root, 0777), not the sensor's own.
+//
 //   - TestPackageDeb and TestPackageRPM build the deb and rpm with nfpm from
 //     packaging/linux/nfpm.yaml and install, upgrade, remove and purge them
 //     in throwaway Debian and Rocky Linux containers.
@@ -401,11 +410,20 @@ func (s daemonSetSpec) sensorArgs(etc string) []string {
 	}
 	args = append(args, "--security-opt", "seccomp="+s.seccomp)
 	// emptyDir and the ConfigMap.
-	args = append(args,
-		"--tmpfs", fmt.Sprintf("/var/lib/hawkbell:uid=%d,gid=%d,mode=0700", s.runAsUser, s.runAsGroup),
-		"-v", etc+":/etc/hawkbell:ro")
+	args = append(args, "--tmpfs", "/var/lib/hawkbell:"+ctrEmptyDir, "-v", etc+":/etc/hawkbell:ro")
 	return args
 }
+
+// An emptyDir as a kubelet creates it: owned by root with mode 0777,
+// whatever user the pod runs as (seen on Kubernetes 1.33.1 with containerd:
+// deploy/kubernetes/VERIFIED.md). A volume owned by the sensor's user, as
+// this test once mounted, is something a kubelet never produces; the
+// daemon started on it and not under a kubelet. With
+// securityContext.fsGroup the kubelet changes the group and sets the
+// set-group-id bit; the owner stays root.
+const ctrEmptyDir = "uid=0,gid=0,mode=0777"
+
+func ctrEmptyDirFSGroup(gid int) string { return fmt.Sprintf("uid=0,gid=%d,mode=2777", gid) }
 
 // procStatus reads Uid and capability lines of a host pid.
 func procStatus(t *testing.T, pid string) map[string]string {
@@ -1009,7 +1027,7 @@ func TestContainerInImageHookMode(t *testing.T) {
 useradd -u 1000 -m -d /home/dev -s /bin/sh dev
 /usr/local/bin/hawkbell hooks install --scope managed --binary /usr/local/bin/hawkbell --agents claude-code >/dev/null
 install -d -m 0755 /etc/hawkbell
-printf 'data_dir: /var/lib/hawkbell\noutput:\n  stdout: true\n' > /etc/hawkbell/hawkbell.yaml
+printf 'data_dir: /var/lib/hawkbell/data\noutput:\n  stdout: true\n' > /etc/hawkbell/hawkbell.yaml
 chmod 0644 /etc/hawkbell/hawkbell.yaml
 install -d -m 0700 -o 1000 -g 1000 /var/lib/hawkbell
 cd /home/dev
@@ -1017,6 +1035,15 @@ exec setpriv --reuid 1000 --regid 1000 --init-groups env HOME=/home/dev /usr/loc
 `
 	ctrRun(t, name, "-v", bin+":/usr/local/bin/hawkbell:ro", "-v", entry+":/usr/local/share/hawkbell/hawkbell-entrypoint.sh:ro",
 		ctrWorkspaceImage, "sh", "-c", build)
+	ctrInImageFinding(t, name, session)
+}
+
+// ctrInImageFinding waits for the in-image daemon's first heartbeat on the
+// container's stdout, pipes a `curl | sh` tool call through the command
+// the managed hook file registers, as the agent would run it, and returns
+// the finding the daemon writes for it.
+func ctrInImageFinding(t *testing.T, name, session string) map[string]any {
+	t.Helper()
 	ctrWait(t, 30*time.Second, "the daemon's first heartbeat on the container's stdout", func() bool {
 		for _, r := range ctrRecords(ctrStdout(name)) {
 			if ctrStr(r, "type") == "health.heartbeat" {
@@ -1072,6 +1099,141 @@ exec setpriv --reuid 1000 --regid 1000 --init-groups env HOME=/home/dev /usr/loc
 	})
 	t.Logf("EVIDENCE in-image detection on container stdout: type=%s rule=%s severity=%s user=%v integrity=%s",
 		ctrStr(det, "type"), ctrStr(det, "detection.rule_id"), ctrStr(det, "detection.severity"), ctrGet(det, "user"), ctrStr(det, "integrity"))
+	return det
+}
+
+// ctrInImageImage builds deploy/kubernetes/in-image/Dockerfile.example as
+// it is written, with the two substitutions every reader makes: the base
+// image (here the workspace image plus an account with uid 1000) and the
+// binary, which comes from this tree instead of a release download. The
+// build needs no network. The image is removed when the test ends.
+func ctrInImageImage(t *testing.T, bin, nonce string) string {
+	t.Helper()
+	dir := filepath.Join(repoRoot(t), "deploy", "kubernetes", "in-image")
+	example, err := os.ReadFile(filepath.Join(dir, "Dockerfile.example"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	df := strings.ReplaceAll(string(example), "\r\n", "\n")
+	const from = "FROM your-base-image\n"
+	i := strings.Index(df, "ARG HAWKBELL_VERSION=")
+	const dest = " /usr/local/bin/hawkbell\n"
+	j := strings.Index(df, dest)
+	if !strings.Contains(df, from) || i < 0 || j < i || !strings.Contains(df[i:j], "ADD --checksum=") {
+		t.Fatal("Dockerfile.example changed shape: update the substitutions in ctrInImageImage")
+	}
+	df = df[:i] + "COPY hawkbell /usr/local/bin/hawkbell\n" + df[j+len(dest):]
+	df = strings.Replace(df, from, "FROM "+ctrWorkspaceImage+"\nRUN useradd -u 1000 -m -d /home/dev -s /bin/sh dev\n", 1)
+	ctx := filepath.Join(t.TempDir(), "in-image")
+	if err := os.Mkdir(ctx, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for name, src := range map[string]string{"hawkbell": bin, "hawkbell-entrypoint.sh": filepath.Join(dir, "hawkbell-entrypoint.sh")} {
+		b, err := os.ReadFile(src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(ctx, name), b, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(ctx, "Dockerfile"), []byte(df), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tag := "hawkbell-e2e:in-image-" + nonce
+	out, err := ctrDocker(10*time.Minute, nil, "build", "--network", "none", "-t", tag, ctx)
+	if err != nil {
+		t.Fatalf("docker build of Dockerfile.example: %v\n%s", err, ctrClip(out, 6000))
+	}
+	t.Cleanup(func() { _, _ = ctrDocker(time.Minute, nil, "image", "rm", "-f", tag) })
+	_ = os.RemoveAll(ctx)
+	return tag
+}
+
+// TestContainerInImageVolumes runs the image of Dockerfile.example the way
+// a pod with a read-only root file system does: a volume at
+// /var/lib/hawkbell shaped like a kubelet's emptyDir (owned by root, mode
+// 0777; root:<gid>, mode 2777 with fsGroup). The daemon can not make such a
+// directory private and does not start in it, which is why the example's
+// data_dir is a subdirectory the daemon creates. With data_dir pointed at
+// the mount the daemon stops while starting, and the entrypoint wrapper
+// must stop the container instead of running the command without a sensor
+// (the hooks would spool to a directory nobody reads).
+func TestContainerInImageVolumes(t *testing.T) {
+	ctrRequireDocker(t)
+	ctrRequireImage(t, ctrWorkspaceImage)
+	tmp := t.TempDir()
+	nonce := ctrNonce(t)
+	img := ctrInImageImage(t, ctrBinary(t, tmp, "0.0.0-e2e"), nonce)
+	if user := strings.TrimSpace(ctrMust(t, "image", "inspect", "-f", "{{.Config.User}}", img)); user != "1000" {
+		t.Fatalf("image user %q, want 1000", user)
+	}
+	const mount = "/var/lib/hawkbell"
+
+	for i, tc := range []struct {
+		name string
+		args []string
+	}{
+		{"no volume", nil},
+		{"read-only root, emptyDir", []string{"--read-only", "--tmpfs", mount + ":" + ctrEmptyDir}},
+		{"read-only root, emptyDir with fsGroup", []string{"--read-only", "--group-add", "1000", "--tmpfs", mount + ":" + ctrEmptyDirFSGroup(1000)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			name := fmt.Sprintf("hawkbell-e2e-imgvol%d-%s", i, nonce)
+			session := fmt.Sprintf("s-vol%d-%s", i, nonce)
+			ctrRun(t, name, append(tc.args, img)...)
+			det := ctrInImageFinding(t, name, session)
+			if ctrStr(det, "type") != "detection.finding" || ctrStr(det, "detection.rule_id") != "HB-EXEC-001" {
+				t.Errorf("detection %s %s, want detection.finding HB-EXEC-001", ctrStr(det, "type"), ctrStr(det, "detection.rule_id"))
+			}
+			dirs := strings.TrimSpace(ctrMust(t, "exec", name, "stat", "-c", "%n %u:%g %a", mount, mount+"/data", mount+"/data/spool"))
+			t.Logf("EVIDENCE %s: %s", tc.name, strings.ReplaceAll(dirs, "\n", "; "))
+			if !strings.Contains(dirs, mount+"/data 1000:") {
+				t.Errorf("the data directory is not the daemon's own: %s", dirs)
+			}
+			// Nothing of the hook's went to the per-user spool that no
+			// daemon reads.
+			if out, _ := ctrDocker(time.Minute, nil, "exec", name, "sh", "-c", "ls -A /home/dev/.local/state/hawkbell/spool 2>/dev/null | wc -l"); strings.TrimSpace(out) != "0" {
+				t.Errorf("hook events in the per-user spool: %q", out)
+			}
+			if logs := ctrMust(t, "logs", name); strings.Contains(logs, "hawkbell stopped with an error") || strings.Contains(logs, "hawkbell-entrypoint:") {
+				t.Errorf("the daemon reported a start-up error:\n%s", ctrClip(logs, 2000))
+			}
+		})
+	}
+
+	// The layout that failed silently: data_dir is the mount point of the
+	// kubelet-shaped volume. Before the wrapper checked on the daemon the
+	// container kept running its command with no daemon.
+	for i, shape := range []string{ctrEmptyDir, ctrEmptyDirFSGroup(1000)} {
+		t.Run("data_dir on the mount point stops the container: "+shape, func(t *testing.T) {
+			etc := filepath.Join(tmp, fmt.Sprintf("etc-mount-%d", i))
+			if err := os.MkdirAll(etc, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(etc, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(etc, "hawkbell.yaml"), []byte("data_dir: "+mount+"\noutput:\n  stdout: true\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			name := fmt.Sprintf("hawkbell-e2e-imgbad%d-%s", i, nonce)
+			ctrRun(t, name, "--read-only", "--group-add", "1000", "--tmpfs", mount+":"+shape, "-v", etc+":/etc/hawkbell:ro", img)
+			var state string
+			ctrWait(t, 30*time.Second, "the container to stop", func() bool {
+				state = ctrInspect(t, name, "{{.State.Status}} {{.State.ExitCode}}")
+				return strings.HasPrefix(state, "exited")
+			})
+			logs := ctrMust(t, "logs", name)
+			t.Logf("EVIDENCE data_dir %s on a %s volume: container %s; log: %s", mount, shape, state, ctrClip(strings.TrimSpace(logs), 700))
+			if state != "exited 1" {
+				t.Errorf("container state %q, want exited 1", state)
+			}
+			if !strings.Contains(logs, "operation not permitted") || !strings.Contains(logs, "hawkbell-entrypoint: the hawkbell daemon stopped while starting") {
+				t.Errorf("the log does not say why the container stopped:\n%s", ctrClip(logs, 2000))
+			}
+		})
+	}
 }
 
 // pkgBuild lays out what packaging/linux/nfpm.yaml expects, relative to a

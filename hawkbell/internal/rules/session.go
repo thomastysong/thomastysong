@@ -54,8 +54,15 @@ func stateRef(id string) string {
 }
 
 // SessionKey returns the key the engine keeps state under: a hash of the
-// OS user id, the agent id and the session id (user and agent only when
-// the event has no session id). The user id must be the one the caller
+// OS user id, the agent id and the session id. An event without a session
+// id is keyed by user and agent, and by its container when it has one:
+// the process monitor of a node sensor sees the same agent under the same
+// uid in many containers, and none of its records names a session, so the
+// container is all that keeps one workload's flags, counters and
+// suppression window apart from another's. The container is left out when
+// there is a session id, because a hook inside the container does not
+// know its container while the process monitor outside does, and both
+// must reach the same state. The user id must be the one the caller
 // established (the owner of the spool or transcript file), never a name
 // taken from the payload; it is read from Event.User.ID. The key is hex,
 // so it is safe to use as a file name.
@@ -80,6 +87,10 @@ func SessionKey(ev *event.Event) string {
 	h.Write([]byte(agent))
 	h.Write([]byte{0})
 	h.Write([]byte(sid))
+	if sid == "" && ev.Container != nil && ev.Container.ID != "" {
+		h.Write([]byte("\x00container\x00"))
+		h.Write([]byte(ev.Container.ID))
+	}
 	return hex.EncodeToString(h.Sum(nil)[:16])
 }
 

@@ -81,6 +81,10 @@ type scanner struct {
 	untrustedSeen map[string]bool
 	projDirs      map[string][]string
 	checks        []*checkRec
+
+	// sitesOnly is set by Installations: only install locations are read,
+	// and an install directory is also asked for the release it holds.
+	sitesOnly bool
 }
 
 type docResult struct {

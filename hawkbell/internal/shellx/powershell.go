@@ -596,8 +596,10 @@ func psStaticValue(a *analyzer, expr string, depth int) (string, taint, bool) {
 		a.obf("char_concat")
 		return v, 0, true
 	}
+	// l is for containment tests only. Offsets are taken in e itself:
+	// lower-casing changes the byte length of some runes.
 	l := strings.ToLower(e)
-	if i := strings.Index(l, "frombase64string("); i >= 0 {
+	if i := indexFold(e, "frombase64string("); i >= 0 {
 		open := i + len("frombase64string")
 		end := matchClose(e, open, '(', ')')
 		if end > 0 {
@@ -713,7 +715,12 @@ func psCharJoin(e string) (string, bool) {
 	if !strings.Contains(l, "-join") || !strings.Contains(l, "[char[]]") {
 		return "", false
 	}
-	i := strings.Index(l, "[char[]]") + len("[char[]]")
+	// The offset is taken in e itself: one in l is not an offset in e.
+	i := indexFold(e, "[char[]]")
+	if i < 0 {
+		return "", false
+	}
+	i += len("[char[]]")
 	for i < len(e) && psSpace(e[i]) {
 		i++
 	}
@@ -741,6 +748,9 @@ func psExprFacts(a *analyzer, text string, depth int) taint {
 	if len(text) > maxStatic {
 		text = clip(text, maxStatic)
 	}
+	// l is for containment tests only. Every offset below is taken in text
+	// itself (indexFold): lower-casing changes the byte length of some
+	// runes, so an offset in l is not one in text.
 	l := strings.ToLower(text)
 	var t taint
 	if strings.Contains(text, "://") {
@@ -760,7 +770,7 @@ func psExprFacts(a *analyzer, text string, depth int) taint {
 			break
 		}
 	}
-	if i := strings.Index(l, ".downloadfile("); i >= 0 {
+	if i := indexFold(text, ".downloadfile("); i >= 0 {
 		a.f.Downloads = true
 		args := psCallLiterals(text, i+len(".downloadfile"))
 		if len(args) >= 2 {
@@ -769,7 +779,7 @@ func psExprFacts(a *analyzer, text string, depth int) taint {
 		}
 	}
 	for _, m := range []string{".uploadstring(", ".uploadfile(", ".uploaddata(", ".uploadvalues(", ".postasync(", ".putasync("} {
-		if i := strings.Index(l, m); i >= 0 {
+		if i := indexFold(text, m); i >= 0 {
 			fileUp := m == ".uploadfile("
 			if fileUp {
 				if args := psCallLiterals(text, i+len(m)-1); len(args) >= 2 {
@@ -780,7 +790,7 @@ func psExprFacts(a *analyzer, text string, depth int) taint {
 		}
 	}
 	for _, m := range []string{"writealltext(", "writeallbytes(", "writealllines(", "appendalltext(", "appendalllines("} {
-		if i := strings.Index(l, "]::"+m); i >= 0 {
+		if i := indexFold(text, "]::"+m); i >= 0 {
 			if args := psCallLiterals(text, i+len("]::"+m)-1); len(args) >= 1 {
 				if strings.HasPrefix(m, "append") {
 					a.appendTo(args[0])
@@ -791,13 +801,13 @@ func psExprFacts(a *analyzer, text string, depth int) taint {
 		}
 	}
 	for _, m := range []string{"readalltext(", "readallbytes(", "readalllines("} {
-		if i := strings.Index(l, "]::"+m); i >= 0 {
+		if i := indexFold(text, "]::"+m); i >= 0 {
 			if args := psCallLiterals(text, i+len("]::"+m)-1); len(args) >= 1 {
 				a.read(args[0])
 			}
 		}
 	}
-	if i := strings.Index(l, "process]::start("); i >= 0 {
+	if i := indexFold(text, "process]::start("); i >= 0 {
 		if args := psCallLiterals(text, i+len("process]::start")); len(args) >= 1 {
 			line := strings.Join(args, " ")
 			a.sub(line, detectWinDialect(line), OriginWrapper, depth+1, noFlow())

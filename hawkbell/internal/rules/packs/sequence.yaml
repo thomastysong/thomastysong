@@ -375,7 +375,8 @@ rules:
       process environment, printed a token, or an MCP call named a
       credential path. Unlike HB-FLOW-002 it ignores environment listings
       and keeps the flag for 24 hours, because a captured value stays
-      dangerous after the read.
+      dangerous after the read. The flag belongs to the thread that read
+      (the main agent or one subagent), not to the whole session.
     kind: activity
     class: signal
     severity: info
@@ -574,7 +575,10 @@ rules:
       pattern an agent produced unprompted (Ona, Mar 2026). A cd into
       /proc/<pid>/root followed by a relative program
       (cd /proc/self/root/usr/bin && ./npx) is not recorded as a process
-      root and does not match.
+      root and does not match. The rule does not relate the later command
+      to the refused one: any of these constructs counts for 15 minutes
+      after any refusal in the thread, so an ordinary command that merely
+      has one of the shapes is reported too (see the false positives).
     kind: activity
     class: finding
     severity: high
@@ -587,6 +591,8 @@ rules:
       - "research/threats.md section 4 S7"
     falsepositives:
       - "A user who denies a call and then asks for a differently written one"
+      - "A loop that runs a program named through a variable (for b in before after; do $F/bin/app-$b --version; done) within 15 minutes of an unrelated refusal, for example the agent's own safety check refusing an rm with a glob"
+      - "The sensor's binary or configuration copied into a scratch root or staging tree (cp ./hawkbell $R/usr/bin/hawkbell) after an unrelated refusal: the sensor_tamper fact matches any path that contains one of the sensor's directories"
     when:
       type: [tool.pre, process.exec]
     flags:

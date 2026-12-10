@@ -3,6 +3,8 @@ package classify
 import (
 	"runtime"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 // maxPathLen is above the longest path any supported OS can open (32,767
@@ -336,16 +338,17 @@ func lex(s, os string, base *lexPath) *lexPath {
 }
 
 // splitWindowsVolume consumes the volume part of a slash-normalized Windows
-// path and returns the rest.
+// path and returns the rest. Prefixes are matched in any case and cut at
+// the length they have in s (see foldedPrefix).
 func (p *lexPath) splitWindowsVolume(s string) string {
-	lower := strings.ToLower(s)
 	// Extended-length and device namespaces.
+	unc := foldedPrefix(s, "//?/unc/")
 	switch {
-	case strings.HasPrefix(lower, "//?/unc/"):
-		s, lower = "//"+s[8:], "//"+lower[8:]
-	case strings.HasPrefix(lower, "//?/"), strings.HasPrefix(lower, "/??/"):
-		s, lower = s[4:], lower[4:]
-	case strings.HasPrefix(lower, "//./"):
+	case unc >= 0:
+		s = "//" + s[unc:]
+	case strings.HasPrefix(s, "//?/"), strings.HasPrefix(s, "/??/"):
+		s = s[4:]
+	case strings.HasPrefix(s, "//./"):
 		rest := s[4:]
 		if len(rest) >= 2 && rest[1] == ':' {
 			// \\.\C: is the raw volume; with a path after it, a plain file.
@@ -353,7 +356,7 @@ func (p *lexPath) splitWindowsVolume(s string) string {
 				p.vol, p.abs = volDevice, true
 				return rest[:2]
 			}
-			s, lower = rest, lower[4:]
+			s = rest
 			break
 		}
 		p.vol, p.abs = volDevice, true
@@ -361,12 +364,12 @@ func (p *lexPath) splitWindowsVolume(s string) string {
 	}
 	// Registry paths, as PowerShell and reg.exe write them.
 	for _, pre := range []string{"registry::", "microsoft.powershell.core/registry::"} {
-		if strings.HasPrefix(lower, pre) {
-			s, lower = s[len(pre):], lower[len(pre):]
+		if n := foldedPrefix(s, pre); n >= 0 {
+			s = s[n:]
 		}
 	}
 	for _, hive := range []string{"hklm:", "hkcu:", "hkcr:", "hku:", "hkcc:", "hkey_local_machine", "hkey_current_user", "hkey_classes_root", "hkey_users", "hkey_current_config", "hklm/", "hkcu/"} {
-		if strings.HasPrefix(lower, hive) {
+		if foldedPrefix(s, hive) >= 0 {
 			p.vol, p.abs = volRegistry, true
 			return s
 		}
@@ -395,8 +398,8 @@ func (p *lexPath) splitWindowsVolume(s string) string {
 	}
 	// POSIX-looking paths from Git Bash, MSYS, Cygwin and WSL interop.
 	for _, pre := range []string{"/cygdrive/", "/mnt/", "/"} {
-		if strings.HasPrefix(lower, pre) {
-			rest := s[len(pre):]
+		if n := foldedPrefix(s, pre); n >= 0 {
+			rest := s[n:]
 			if len(rest) >= 1 && (rest[0] >= 'a' && rest[0] <= 'z' || rest[0] >= 'A' && rest[0] <= 'Z') && (len(rest) == 1 || rest[1] == '/') {
 				p.vol, p.abs = strings.ToLower(rest[:1])+":", true
 				return rest[1:]
@@ -407,6 +410,38 @@ func (p *lexPath) splitWindowsVolume(s string) string {
 		p.abs = true // root of the current drive
 	}
 	return s
+}
+
+// foldedPrefix returns how many bytes at the start of s lower-case to pre,
+// which must be lower-case ASCII, or -1 when s does not start with pre in
+// any case. The count is taken on s itself. An offset found in a
+// lower-cased copy is not an offset in s: U+0130 and U+212A lower-case to
+// the ASCII letters i and k and are longer than them, and invalid bytes
+// are rewritten.
+func foldedPrefix(s, pre string) int {
+	n := 0
+	for i := 0; i < len(pre); i++ {
+		if n >= len(s) {
+			return -1
+		}
+		c := s[n]
+		if c < utf8.RuneSelf {
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			if c != pre[i] {
+				return -1
+			}
+			n++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[n:])
+		if r == utf8.RuneError || unicode.ToLower(r) != rune(pre[i]) {
+			return -1
+		}
+		n += size
+	}
+	return n
 }
 
 // cleanWindowsSegment applies the name normalization NTFS and Win32 perform,

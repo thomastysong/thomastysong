@@ -67,16 +67,28 @@ type session struct {
 
 	ring []*event.Event
 
-	unmatched     map[string]string // tool-call id -> event id
-	unmatchedIDs  []string
-	hookRecords   map[string]int // hook records by event type
-	otelRuns      map[string]int // OTel hook firings by event type
-	otelLast      time.Time
-	bypassSignal  bool
-	bypassFinding bool
+	unmatched    map[string]string // tool-call id -> event id
+	unmatchedIDs []string
+	// unmFirst and unmLast span the event times of the calls that were
+	// released without a hook record: the hook-bypass finding asks which
+	// root-observed process was alive then (coverage.go).
+	unmFirst, unmLast time.Time
+	hookRecords       map[string]int // hook records by event type
+	otelRuns          map[string]int // OTel hook firings by event type
+	otelLast          time.Time
+	bypassSignal      bool
+	bypassFinding     bool
 
 	promptSeen  map[string]*promptList // surface + prompt digest -> occurrences
 	promptOrder []string
+
+	// Pairing without a call id (correlate.go): the hook tool records that
+	// came without one and have no twin yet, the held twins such a record
+	// may come for, and the twins released meanwhile.
+	sigHooks sigQueue
+	sigHeld  map[string][]*held
+	sigLate  map[string][]lateTwin
+	sigLateN int
 }
 
 type promptOcc struct {
@@ -259,7 +271,12 @@ func (s *session) add(ev *event.Event) {
 	}
 	switch ev.Type {
 	case event.TypePromptSubmit:
-		s.prompts++
+		// Text the agent submitted on its own behalf (a background task's
+		// notification) is recorded and scanned like a prompt, but nobody
+		// typed it.
+		if ev.Labels[labelOrigin] == "" {
+			s.prompts++
+		}
 	case event.TypeSubagentStart:
 		s.subagents++
 	case event.TypeToolPre, event.TypeToolPost:
@@ -407,7 +424,15 @@ func (s *session) push(ev *event.Event, n int) {
 	s.ring = append(s.ring, &c)
 }
 
-func (s *session) unmatchedCall(useID, eventID string) {
+func (s *session) unmatchedCall(useID, eventID string, ts time.Time) {
+	if !ts.IsZero() {
+		if s.unmFirst.IsZero() || ts.Before(s.unmFirst) {
+			s.unmFirst = ts
+		}
+		if ts.After(s.unmLast) {
+			s.unmLast = ts
+		}
+	}
 	if _, ok := s.unmatched[useID]; ok || len(s.unmatched) >= maxUnmatched {
 		return
 	}

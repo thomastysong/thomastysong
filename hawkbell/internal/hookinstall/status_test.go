@@ -193,7 +193,11 @@ func TestStatusShadowedClaude(t *testing.T) {
 		o := opts(t, "linux", event.ScopeManaged, "claude-code")
 		mustApply(t, mustPlan(t, c, o))
 		s := stateOf(t, c, o, "claude-code")
-		if s.Status != StatusManaged || !strings.Contains(s.Detail, "not checked: server-managed settings") {
+		// The list of what was not checked names the server-managed
+		// settings; it starts with the installed release when that was
+		// not looked up.
+		i := strings.Index(s.Detail, "not checked: ")
+		if s.Status != StatusManaged || i < 0 || !strings.Contains(s.Detail[i:], "server-managed settings") {
 			t.Errorf("%+v", s)
 		}
 	})

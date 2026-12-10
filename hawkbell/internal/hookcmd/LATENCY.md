@@ -478,3 +478,29 @@ unchanged.
   prototype, not timings.
 - The spec that "The full `spoor` binary" names for the import-graph test
   is [design/BUILD-C.md](../../design/BUILD-C.md), section C3.
+
+## Privacy exclusions (2026-12-10, a rough check on a busy machine)
+
+With `privacy.exclude.paths` or `privacy.exclude.repos` set, the worker
+resolves the session's directories through symbolic links and, for
+`repos`, reads the `.git` entry and the repository config above them
+(`exclude.go`, package `gitremote`), before it replies. With neither set it
+does none of that.
+
+Not measured with `tools/hooklatency` and not on a quiet machine: other
+builds and tests were running on the same 4 vCPUs. One supervised observe
+call per process, direct, a 200-byte `PreToolUse` payload whose working
+directory is three levels below a repository root, 80 calls per case,
+three rounds, cases in turn. Median ms per round:
+
+| build | no exclusions | `paths` and `repos` set, not matching |
+|---|---|---|
+| release under test | 10.4 / 8.6 / 12.3 | 10.1 / 10.6 / 10.4 |
+| with the exclusion lookups | 8.5 / 9.4 / 7.8 | 8.4 / 11.9 / 7.3 |
+
+The rounds differ from each other by more than the cases do, so this shows
+only that the lookups cost less than the noise of that machine (a few
+`lstat` and two small reads on a local file system), not what they cost.
+A directory on a file system that does not answer is another matter: the
+lookups have no time bound of their own, so such a call runs into the
+worker's deadline and the supervisor answers for it.

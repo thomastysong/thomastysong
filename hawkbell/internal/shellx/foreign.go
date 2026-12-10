@@ -44,6 +44,9 @@ func (a *analyzer) foreign(lang, code, origin string, depth int) {
 	if len(code) > maxAnalyzeText {
 		code = clip(code, maxAnalyzeText)
 	}
+	if a.printed != nil {
+		a.printed.shared = true
+	}
 	a.scanURLs(code)
 	a.scanDevTCP(code)
 	lower := strings.ToLower(code)
@@ -74,6 +77,10 @@ func (a *analyzer) foreign(lang, code, origin string, depth int) {
 				rest = after
 				continue
 			}
+			if !callShape(lang, lfn, after) {
+				rest = after
+				continue
+			}
 			if s, ok := firstStringArg(after); ok && strings.TrimSpace(s) != "" {
 				// "os.system" and "system" both match the same call.
 				dup := false
@@ -94,34 +101,22 @@ func (a *analyzer) foreign(lang, code, origin string, depth int) {
 	}
 	if backtickLang(lang) {
 		rest := code
-		for found < maxEmbedded {
-			i := strings.IndexByte(rest, '`')
-			if i < 0 {
-				break
+		if a.soleInterpreter(lang, code) {
+			if kept, lits, ok := printedText(lang, code); ok {
+				a.printed = &printedCode{lits: lits, origin: origin, depth: depth}
+				rest = kept
 			}
-			j := strings.IndexByte(rest[i+1:], '`')
-			if j < 0 {
-				break
-			}
-			if s := rest[i+1 : i+1+j]; strings.TrimSpace(s) != "" {
-				found++
-				a.sub(s, Posix, origin, depth+1, noFlow())
-			}
-			rest = rest[i+j+2:]
 		}
+		a.backticks(rest, origin, depth, &found)
 	}
 
 	// Decode-and-execute of an embedded literal.
-	if lit, ok := encodedExec(lang, code, lower); ok {
-		if raw, ok := decodeBase64(lit); ok {
-			text := string(raw)
-			if z, ok := gunzip(raw); ok {
-				text = string(z)
-			}
-			a.obf("base64_decode_exec")
-			if a.addDecoded(text) {
-				a.foreign(lang, text, OriginDecoded, depth+1)
-			}
+	if e, ok := encodedExec(lang, code, lower); ok {
+		l := codedLit{encoded: e, lang: lang, origin: origin, depth: depth, after: len(a.f.Commands)}
+		if e.shown && !a.shownSettled && len(a.shown) < maxShown {
+			a.shown = append(a.shown, l)
+		} else {
+			a.runsDecoded(l)
 		}
 	}
 
@@ -191,25 +186,28 @@ func buildDownloadMarkers() {
 	}
 }
 
-func hasExecMarker(lang, lower string) bool {
-	var ms []string
+// execMarkers lists the spellings that show a language's code can run a
+// string: as code of its own or as a command.
+func execMarkers(lang string) []string {
 	switch lang {
 	case "python":
-		ms = []string{"exec(", "eval(", "os.system", "subprocess", "compile("}
+		return []string{"exec(", "eval(", "os.system", "subprocess", "compile("}
 	case "javascript":
-		ms = []string{"eval(", "new function(", "child_process", "vm.run", "execsync", ".exec("}
+		return []string{"eval(", "new function(", "child_process", "vm.run", "execsync", ".exec("}
 	case "perl":
-		ms = []string{"eval ", "eval(", "system(", "exec("}
+		return []string{"eval ", "eval(", "system(", "exec("}
 	case "ruby":
-		ms = []string{"eval(", "eval ", "instance_eval", "system(", "exec("}
+		return []string{"eval(", "eval ", "instance_eval", "system(", "exec("}
 	case "php":
-		ms = []string{"eval(", "assert(", "system(", "shell_exec(", "include(", "include '", "require("}
+		return []string{"eval(", "assert(", "system(", "shell_exec(", "include(", "include '", "require("}
 	case "vbscript":
-		ms = []string{"execute", ".run", "eval("}
-	default:
-		ms = []string{"eval("}
+		return []string{"execute", ".run", "eval("}
 	}
-	for _, m := range ms {
+	return []string{"eval("}
+}
+
+func hasExecMarker(lang, lower string) bool {
+	for _, m := range execMarkers(lang) {
 		if strings.Contains(lower, m) {
 			return true
 		}
@@ -217,37 +215,182 @@ func hasExecMarker(lang, lower string) bool {
 	return false
 }
 
-// encodedExec finds exec(base64.b64decode('...')), eval(atob('...')),
-// eval(base64_decode('...')) and friends and returns the literal.
-func encodedExec(lang, code, lower string) (string, bool) {
-	var decoders []string
+// encoded is a literal that interpreter code decodes.
+type encoded struct {
+	lit string
+	hex bool // hex rather than base64
+	// shown: the code only prints the decoded value, as far as the code
+	// itself tells (printedOnly).
+	shown bool
+}
+
+// codedLit is an encoded literal with the place it was found.
+type codedLit struct {
+	encoded
+	lang, origin string
+	depth        int
+	after        int // commands recorded before the code was read
+}
+
+// encodedExec finds a literal that interpreter code decodes and runs:
+// exec(base64.b64decode('...')), eval(atob('...')),
+// eval(base64_decode('...')) and friends.
+//
+// A base64 literal passed straight to its decoder counts whenever the code
+// can run a string at all, wherever the decoded value goes: bound to a
+// name first, handed to an alias of subprocess, written to a file that is
+// run next. The one exception is Python code that provably only prints the
+// value (printedOnly): print(b64decode('...')) next to an unrelated
+// subprocess call. Such a literal is returned as shown, and only when the
+// code holds no other.
+//
+// The other shapes are held to the stricter test that the decoder call
+// sits inside the call that runs the result (inExecCall): a hex decoder, a
+// literal bound to a name first (p = '...'; exec(b64decode(p))), and
+// Ruby's 'x'.unpack('m') and ['x'].pack('H*').
+func encodedExec(lang, code, lower string) (encoded, bool) {
+	var decoders, hexDecoders []string
 	switch lang {
 	case "python":
 		decoders = []string{"b64decode(", "decodebytes(", "a2b_base64("}
+		hexDecoders = []string{"fromhex(", "unhexlify(", "a2b_hex(", "codecs.decode("}
 	case "javascript":
 		decoders = []string{"atob(", "buffer.from("}
 	case "php":
 		decoders = []string{"base64_decode("}
+		hexDecoders = []string{"hex2bin("}
 	case "perl":
 		decoders = []string{"decode_base64("}
 	case "ruby":
-		decoders = []string{"base64.decode64(", "base64.strict_decode64(", ".unpack("}
+		decoders = []string{"base64.decode64(", "base64.strict_decode64("}
 	default:
-		return "", false
+		return encoded{}, false
 	}
 	if !hasExecMarker(lang, lower) {
-		return "", false
+		return encoded{}, false
 	}
+	var e, shown encoded
+	// Whether a printed value is only shown is a question about the whole
+	// code, asked at most once.
+	plain, asked := false, false
+	printed := func(pos int) bool {
+		if !asked {
+			plain, asked = lang == "python" && plainPrint(code), true
+		}
+		return plain && printedOnly(code, pos)
+	}
+	// The decoders are looked up in code itself: an offset in lower is not
+	// one in code.
 	for _, d := range decoders {
-		i := strings.Index(lower, d)
-		if i < 0 {
-			continue
-		}
-		if s, ok := firstStringArg("(" + code[i+len(d):]); ok && len(s) >= 8 {
-			return s, true
+		if decoderSites(code, d, func(pos int, args string) bool {
+			s, direct := firstStringArg("(" + args)
+			switch {
+			case direct && len(s) >= 8 && printed(pos):
+				if shown.lit == "" {
+					shown = encoded{lit: s, shown: true}
+				}
+			case direct && len(s) >= 8:
+				e.lit = s
+			case !direct:
+				if s, bound := boundLiteral(code, args); bound && len(s) >= 8 && inExecCall(lang, code, pos) {
+					e.lit = s
+				}
+			}
+			return e.lit != ""
+		}) {
+			return e, true
 		}
 	}
-	return "", false
+	for _, d := range hexDecoders {
+		if decoderSites(code, d, func(pos int, args string) bool {
+			s, direct := firstStringArg("(" + args)
+			if !direct {
+				s, _ = boundLiteral(code, args)
+			}
+			if hexLiteral(s) && inExecCall(lang, code, pos) {
+				e = encoded{lit: s, hex: true}
+			}
+			return e.lit != ""
+		}) {
+			return e, true
+		}
+	}
+	if lang == "ruby" {
+		// The literal stands in front of the call and the format is the
+		// argument: "m" is base64, "H" and "h" are hex.
+		for _, d := range []string{".unpack(", ".unpack1(", ".pack("} {
+			if decoderSites(code, d, func(pos int, args string) bool {
+				format, _ := firstStringArg("(" + args)
+				s, found := literalBefore(code, pos)
+				if !found || !inExecCall(lang, code, pos) {
+					return false
+				}
+				switch {
+				case d != ".pack(" && strings.HasPrefix(format, "m") && len(s) >= 8:
+					e = encoded{lit: s}
+				case d == ".pack(" && (strings.HasPrefix(format, "H") || strings.HasPrefix(format, "h")) && hexLiteral(s):
+					e = encoded{lit: s, hex: true}
+				}
+				return e.lit != ""
+			}) {
+				return e, true
+			}
+		}
+	}
+	return shown, shown.lit != ""
+}
+
+// runsDecoded records a literal that code decodes and runs, and analyses
+// the decoded text as code of the same language.
+func (a *analyzer) runsDecoded(l codedLit) {
+	var text string
+	if l.hex {
+		raw, ok := decodeHex(l.lit)
+		if !ok {
+			return
+		}
+		text = string(raw)
+		a.obf("hex_escape")
+	} else {
+		raw, ok := decodeBase64(l.lit)
+		if !ok {
+			return
+		}
+		text = string(raw)
+		if z, ok := gunzip(raw); ok {
+			text = string(z)
+		}
+		a.obf("base64_decode_exec")
+	}
+	if a.addDecoded(text) {
+		a.foreign(l.lang, text, OriginDecoded, l.depth+1)
+	}
+}
+
+// settleShown decides, once the whole command line is known, about the
+// literals that interpreter code decodes and only prints. They stay
+// unreported only when nothing on the line can take the interpreter's
+// output: no command after it that is not the code's own (a pipe into a
+// shell, a command substitution, a later "sh out.sh"), no file written, no
+// "> >(cmd)", nothing evaluated, no "exec" that moves the shell's own
+// output. Otherwise the printed text may be run after all, and the literal
+// counts as it always did.
+func (a *analyzer) settleShown() {
+	shown := a.shown
+	a.shown, a.shownSettled = nil, true
+	f := a.f
+	for _, l := range shown {
+		quiet := !a.stored && !a.outProc && f.ParseOK && !f.Truncated && !f.PipeToInterpreter && !f.Eval
+		for i := 0; quiet && i < len(f.Commands); i++ {
+			quiet = f.Commands[i].Name != "exec" && (i < l.after || f.Commands[i].Origin == l.origin)
+		}
+		for i := 0; quiet && i < len(a.uses); i++ {
+			quiet = a.uses[i].mode != mWrite && a.uses[i].mode != mAppend
+		}
+		if !quiet {
+			a.runsDecoded(l)
+		}
+	}
 }
 
 // readsInCode records sensitive files opened by one-liners such as
@@ -294,16 +437,11 @@ func (a *analyzer) readsInCode(lang, code string) {
 // 'x', "x", `x`, """x""", prefixed literals (f'x', r"x", b'x'), or a list of
 // literals ['a', 'b'] which is joined with spaces (argv form).
 func firstStringArg(s string) (string, bool) {
-	i := 0
-	for i < len(s) && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n') {
-		i++
-	}
+	i := skipBlank(s, 0)
 	if i < len(s) && s[i] == '(' {
 		i++
 	}
-	for i < len(s) && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n') {
-		i++
-	}
+	i = skipBlank(s, i)
 	if i >= len(s) {
 		return "", false
 	}
@@ -336,6 +474,22 @@ func firstStringArg(s string) (string, bool) {
 	}
 	lit, _, ok := readStringLit(s[i:])
 	return lit, ok
+}
+
+// skipBlank returns the index of the first byte of s at or after i that is
+// not a blank, a line end or a backslash that continues the line.
+func skipBlank(s string, i int) int {
+	for i < len(s) {
+		switch {
+		case isSpace(s[i]):
+			i++
+		case s[i] == '\\' && i+1 < len(s) && (s[i+1] == '\n' || s[i+1] == '\r'):
+			i += 2
+		default:
+			return i
+		}
+	}
+	return i
 }
 
 // readStringLit reads one string literal at the start of s and returns its
@@ -391,6 +545,276 @@ func readStringLit(s string) (string, int, bool) {
 		sb.WriteByte(c)
 	}
 	return "", 0, false
+}
+
+// callShape reports whether the text after a shell-out name can start its
+// arguments. The name must end an identifier ("exec" is not found in
+// "execSync" or "executes"). In the languages whose calls need parentheses
+// the next thing must be "(": the word "system" followed by an apostrophe in
+// a Python or JavaScript string is prose, not a call. Perl, Ruby and Lua
+// call a function with a bare string literal (system "x", system"x",
+// os.execute "x"), and VBScript and AppleScript have no parentheses there
+// either, so for them a literal is enough.
+func callShape(lang, name, after string) bool {
+	if after == "" {
+		return false
+	}
+	if isIdentByte(name[len(name)-1]) && isIdentByte(after[0]) {
+		return false
+	}
+	switch lang {
+	case "python", "javascript", "php", "awk":
+		i := skipBlank(after, 0)
+		return i < len(after) && after[i] == '('
+	}
+	return true
+}
+
+// maxPrinted bounds the literals of one piece of code that are set aside as
+// printed text.
+const maxPrinted = 64
+
+// printedCode is interpreter code that only prints: lits are its string
+// literals that hold a backtick, which were not read as commands.
+type printedCode struct {
+	lits   []string
+	origin string
+	depth  int
+	// shared: more code was handed to an interpreter on the same command
+	// line, and it may use what this code set.
+	shared bool
+}
+
+// backticks analyses every `command` pair of text as a shell command.
+func (a *analyzer) backticks(text, origin string, depth int, found *int) {
+	for *found < maxEmbedded {
+		i := strings.IndexByte(text, '`')
+		if i < 0 {
+			return
+		}
+		j := strings.IndexByte(text[i+1:], '`')
+		if j < 0 {
+			return
+		}
+		if s := text[i+1 : i+1+j]; strings.TrimSpace(s) != "" {
+			*found++
+			a.sub(s, Posix, origin, depth+1, noFlow())
+		}
+		text = text[i+j+2:]
+	}
+}
+
+// soleInterpreter reports whether the interpreter running code is the first
+// and so far the only command of the command line and was given nothing but
+// the code: no library to load, no script file, no switch.
+func (a *analyzer) soleInterpreter(lang, code string) bool {
+	f := a.f
+	if a.stored || a.printed != nil || !f.ParseOK || len(f.Commands) != 1 {
+		return false
+	}
+	c := f.Commands[0]
+	if c.Origin != OriginTop || c.Dynamic {
+		return false
+	}
+	switch len(c.Args) {
+	case 0:
+		return true
+	case 1:
+		return c.Args[0] == "-"
+	case 2:
+		flag := "-e"
+		if lang == "php" {
+			flag = "-r"
+		}
+		return c.Args[0] == flag && c.Args[1] == code
+	}
+	return false
+}
+
+// settlePrinted decides, once the whole command line is known, whether the
+// literals set aside as printed text stay text. They do only when nothing
+// can take the interpreter's output: no other command (a pipe, a command
+// substitution, a later "sh out.sh"), no file written, nothing evaluated.
+// Otherwise the text may reach a shell, and its backtick pairs are read as
+// commands, as they always were.
+func (a *analyzer) settlePrinted() {
+	p := a.printed
+	if p == nil {
+		return
+	}
+	a.printed = nil
+	f := a.f
+	quiet := !p.shared && f.ParseOK && !f.Truncated && !f.PipeToInterpreter && !f.Eval
+	for i := 1; quiet && i < len(f.Commands); i++ {
+		quiet = f.Commands[i].Origin == p.origin
+	}
+	for i := 0; quiet && i < len(a.uses); i++ {
+		quiet = a.uses[i].mode != mWrite && a.uses[i].mode != mAppend
+	}
+	if quiet {
+		return
+	}
+	found := 0
+	a.backticks(strings.Join(p.lits, "\n"), p.origin, p.depth, &found)
+}
+
+// printWord reports the bare words printedText accepts: the statements that
+// write to standard output or standard error, Perl's declarations and its
+// two standard handles. Nothing that opens, loads, calls or evaluates.
+func printWord(lang, w string) bool {
+	switch lang {
+	case "ruby":
+		switch w {
+		case "puts", "print", "p", "pp", "warn":
+			return true
+		}
+	case "perl":
+		switch w {
+		case "print", "warn", "my", "our", "STDOUT", "STDERR":
+			return true
+		}
+	case "php":
+		switch w {
+		case "echo", "print":
+			return true
+		}
+	}
+	return false
+}
+
+// printedText reads Perl, Ruby or PHP code that does nothing but print and
+// assign string literals. It returns the code without the '...' and "..."
+// literals that hold a backtick, and those literals. A backtick inside such
+// a literal is text; Markdown printed by a one-liner is full of them.
+//
+// ok is false for all other code, and then every backtick pair in it counts
+// as a command. The scan does not follow the languages. It accepts a small
+// fixed vocabulary (blanks, "( ) , ; =", the words of printWord, "$name"
+// and "@name" variables, plain string literals, `command`) and refuses at
+// the first byte outside it. Comments, regular expressions, heredocs,
+// quote-like operators, character literals, special variables, calls
+// through a value and everything that could run a string are outside the
+// vocabulary, so a quote that does not delimit a string can never make a
+// real command look quoted, and nothing in accepted code can execute text.
+func printedText(lang, code string) (rest string, lits []string, ok bool) {
+	if strings.IndexByte(code, '`') < 0 || !strings.ContainsAny(code, `'"`) {
+		return code, nil, false
+	}
+	i := 0
+	if lang == "php" && strings.HasPrefix(code, "<?php") {
+		i = len("<?php")
+	}
+	var out []byte
+	kept := 0 // code[:kept] is already in out
+	// prev is what the last thing read was: a word ('w'), a variable ('v'),
+	// a literal or command ('l'), a closing parenthesis (')') or a
+	// separator (0).
+	var prev byte
+	for i < len(code) {
+		c := code[i]
+		switch {
+		case isSpace(c):
+			i++
+		case c == ';' || c == ',' || c == '=':
+			prev = 0
+			i++
+		case c == '(':
+			// A parenthesis after a value calls it: $f('x'), 'name'('x').
+			if prev != 0 && prev != 'w' {
+				return code, nil, false
+			}
+			prev = 0
+			i++
+		case c == ')':
+			prev = ')'
+			i++
+		case c == '\'' || c == '"':
+			// m'..', $main'x: a quote glued to a name is not surely a string.
+			if i > 0 && isIdentByte(code[i-1]) {
+				return code, nil, false
+			}
+			end := plainLiteral(lang, code, i)
+			if end < 0 {
+				return code, nil, false
+			}
+			if lit := code[i+1 : end]; strings.IndexByte(lit, '`') >= 0 {
+				if len(lits) >= maxPrinted {
+					return code, nil, false
+				}
+				lits = append(lits, lit)
+				out = append(out, code[kept:i]...)
+				kept = end + 1
+			}
+			prev = 'l'
+			i = end + 1
+		case c == '`':
+			j := strings.IndexByte(code[i+1:], '`')
+			// An escape or an interpolation inside a command can make it
+			// longer than this pair, or run a string that was set aside.
+			if j < 0 || strings.ContainsAny(code[i+1:i+1+j], "\\#$@") {
+				return code, nil, false
+			}
+			prev = 'l'
+			i += j + 2
+		case c == '$' || c == '@' && lang != "php":
+			j := i + 1
+			if j >= len(code) || !isASCIILetter(code[j]) && code[j] != '_' {
+				return code, nil, false
+			}
+			for j < len(code) && isIdentByte(code[j]) {
+				j++
+			}
+			prev = 'v'
+			i = j
+		case isASCIILetter(c) || c == '_':
+			j := i + 1
+			for j < len(code) && isIdentByte(code[j]) {
+				j++
+			}
+			if !printWord(lang, code[i:j]) {
+				return code, nil, false
+			}
+			prev = 'w'
+			i = j
+		default:
+			return code, nil, false
+		}
+	}
+	if len(lits) == 0 {
+		return code, nil, false
+	}
+	return string(append(out, code[kept:]...)), lits, true
+}
+
+// plainLiteral returns the index of the quote that closes the '...' or
+// "..." literal opened at code[open], or -1 when the literal is not plain
+// text: it is not closed, it interpolates, or it holds an escape that the
+// three languages do not read the same way ("\c" and "\M-" in Ruby take the
+// next character with them, a quote included).
+func plainLiteral(lang, code string, open int) int {
+	q := code[open]
+	for j := open + 1; j < len(code); j++ {
+		c := code[j]
+		switch {
+		case c == q:
+			return j
+		case c == '\\':
+			// After a byte of a multi-byte character a backslash may be
+			// the second half of that character in a legacy encoding.
+			if j+1 >= len(code) || code[j-1] >= 0x80 {
+				return -1
+			}
+			if q == '"' && strings.IndexByte("ntr0\\\"'$`", code[j+1]) < 0 {
+				return -1
+			}
+			j++
+		case q == '"' && lang != "ruby" && (c == '$' || c == '@'):
+			return -1 // "$x[...]", "@{[...]}", "{$x}"
+		case q == '"' && lang == "ruby" && c == '#' && j+1 < len(code) && strings.IndexByte("{$@", code[j+1]) >= 0:
+			return -1 // "#{...}", "#$x", "#@x"
+		}
+	}
+	return -1
 }
 
 // sqlFacts classifies SQL (and redis/mongo shell) text. lower must be

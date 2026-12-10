@@ -60,6 +60,9 @@ type FileState struct {
 	// key is the line key of lineDigest (the Tailer's; nil: the
 	// per-process key). Never stored with the state.
 	key []byte
+	// unknownKinds are the types of the records counted in Unknown since
+	// the tailer last collected them, for its first-seen notes.
+	unknownKinds []string
 }
 
 type callHint struct {
@@ -80,7 +83,31 @@ const (
 	maxHints   = 2048
 	maxSeen    = 16384
 	maxExtra   = 64
+	// maxUnknownKinds bounds the type names kept between two collections.
+	maxUnknownKinds = 32
 )
+
+// unknown counts a record the parser does not know and keeps the name of
+// its type for the tailer to report once. The name comes from the log: it
+// is kept only when it is a short identifier (safeToken), otherwise the
+// record is counted under "other", or "(none)" when it names no type.
+func (st *FileState) unknown(kind string) {
+	st.Unknown++
+	switch {
+	case kind == "":
+		kind = "(none)"
+	case safeToken(kind) == "":
+		kind = "other"
+	}
+	for _, k := range st.unknownKinds {
+		if k == kind {
+			return
+		}
+	}
+	if len(st.unknownKinds) < maxUnknownKinds {
+		st.unknownKinds = append(st.unknownKinds, kind)
+	}
+}
 
 // Length bounds for strings copied from records into emitted fields.
 const (

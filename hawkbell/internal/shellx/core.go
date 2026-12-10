@@ -28,6 +28,7 @@ const (
 	maxDecodeInput = 128 << 10 // encoded text longer than this is not decoded at all
 	maxDroppedFile = 64        // files tracked as written by a download or decoder
 	maxVars        = 512       // tracked variable assignments
+	maxEmptied     = 64        // files emptied by a redirection that are followed to the end of the line
 )
 
 // taint describes where a piece of text came from. It rides on arguments,
@@ -104,12 +105,17 @@ type pathUse struct {
 	norm string // normPath(path), the classification form
 	mode useMode
 	text string // content being written, when statically known (bounded)
+	win  bool   // recorded by a PowerShell or cmd.exe command
 }
 
 type dropFile struct {
 	key string
 	t   taint
 }
+
+// emptiedFile is a file a redirection left empty (": > f", "> f"):
+// analyzer.uses[from:to] are the path uses of that redirection.
+type emptiedFile struct{ from, to int }
 
 // simple is a simple command in dialect-neutral form. Every front end (bash
 // AST, fallback tokenizer, PowerShell and cmd tokenizers) lowers to it so the
@@ -146,6 +152,23 @@ type analyzer struct {
 	vars    map[string]value
 	uses    []pathUse
 	dropped []dropFile
+	// emptied are the files a redirection left empty, to be judged at the
+	// end of the line (settleEmptied).
+	emptied []emptiedFile
+	// printed is interpreter code whose backticked string literals were
+	// taken as printed text, to be judged at the end of the line
+	// (settlePrinted).
+	printed *printedCode
+	// shown are literals that interpreter code decodes and only prints, to
+	// be judged at the end of the line (settleShown). shownSettled: that
+	// has happened, and a literal found from then on counts at once.
+	shown        []codedLit
+	shownSettled bool
+	// outProc: some command's output goes into a process substitution,
+	// "> >(cmd)".
+	outProc bool
+	// stored: the text is a file that runs later (Options.Stored).
+	stored  bool
 	work    int
 	subs    int
 	nest    int
@@ -184,7 +207,14 @@ type analyzer struct {
 	// touch -h), so an operand that names a link does not reach its
 	// target.
 	linkSelf bool
+	// netFDs maps a descriptor number opened on a bash network
+	// pseudo-device earlier on this command line ("exec 3<>/dev/tcp/h/p")
+	// to that path, so a later "<&3" is read as input from the network.
+	netFDs map[string]string
 }
+
+// maxNetFDs bounds analyzer.netFDs.
+const maxNetFDs = 16
 
 // linkAlias is a link or bind mount created on this command line.
 type linkAlias struct{ name, to string }
@@ -204,6 +234,12 @@ func (a *analyzer) tick() bool {
 	return true
 }
 
+// recovered, when set, is called with the value of every panic guard
+// recovers. Tests set it: a panic that guard turns into a truncated result
+// drops the facts of the whole command line, so a test must see it fail
+// rather than pass with fewer facts.
+var recovered func(v any)
+
 // guard converts a panic in analysis code into a truncated, heuristic result.
 // The sensor must survive any input; a missed fact is better than a crash in
 // the hook path.
@@ -211,6 +247,9 @@ func (a *analyzer) guard() {
 	if r := recover(); r != nil {
 		a.f.ParseOK = false
 		a.f.Truncated = true
+		if recovered != nil {
+			recovered(r)
+		}
 	}
 }
 
@@ -442,7 +481,7 @@ func (a *analyzer) useCanonical(path string, fl pathcanon.Flags, m useMode, text
 		t = t[:4096]
 	}
 	if len(a.uses) < 4*maxList {
-		a.uses = append(a.uses, pathUse{path: path, norm: normPath(path), mode: m, text: t})
+		a.uses = append(a.uses, pathUse{path: path, norm: normPath(path), mode: m, text: t, win: a.dial != Posix})
 	}
 	switch m {
 	case mRead:
@@ -460,6 +499,56 @@ func (a *analyzer) useCanonical(path string, fl pathcanon.Flags, m useMode, text
 	case mAlias:
 		addUniq(&a.f.Aliases, path)
 	}
+}
+
+// emptiedBy notes that the redirection whose path uses are a.uses[from:]
+// left its target empty. Whether that is a truncation is decided at the end
+// of the line. A target that was not recorded, or one past the cap, cannot
+// be followed and counts at once.
+func (a *analyzer) emptiedBy(from int) {
+	if from >= len(a.uses) || len(a.emptied) >= maxEmptied {
+		a.destructive("truncate_file")
+		return
+	}
+	a.emptied = append(a.emptied, emptiedFile{from: from, to: len(a.uses)})
+}
+
+// settleEmptied tags the command line truncate_file when a redirection
+// left a file empty and nothing later on the line writes to that file.
+// ": > out; cmd >> out" starts an output file, which is "cmd > out" in two
+// steps and is not a truncation either; ": > notes.txt" alone destroys
+// what the file held.
+func (a *analyzer) settleEmptied() {
+	for _, e := range a.emptied {
+		rewritten := false
+	later:
+		for _, u := range a.uses[e.to:] {
+			if u.mode != mWrite && u.mode != mAppend {
+				continue
+			}
+			for _, t := range a.uses[e.from:e.to] {
+				if u.norm == t.norm {
+					rewritten = true
+					break later
+				}
+			}
+		}
+		if !rewritten {
+			a.destructive("truncate_file")
+			return
+		}
+	}
+}
+
+// leftEmpty reports whether path use i belongs to a redirection that left
+// its target empty.
+func (a *analyzer) leftEmpty(i int) bool {
+	for _, e := range a.emptied {
+		if i >= e.from && i < e.to {
+			return true
+		}
+	}
+	return false
 }
 
 func (a *analyzer) read(path string)     { a.use(path, mRead) }

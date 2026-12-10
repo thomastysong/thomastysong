@@ -320,6 +320,14 @@ func (r *run) evidenceValue(src *event.Event, f string, mode evMode) (string, bo
 		r.keyed = true
 		return r.p.Pseudonym(sv), true
 	}
+	if f == "process.name" && r.lv != levelFull && src.Process != nil {
+		// A process title can hold the whole command line (agentargs.go).
+		if sv, _ := v.(string); isTitle(sv) {
+			if _, agent := agentOfProcess(src, src.Process.Args); agent || isAgentLine(sv) {
+				v = r.maskTitle(sv)
+			}
+		}
+	}
 	if sv, isScalar := renderScalar(v); isScalar {
 		if mode == evCount {
 			if n, err := strconv.Atoi(sv); err == nil {
@@ -388,6 +396,9 @@ func (r *run) evidenceValue(src *event.Event, f string, mode evMode) (string, bo
 // MCP argument list is withheld (nil).
 func (r *run) argsEvidence(args []string, field, prog, name string, cap int) []string {
 	if field != "asset.mcp.args" {
+		if field == "process.args" && r.lv != levelFull {
+			args = r.maskAgentPrompts(r.src, args)
+		}
 		return r.argsStr(args, name, cap, maxArgs)
 	}
 	if strings.TrimSpace(prog) == "" {
@@ -411,9 +422,9 @@ func (r *run) evidenceString(s, name string, mode evMode, cap int) string {
 	case evURL:
 		return r.urlStr(s, name, r.lv == levelFull, cap)
 	case evValue:
-		return r.valueStr(s, name, cap)
+		return r.configStr(s, name, cap)
 	case evContent:
-		return r.textStr(s, name, cap, true)
+		return r.contentStr(s, name, cap)
 	case evArgs:
 		// An argument vector flattened into one string reads as a
 		// command line.
@@ -448,6 +459,15 @@ func (r *run) sanitizeEvidence(in map[string]string) map[string]string {
 			continue
 		}
 		name := "detection.evidence." + k
+		if v == Withheld {
+			// The engine marks a content field it could not render. This
+			// level allows the field, so show what the record itself has
+			// (redacted) or leave the field out, as Evidence does.
+			if rebuilt, present := r.evidenceValue(r.src, k, mode); present {
+				out[k] = rebuilt
+			}
+			continue
+		}
 		if identityFields[k] && r.s.pseudo {
 			switch {
 			case strings.HasPrefix(v, "u_") && len(v) == 18:
@@ -457,6 +477,23 @@ func (r *run) sanitizeEvidence(in map[string]string) map[string]string {
 				out[k] = r.p.Pseudonym(v)
 			}
 			continue
+		}
+		if r.lv != levelFull && (k == "process.args" || k == "process.name") {
+			// The engine renders an argument vector as one line, in which
+			// an agent's prompt operands cannot be told from its other
+			// words. Take the field from the record's own process when
+			// that is an agent; a bare line is masked word by word.
+			if r.src != nil && r.src.Process != nil {
+				if _, agent := agentOfProcess(r.src, r.src.Process.Args); agent {
+					if rebuilt, present := r.evidenceValue(r.src, k, mode); present {
+						out[k] = rebuilt
+					}
+					continue
+				}
+			}
+			if isAgentLine(v) {
+				v = r.maskTitle(v)
+			}
 		}
 		if mode == evArgs || (strings.HasPrefix(v, "[") && strings.HasSuffix(v, "]") && !isMarkerOnly(v)) {
 			var items []string

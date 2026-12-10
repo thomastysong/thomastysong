@@ -9,8 +9,10 @@ import (
 const maxPlugins = 1000
 
 // scanPlugins inventories agent plugins. Claude Code records installed
-// plugins with their marketplace in installed_plugins.json; other agents
-// keep one file or directory per plugin in their plugin directory.
+// plugins with their marketplace in installed_plugins.json; Gemini CLI
+// keeps one directory per extension, with a manifest and an install record
+// (see scanGeminiExtensions); other agents keep one file or directory per
+// plugin in their plugin directory.
 // VS Code-family "extensions" directories are editor extensions and are
 // handled by scanExtensions.
 func (s *scanner) scanPlugins(uc *userCtx) {
@@ -31,6 +33,10 @@ func (s *scanner) scanPlugins(uc *userCtx) {
 			}
 			if p.ID == "claude-code" && baseName(dir) == "plugins" {
 				s.scanClaudePlugins(dir, p.ID, uc)
+				continue
+			}
+			if p.ID == "gemini-cli" && baseName(dir) == "extensions" {
+				s.scanGeminiExtensions(dir, p.ID, uc)
 				continue
 			}
 			s.scanPluginDir(dir, p.ID, uc)

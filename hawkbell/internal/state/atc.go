@@ -59,6 +59,10 @@ const (
 	DefaultHeartbeatMaxAge = 24 * time.Hour
 )
 
+// HeartbeatMaxAhead is how far in the future a heartbeat may be dated and
+// still count as fresh (see HeartbeatGuard).
+const HeartbeatMaxAhead = futureSlack
+
 // SQLTimeAgo returns a SQL expression for the timestamp d before now, in the
 // same fixed-width form the tables store, so that it can be compared with a
 // timestamp column as text in both ATC and extension tables:
@@ -72,15 +76,27 @@ func SQLTimeAgo(d time.Duration) string {
 	return fmt.Sprintf("strftime('%%Y-%%m-%%dT%%H:%%M:%%S.000000Z', 'now', '-%d seconds')", secs)
 }
 
+// sqlTimeAhead is SQLTimeAgo for a time d after now.
+func sqlTimeAhead(d time.Duration) string {
+	return fmt.Sprintf("strftime('%%Y-%%m-%%dT%%H:%%M:%%S.000000Z', 'now', '+%d seconds')", int64(d/time.Second))
+}
+
 // HeartbeatGuard is the predicate every policy over hawkbell tables must
 // include: true only when the sensor wrote a heartbeat within maxAge. Without
 // it a host with no sensor, a stopped sensor or a deleted database satisfies
 // every "no bad row" policy, because all of those read as empty tables.
+//
+// The heartbeat must also not lie in the future, beyond the few minutes two
+// clocks may disagree: a heartbeat written while the host clock ran ahead
+// would otherwise pass for as long as the clock was ahead, long after the
+// sensor stopped. The next heartbeat of a running sensor replaces such a
+// row (applyHealth), so a corrected clock heals it within one interval.
 func HeartbeatGuard(maxAge time.Duration) string {
 	if maxAge <= 0 {
 		maxAge = DefaultHeartbeatMaxAge
 	}
-	return "EXISTS (SELECT 1 FROM " + TablePrefix + "health WHERE heartbeat >= " + SQLTimeAgo(maxAge) + ")"
+	return "EXISTS (SELECT 1 FROM " + TablePrefix + "health WHERE heartbeat >= " + SQLTimeAgo(maxAge) +
+		" AND heartbeat <= " + sqlTimeAhead(HeartbeatMaxAhead) + ")"
 }
 
 // PolicySQL builds a fail-closed Fleet policy query. check is a SELECT over

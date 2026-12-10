@@ -260,6 +260,7 @@ func (s *scanner) installPath(i int, expanded, raw string, uc *userCtx) {
 	ev := s.ev(uc, i)
 	ev.add(evPath, false)
 	best := matches[0]
+	found := ""
 	if strings.HasSuffix(raw, "/*") {
 		// A version layout: the newest version directory is the install.
 		for _, m := range matches {
@@ -269,8 +270,14 @@ func (s *scanner) installPath(i int, expanded, raw string, uc *userCtx) {
 		}
 		if versionLike(baseName(best)) {
 			ev.setVersion(baseName(best), vrankLayout)
+			found = baseName(best)
 		}
+	} else if s.sitesOnly && s.g.isDir(s.locFor(best, uc, "")) {
+		// An install directory that holds the product as an npm package
+		// (Claude Code's former ~/.claude/local) tells its release there.
+		found = s.npmVersionIn(i, best, uc)
 	}
+	ev.addSite(best, "", found)
 	ev.setPath(best, rankInstall)
 	if s.goos == "darwin" && strings.HasSuffix(strings.ToLower(best), ".app") {
 		if id, ver := s.bundleInfo(best, uc); id != "" {
@@ -278,8 +285,24 @@ func (s *scanner) installPath(i int, expanded, raw string, uc *userCtx) {
 				ev.add(evBundleID, false)
 			}
 			ev.setVersion(ver, vrankManifest)
+			ev.addSite(best, "", ver)
 		}
 	}
+}
+
+// npmVersionIn reads the release of product i from dir/node_modules, for
+// the npm packages the catalog lists for it.
+func (s *scanner) npmVersionIn(i int, dir string, uc *userCtx) string {
+	for _, pk := range s.products[i].Packages {
+		mgr, name, ok := strings.Cut(pk, ":")
+		if !ok || mgr != "npm" {
+			continue
+		}
+		if v := s.npmVersion(&evidence{}, joinLogical(joinLogical(dir, "node_modules"), name), name, uc); v != "" {
+			return v
+		}
+	}
+	return ""
 }
 
 // binaryNames maps executable basenames to products, built once.
@@ -336,6 +359,17 @@ func (s *scanner) binaryHit(i int, name, full string, l loc, m fmeta, uc *userCt
 	ev := s.ev(uc, i)
 	ev.add(evBinary, s.cat.IsAmbiguousName(name))
 	ev.setPath(full, rankBinary)
+	// Whatever follows, the binary is a place the product runs from; where
+	// the link leads to a package or a version directory, that place is
+	// recorded instead, with its release.
+	where, release := full, ""
+	defer func() {
+		via := ""
+		if where != full {
+			via = full
+		}
+		ev.addSite(where, via, release)
+	}()
 	if m.kind != kindSymlink {
 		return
 	}
@@ -358,7 +392,8 @@ func (s *scanner) binaryHit(i int, name, full string, l loc, m fmeta, uc *userCt
 		if j, ok := s.productByPackage("npm", pkg); ok && j == i {
 			ev.add(evPackage+"npm", false)
 			ev.setPath(joinLogical(root, pkg), rankPackage)
-			s.npmVersion(ev, joinLogical(root, pkg), pkg, uc)
+			where = joinLogical(root, pkg)
+			release = s.npmVersion(ev, where, pkg, uc)
 		}
 		return
 	}
@@ -369,6 +404,7 @@ func (s *scanner) binaryHit(i int, name, full string, l loc, m fmeta, uc *userCt
 			ev.setVersion(c, vrankLayout)
 			ev.setPath(t, rankInstall)
 			ev.add(evPath, false)
+			where, release = t, c
 			break
 		}
 	}
@@ -395,16 +431,21 @@ func npmPackageOf(p string) (pkg, root string) {
 	return rest[0], root
 }
 
-func (s *scanner) npmVersion(ev *evidence, dir, pkg string, uc *userCtx) {
+// npmVersion reads the release from the package.json of the package in dir
+// and returns it ("" when the file is missing, is not this package's or
+// holds nothing version-shaped).
+func (s *scanner) npmVersion(ev *evidence, dir, pkg string, uc *userCtx) string {
 	l := s.locFor(joinLogical(dir, "package.json"), uc, "")
 	d := s.doc(l, ownerFor(l, uc), "json")
 	if d.err != nil || d.doc == nil {
-		return
+		return ""
 	}
 	if getString(d.doc, "name") != pkg {
-		return
+		return ""
 	}
-	ev.setVersion(getString(d.doc, "version"), vrankManifest)
+	v := getString(d.doc, "version")
+	ev.setVersion(v, vrankManifest)
+	return safeVersion(v)
 }
 
 // npmScopes lists the scopes of catalogued npm packages, so a node_modules
@@ -460,7 +501,7 @@ func (s *scanner) scanNpmRoot(root string, uc *userCtx) {
 		ev := s.ev(uc, i)
 		ev.add(evPackage+"npm", false)
 		ev.setPath(joinLogical(root, n), rankPackage)
-		s.npmVersion(ev, joinLogical(root, n), n, uc)
+		ev.addSite(joinLogical(root, n), "", s.npmVersion(ev, joinLogical(root, n), n, uc))
 	}
 }
 
@@ -481,12 +522,15 @@ func (s *scanner) scanPipx(venvs string, uc *userCtx) {
 		ev := s.ev(uc, i)
 		ev.add(evPackage+"pipx", false)
 		ev.setPath(dir, rankPackage)
+		found := ""
 		l := s.locFor(joinLogical(dir, "pipx_metadata.json"), uc, "")
 		if d := s.doc(l, ownerFor(l, uc), "json"); d.err == nil {
 			if pep503(getString(d.doc, "main_package", "package")) == pep503(e.name) {
-				ev.setVersion(getString(d.doc, "main_package", "package_version"), vrankManifest)
+				found = getString(d.doc, "main_package", "package_version")
+				ev.setVersion(found, vrankManifest)
 			}
 		}
+		ev.addSite(dir, "", found)
 	}
 }
 
@@ -507,9 +551,11 @@ func (s *scanner) scanUVTools(tools string, uc *userCtx) {
 		ev := s.ev(uc, i)
 		ev.add(evPackage+"uv", false)
 		ev.setPath(dir, rankPackage)
-		if v := s.distInfoVersion(dir, e.name, uc); v != "" {
+		v := s.distInfoVersion(dir, e.name, uc)
+		if v != "" {
 			ev.setVersion(v, vrankManifest)
 		}
+		ev.addSite(dir, "", v)
 	}
 }
 
@@ -561,14 +607,19 @@ func (s *scanner) scanCellar(dir, mgr string, uc *userCtx) {
 			ev := s.ev(uc, i)
 			ev.add(evPackage+mgr, false)
 			ev.setPath(pdir, rankPackage)
+			best := ""
 			if vers, err := s.g.readDir(s.locFor(pdir, uc, "")); err == nil {
-				best := ""
 				for _, v := range vers {
 					if v.kind == kindDir && versionLike(v.name) && (best == "" || compareVersions(v.name, best) > 0) {
 						best = v.name
 					}
 				}
 				ev.setVersion(best, vrankCellar)
+			}
+			if best != "" {
+				ev.addSite(joinLogical(pdir, best), "", best)
+			} else {
+				ev.addSite(pdir, "", "")
 			}
 		}
 	}
@@ -615,6 +666,7 @@ func (s *scanner) scanApps(dir string, uc *userCtx) {
 		ev.add(evBundleID, false)
 		ev.setPath(app, rankPackage)
 		ev.setVersion(ver, vrankManifest)
+		ev.addSite(app, "", ver)
 	}
 }
 
@@ -663,6 +715,9 @@ func (s *scanner) scanRegistry(uc *userCtx) {
 		ev.setVersion(w.version, vrankManifest)
 		if loc := cleanLogical(w.location); isAbsLogical(loc) {
 			ev.setPath(loc, rankPackage)
+			ev.addSite(loc, "", w.version)
+		} else {
+			ev.addSite("uninstall entry "+safeText(w.display, 80), "", w.version)
 		}
 	}
 }

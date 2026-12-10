@@ -87,6 +87,9 @@ type work struct {
 	// (spool.Location.Prune); empty when the spool could not be opened.
 	prune  []spool.Target
 	policy *privacy.Policy
+	// exclNotes are the excluded sessions whose note is to be written
+	// after the reply (exclude.go).
+	exclNotes []sessionID
 }
 
 // runWorker does the actual work of one hook invocation: parse, stamp,
@@ -187,20 +190,16 @@ func (w *work) run(stdout io.Writer) int {
 	stampAll(st, evs)
 
 	w.policy = w.privacyPolicy()
-	kept := evs[:0]
-	for _, e := range evs {
-		if e != nil && !w.policy.Excluded(e) {
-			kept = append(kept, e)
-		}
-	}
-	evs = kept
+	evs = w.dropExcluded(evs, payload)
 	if len(evs) == 0 {
 		// Excluded sessions leave no record and get no decision: exclusion
-		// happens before any content processing. The account's expired
-		// spool files are still deleted, after the reply: an account
+		// happens before any content processing. That a session is
+		// excluded is noted for its later records (exclude.go). The
+		// account's expired spool files are still deleted: an account
 		// excluded after it was recorded must not keep them for good.
+		// Both happen after the reply.
 		w.answer(stdout, nil)
-		w.bounded(func() int { w.pruneSpools(); return exitOK })
+		w.bounded(func() int { w.saveExcludedNotes(); w.pruneSpools(); return exitOK })
 		return exitOK
 	}
 
@@ -745,6 +744,9 @@ func (w *work) appendAll(evs []*event.Event, r evalResult) int {
 	if w.spool == nil {
 		return exitSpool
 	}
+	// Only when one payload held records of several sessions and not all
+	// of them were excluded; otherwise run() has written the notes.
+	w.saveExcludedNotes()
 	code := exitOK
 	if r.stateErr {
 		code = exitSpool

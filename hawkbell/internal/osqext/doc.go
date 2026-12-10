@@ -22,13 +22,20 @@
 // # Behaviour worth knowing
 //
 //   - The database is opened read-only (SQLite mode=ro) and never created. It
-//     is reopened when the file at the path is a different file than before.
+//     is reopened when the file at the path is a different file than before
+//     or its mode has changed. The owner of the file and the owner and mode
+//     of its directory are checked when it is opened, not on every query.
 //   - A missing database yields zero rows, not an error, exactly like ATC: a
 //     sensor that is not installed must make "is the sensor healthy" policies
 //     fail rather than leave the host without a policy result. Policies must
 //     therefore include the heartbeat guard (state.PolicySQL).
-//   - Any other failure (unreadable or unsafe file, damaged database) is
-//     returned as a query error, which osquery logs and Fleet shows.
+//   - A database that is there but cannot be used (damaged, not a regular
+//     file, or writable by an account other than its owner) also yields zero
+//     rows, for the same reason: Fleet records an errored policy query as no
+//     response and an errored label query as non-membership, so an error
+//     would keep the host out of every problem label. The reason is logged
+//     through Logf, at most once per ten minutes per reason. Only a query
+//     the caller cancelled, or a fault inside the extension, is an error.
 //   - A database written by an older or newer hawkbell is served as far as it
 //     goes: unknown columns read as empty.
 //   - Once per start the extension asks osquery for system_info.uuid and

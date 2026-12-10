@@ -101,7 +101,10 @@ type Options struct {
 	// name when the event has one, else its uid/SID.
 	Hooked func(agentID, user string) string
 	// RootSaw reports whether the process monitor (root-observed) currently
-	// sees that agent running for that account.
+	// sees that agent running for that account. The hook-bypass finding
+	// asks it only when the pipeline has no root-integrity process record
+	// of that agent and account; with such records it compares their
+	// lifetimes with the session's calls instead (rootSawSession).
 	RootSaw func(agentID, user string) bool
 
 	// SensorVersion goes into heartbeats (additive; default "dev").

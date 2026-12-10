@@ -157,7 +157,12 @@ func (a *analyzer) tail(c *simple, out *flow) {
 	if c.outAppend {
 		mode = mAppend
 	}
+	used := len(a.uses)
 	a.useText(target, mode, text)
+	if out.static != nil && *out.static == "" && !c.outAppend && !pseudoPath(target) {
+		// ": > file", "cat /dev/null > file", "echo -n > file".
+		a.emptiedBy(used)
+	}
 	if h, ok := devTCPHost(target); ok {
 		if !isLoopback(cleanHost(h)) {
 			a.exfil("netcat_out")
@@ -169,10 +174,6 @@ func (a *analyzer) tail(c *simple, out *flow) {
 	if out.static != nil {
 		if out.t&tPayload != 0 {
 			a.sinkDecoded(*out.static, c.depth)
-		}
-		if *out.static == "" && !c.outAppend && !pseudoPath(target) {
-			// ": > file", "cat /dev/null > file", "echo -n > file".
-			a.destructive("truncate_file")
 		}
 	}
 	// Nothing flows on to the next pipeline stage.
@@ -276,6 +277,11 @@ func (c *simple) input(a *analyzer, in flow) (static *string, t taint, has bool)
 	}
 	if c.hasIn {
 		t := c.inFile.t
+		if _, ok := devTCPHost(c.inFile.s); ok {
+			// "< /dev/tcp/host/port": the stream is whatever that host
+			// sends, like the output of nc host port.
+			t |= tDownload
+		}
 		if dt, ok := a.droppedTaint(c.inFile.s); ok {
 			t |= dt
 		}

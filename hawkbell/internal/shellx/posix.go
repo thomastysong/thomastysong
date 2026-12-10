@@ -489,11 +489,11 @@ func (w *walker) redirs(list []*syntax.Redirect, sc *simple, bare bool) {
 		case syntax.Hdoc, syntax.DashHdoc:
 			a.f.HereDoc = true
 			if r.Hdoc != nil && sc != nil {
-				body := w.single(r.Hdoc)
+				body := w.heredoc(r)
 				s := body.s
 				sc.stdin, sc.stdinT = &s, body.t
 			} else if r.Hdoc != nil {
-				w.single(r.Hdoc)
+				w.heredoc(r)
 			}
 		case syntax.WordHdoc:
 			if r.Word == nil {
@@ -515,13 +515,42 @@ func (w *walker) redirs(list []*syntax.Redirect, sc *simple, bare bool) {
 			if sc != nil && (r.N == nil || r.N.Value == "0") {
 				sc.inFile, sc.hasIn = t, true
 			}
+			if r.N != nil && r.N.Value != "0" {
+				// "exec 3<>/dev/tcp/host/port": remember the descriptor
+				// for a later "<&3". Opened on anything else, it is no
+				// longer the connection.
+				if _, ok := devTCPHost(t.s); !ok {
+					delete(a.netFDs, r.N.Value)
+				} else if len(a.netFDs) < maxNetFDs {
+					if a.netFDs == nil {
+						a.netFDs = make(map[string]string)
+					}
+					a.netFDs[r.N.Value] = t.s
+				}
+			}
 		case syntax.DplIn:
-			// <&N duplicates a descriptor; nothing to record.
+			// <&N duplicates a descriptor. When N was opened on /dev/tcp
+			// earlier on the line, stdin is that connection; N<&- closes
+			// N.
+			if r.Word == nil || len(a.netFDs) == 0 {
+				continue
+			}
+			src := w.single(r.Word).s
+			if src == "-" {
+				if r.N != nil {
+					delete(a.netFDs, r.N.Value)
+				}
+				continue
+			}
+			if p, ok := a.netFDs[strings.TrimSuffix(src, "-")]; ok && sc != nil && (r.N == nil || r.N.Value == "0") {
+				sc.inFile, sc.hasIn = arg{s: p}, true
+			}
 		case syntax.DplOut:
 			if r.Word == nil {
 				continue
 			}
 			t := w.single(r.Word)
+			a.outProc = a.outProc || t.proc
 			if isDigits(t.s) || t.s == "-" || t.proc {
 				continue
 			}
@@ -533,6 +562,7 @@ func (w *walker) redirs(list []*syntax.Redirect, sc *simple, bare bool) {
 			}
 			t := w.single(r.Word)
 			if t.proc {
+				a.outProc = true
 				continue
 			}
 			app := r.Op == syntax.AppOut || r.Op == syntax.AppAll || r.Op == syntax.AppClob || r.Op == syntax.AppAllClob
@@ -541,6 +571,67 @@ func (w *walker) redirs(list []*syntax.Redirect, sc *simple, bare bool) {
 			w.outRedir(t, app, stdout, sc, bare)
 		}
 	}
+}
+
+// heredoc resolves a here-document body to the text the command reads.
+// With a quoted delimiter (<<'EOF', <<"EOF", <<\EOF) that is the body as
+// written. Otherwise parameters and command substitutions expand and a
+// backslash is removed only before "$", "`", "\" and a newline; every other
+// backslash belongs to the text. Reading the body like an unquoted word
+// would remove all of them: "\n" and "\'" in code handed to an interpreter
+// would become "n" and "'", and its string literals would no longer end
+// where the interpreter ends them.
+func (w *walker) heredoc(r *syntax.Redirect) arg {
+	literal := false
+	if r.Word != nil {
+		for _, p := range r.Word.Parts {
+			if lit, ok := p.(*syntax.Lit); !ok || strings.IndexByte(lit.Value, '\\') >= 0 {
+				literal = true
+			}
+		}
+	}
+	b := fieldBuilder{a: w.a, nosplit: true}
+	for _, p := range r.Hdoc.Parts {
+		lit, ok := p.(*syntax.Lit)
+		if !ok {
+			w.parts(&b, []syntax.WordPart{p}, true)
+			continue
+		}
+		if !w.a.tick() {
+			break
+		}
+		v := lit.Value
+		if !literal {
+			v = unescapeHeredoc(v)
+		}
+		b.text(v, false)
+	}
+	return b.cur
+}
+
+// unescapeHeredoc removes the escapes that are live in a here-document
+// with an unquoted delimiter.
+func unescapeHeredoc(s string) string {
+	if strings.IndexByte(s, '\\') < 0 {
+		return s
+	}
+	var sb strings.Builder
+	sb.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && i+1 < len(s) {
+			switch n := s[i+1]; n {
+			case '$', '`', '\\':
+				sb.WriteByte(n)
+				i++
+				continue
+			case '\n':
+				i++
+				continue
+			}
+		}
+		sb.WriteByte(s[i])
+	}
+	return sb.String()
 }
 
 func (w *walker) outRedir(t arg, app, stdout bool, sc *simple, bare bool) {
@@ -554,11 +645,12 @@ func (w *walker) outRedir(t arg, app, stdout bool, sc *simple, bare bool) {
 	if app {
 		mode = mAppend
 	}
+	used := len(a.uses)
 	a.use(t.s, mode)
+	if bare && !app && !pseudoPath(t.s) {
+		a.emptiedBy(used)
+	}
 	if h, ok := devTCPHost(t.s); ok && !isLoopback(cleanHost(h)) {
 		a.exfil("netcat_out")
-	}
-	if bare && !app && !pseudoPath(t.s) {
-		a.destructive("truncate_file")
 	}
 }

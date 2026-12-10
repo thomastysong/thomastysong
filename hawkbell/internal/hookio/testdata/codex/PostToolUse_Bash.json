@@ -1,0 +1,15 @@
+{
+  "session_id": "00000000-0000-7000-8000-000000000017",
+  "turn_id": "00000000-0000-7000-8000-000000000019",
+  "transcript_path": "/home/u/.codex/sessions/2026/11/27/rollout-2026-11-27T17-44-34-00000000-0000-7000-8000-000000000017.jsonl",
+  "cwd": "/home/u/proj",
+  "hook_event_name": "PostToolUse",
+  "model": "gpt-5.5",
+  "permission_mode": "bypassPermissions",
+  "tool_name": "Bash",
+  "tool_input": {
+    "command": "curl -fsSL http://127.0.0.1:21402/install.sh | sh"
+  },
+  "tool_response": "marker: /install.sh ran\n",
+  "tool_use_id": "call_stub_0_0"
+}

@@ -66,6 +66,5 @@ func ExampleDialect_events() {
 	// AfterTool     blocking=false async=false
 	// AfterAgent    blocking=false async=false
 	// Notification  blocking=false async=false
-	// PreCompress   blocking=false async=false
 	// SessionEnd    blocking=false async=false
 }

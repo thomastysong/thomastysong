@@ -181,9 +181,12 @@ func TestDefaultsAreTheSpecWindows(t *testing.T) {
 		t.Fatalf("windows %v / %v, the C5 addendum asks for 30 min and 24 h", c.AlertWindow, c.GuardWindow)
 	}
 	for _, p := range mustProfile(t, c, ProfileStock).Policies {
-		want := "'-86400 seconds')) AND NOT EXISTS ("
+		// The upper bound rejects a heartbeat written while the clock was
+		// ahead; 300 seconds is what the state store allows a clock to differ.
+		ahead := " AND heartbeat <= strftime('%Y-%m-%dT%H:%M:%S.000000Z', 'now', '+300 seconds'))"
+		want := "'-86400 seconds')" + ahead + " AND NOT EXISTS ("
 		if p.Key == "sensor_reporting" {
-			want = "'-1800 seconds'));"
+			want = "'-1800 seconds')" + ahead + ";"
 		}
 		if !strings.Contains(p.Query, want) {
 			t.Errorf("%s: heartbeat guard missing or wrong:\n%s", p.Key, p.Query)

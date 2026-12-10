@@ -20,8 +20,11 @@ const (
 	// maxDocument bounds a file read as one JSON document.
 	maxDocument = 64 << 20
 	// maxArchive bounds the decompressed size of one archive, so a small
-	// hostile .zst cannot expand without limit.
-	maxArchive = 2 << 30
+	// hostile .zst cannot expand without limit. A Tailer reads an archive
+	// within its byte budget per poll, so the bound is on how many polls
+	// one archive can take up, not on the work of a single poll; rollouts
+	// of real sessions stay far below it.
+	maxArchive = 512 << 20
 	// zstdWindow bounds decoder memory; real rollouts use small windows.
 	zstdWindow = 128 << 20
 )
@@ -172,71 +175,136 @@ func lastByte(f *os.File, offset int64) (byte, bool) {
 
 var errTooLarge = errors.New("file exceeds the size bound for its format")
 
-// readZstdLines decompresses a whole archive and feeds its complete lines to
-// fn, with the same line rules as readLines.
-func readZstdLines(f *os.File, maxLine int, stop func() bool, fn func(line []byte)) (oversize uint64, err error) {
-	dec, err := zstd.NewReader(f,
+// newZstdReader returns a streaming decoder with bounded memory.
+func newZstdReader(f *os.File) (*zstd.Decoder, error) {
+	return zstd.NewReader(f,
 		zstd.WithDecoderConcurrency(1),
 		zstd.WithDecoderMaxWindow(zstdWindow),
 		zstd.WithDecoderLowmem(true))
+}
+
+// readZstdLines decompresses a whole archive and feeds its complete lines to
+// fn, with the same line rules as readLines.
+func readZstdLines(f *os.File, maxLine int, stop func() bool, fn func(line []byte)) (oversize uint64, err error) {
+	dec, err := newZstdReader(f)
 	if err != nil {
 		return 0, err
 	}
 	defer dec.Close()
-	return scanLines(io.LimitReader(dec, maxArchive+1), maxArchive, maxLine, stop, fn)
+	sc := newLineScanner(dec, maxLine)
+	err = sc.scan(nil, maxArchive, stop, fn)
+	return sc.oversize, err
 }
 
-// scanLines splits a stream into LF-terminated lines, skipping oversize ones
-// without buffering them and ignoring an unterminated tail.
-func scanLines(r io.Reader, limit int64, maxLine int, stop func() bool, fn func(line []byte)) (oversize uint64, err error) {
-	br := bufio.NewReaderSize(r, readChunk)
-	var line []byte
-	var total int64
-	dropping := false
+// lineScanner splits a stream into LF-terminated lines, skipping oversize
+// ones without buffering them and ignoring an unterminated tail. It keeps
+// its place between calls of scan, so a caller can stop reading when its
+// budget is spent and go on later.
+type lineScanner struct {
+	br       *bufio.Reader
+	maxLine  int
+	line     []byte // the part of the current line read so far
+	dropping bool   // inside an oversize line
+	skip     int64  // bytes still to discard before the first line
+	read     int64  // bytes taken from the stream
+	done     int64  // read, as of the end of the last complete line
+	oversize uint64
+}
+
+func newLineScanner(r io.Reader, maxLine int) *lineScanner {
+	return &lineScanner{br: bufio.NewReaderSize(r, readChunk), maxLine: maxLine}
+}
+
+// scan feeds lines to fn until the stream ends (nil). It returns early with
+// errStopped when stop says so, with errPaused when *budget is spent (every
+// byte taken from the stream is charged to it; nil means no budget), and
+// with errTooLarge once the stream has yielded more than limit bytes. After
+// errStopped and errPaused the next call continues where this one left off.
+func (s *lineScanner) scan(budget *int64, limit int64, stop func() bool, fn func(line []byte)) error {
+	charge := func(n int) error {
+		s.read += int64(n)
+		if budget != nil {
+			*budget -= int64(n)
+		}
+		if s.read > limit {
+			return errTooLarge
+		}
+		return nil
+	}
 	for {
 		if stop() {
-			return oversize, errStopped
+			return errStopped
 		}
-		frag, rerr := br.ReadSlice('\n')
-		total += int64(len(frag))
-		if total > limit {
-			return oversize, errTooLarge
+		if budget != nil && *budget <= 0 {
+			return errPaused
+		}
+		if s.skip > 0 {
+			// Lines already handed on by an earlier reader of this
+			// stream: passed over, at the same price as reading them.
+			n := s.skip
+			if n > readChunk {
+				n = readChunk
+			}
+			d, derr := s.br.Discard(int(n))
+			s.skip -= int64(d)
+			err := charge(d)
+			s.done = s.read
+			if err != nil {
+				return err
+			}
+			if derr != nil {
+				if derr == io.EOF {
+					return nil
+				}
+				return derr
+			}
+			continue
+		}
+		frag, rerr := s.br.ReadSlice('\n')
+		if err := charge(len(frag)); err != nil {
+			return err
 		}
 		complete := rerr == nil
 		switch {
-		case dropping:
+		case s.dropping:
 			if complete {
-				dropping = false
-				oversize++
+				s.dropping = false
+				s.oversize++
 			}
-		case len(line)+len(frag) > maxLine+1:
-			line = line[:0]
+		case len(s.line)+len(frag) > s.maxLine+1:
+			s.line = s.line[:0]
 			if complete {
-				oversize++
+				s.oversize++
 			} else {
-				dropping = true
+				s.dropping = true
 			}
 		case complete:
-			if len(line) == 0 {
+			if len(s.line) == 0 {
 				fn(frag[:len(frag)-1])
 			} else {
-				line = append(line, frag...)
-				fn(line[:len(line)-1])
-				line = line[:0]
+				s.line = append(s.line, frag...)
+				fn(s.line[:len(s.line)-1])
+				s.line = s.line[:0]
 			}
 		default:
-			line = append(line, frag...)
+			s.line = append(s.line, frag...)
+		}
+		if complete {
+			s.done = s.read
 		}
 		if rerr != nil && rerr != bufio.ErrBufferFull {
 			if rerr == io.EOF {
-				return oversize, nil
+				return nil
 			}
-			return oversize, rerr
+			return rerr
 		}
 	}
 }
 
-var errStopped = errors.New("stopped")
+var (
+	errStopped = errors.New("stopped")
+	errPaused  = errors.New("byte budget spent")
+)
 
 // readDocument returns the whole file when it fits the document bound.
 func readDocument(f *os.File, size int64) ([]byte, error) {

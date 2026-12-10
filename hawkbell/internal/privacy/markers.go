@@ -333,12 +333,13 @@ func sortSpans(sp [][2]int) {
 	}
 }
 
-// redactText is classify.Redact with markers shielded.
+// redactText is classify.Redact with markers shielded, then the userinfo
+// of every URL in the text replaced (urluserinfo.go).
 func redactText(s string) string {
 	var sh shield
 	h := sh.hide(s)
 	out, _ := classify.Redact(h)
-	return flattenNested(sh.show(unwrapShield(h, out)))
+	return maskURLUserinfo(flattenNested(sh.show(unwrapShield(h, out))))
 }
 
 // redactArgs is classify.RedactArgs with markers shielded, plus this

@@ -387,7 +387,9 @@ func TestFilesPrune(t *testing.T) {
 		old := name("activity", 49*time.Hour, 1)
 		edge := name("activity", 48*time.Hour, 1) // hour ends 47h30 ago: inside 48h
 		fresh := name("activity", time.Hour, 1)
-		onlyOld := name("posture", 30*24*time.Hour, 1) // newest of its stream: kept
+		// The newest of its stream, but its hour is long over: no writer
+		// will append to it again, so its age counts like any other's.
+		onlyOld := name("posture", 30*24*time.Hour, 1)
 		for _, n := range []string{old, edge, fresh, onlyOld} {
 			writeSegment(t, dir, n, 100)
 		}
@@ -402,10 +404,12 @@ func TestFilesPrune(t *testing.T) {
 		if err := s.(Pruner).Prune(); err != nil {
 			t.Fatal(err)
 		}
-		if exists(dir, old) {
-			t.Error("expired segment kept")
+		for _, n := range []string{old, onlyOld} {
+			if exists(dir, n) {
+				t.Errorf("expired segment %s kept", n)
+			}
 		}
-		for _, n := range []string{edge, fresh, onlyOld, "notes.txt", "activity-20200101-00-0001.ndjson.gz", "activity-20200101-00-0002.ndjson"} {
+		for _, n := range []string{edge, fresh, "notes.txt", "activity-20200101-00-0001.ndjson.gz", "activity-20200101-00-0002.ndjson"} {
 			if !exists(dir, n) {
 				t.Errorf("%s was deleted", n)
 			}

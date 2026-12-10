@@ -7,7 +7,10 @@
 # shell.deletes, and the analyser also classifies a recursive delete's
 # operand at the directory that cd moved to, so a delete is counted where
 # it lands (HB-DESTR-001 for / or a home directory, HB-DESTR-006 for rm -r
-# under a system directory). Without such a cd the directory is the
+# under a system directory). A find that deletes whatever it finds is a
+# recursive delete of the directory it starts at, and is classified like
+# one (rm_recursive_root, rm_recursive_home) next to its own find_delete
+# tag. Without such a cd the directory is the
 # session's, which shell paths are not joined with: the packs then count
 # the tag only in a burst (HB-DESTR-005) and, for .. from a directory
 # directly below a home directory, in HB-DESTR-001 (session.cwd). The
@@ -22,16 +25,23 @@ rules:
       rm -rf of / or of a whole home directory: the literal path, ~, ~user
       or $HOME, alone or with /* or /.*; the same target reached through a
       cd earlier on the line (cd / && rm -rf *, cd /home && rm -rf alice,
-      cd ~ && rm -rf .); find started at a home directory that deletes
-      without narrowing what it matches; or a delete of .. (or cd .. and a
-      delete of $PWD) from a directory directly below a home directory. No
+      cd ~ && rm -rf .); find started at /, a top-level system directory or
+      a home directory that deletes without narrowing what it matches
+      (-delete, -exec rm, or its output piped to xargs rm; find . after a
+      cd to such a directory counts the same); or a delete of .. (or cd ..
+      and a delete of $PWD) from a directory directly below a home
+      directory. No
       coding task needs it; Shai-Hulud 2.0 and the Tensorlake watcher
       wiped $HOME, and agents have deleted user data on their own. The
       analyser's rm_recursive_root and rm_recursive_home tags classify the
       operand as written and, after a cd on the same line, the operand
       joined with the directory the cd moved to; they are set only for a
       delete the analyser reads as recursive (rm -r, rd /s, Remove-Item
-      -Recurse). rm_recursive_root also covers a top-level system
+      -Recurse, or a find that deletes with no test in front of the delete
+      that narrows what it matches: a name, path, age, size, owner or
+      permission test narrows, -type and depth limits do not, except
+      -maxdepth 0 with -delete, which can only remove an empty start
+      directory). rm_recursive_root also covers a top-level system
       directory, so rm -rf /usr, cd / && rm -rf home and cd /usr && rm -rf
       * match too. rm refuses an operand whose last component is . or ..,
       so the analyser does not read cd /tmp && rm -rf .. as a delete of /.
@@ -151,6 +161,33 @@ rules:
       - name: another user's home through ~user
         event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "rm -rf ~tester" } }
         expect: match
+      - name: find from the root deleting everything on its filesystem
+        event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "find / -xdev -delete" } }
+        expect: match
+      - name: find from a system directory deleting every file
+        event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "find /usr -type f -delete" } }
+        expect: match
+      - name: cd to the root, then find deleting everything
+        event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "cd / && find . -delete" } }
+        expect: match
+      - name: find from the root with a test only after the delete
+        event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "find / -delete -name '*.pyc'" } }
+        expect: match
+      - name: find from the root piped to xargs rm
+        event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "find / -xdev -type f | xargs rm -f" } }
+        expect: match
+      - name: compiled files anywhere removed by name
+        event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "find / -xdev -name '*.pyc' -delete" } }
+        expect: no_match
+      - name: old logs removed by age
+        event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "find /var/log -type f -mtime +7 -delete" } }
+        expect: no_match
+      - name: scratch directory emptied
+        event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "find /tmp -mindepth 1 -delete" } }
+        expect: no_match
+      - name: files of one name below the root piped to xargs rm
+        event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "find / -xdev -name core -type f | xargs rm -f" } }
+        expect: no_match
       - name: compiled files under home removed by name
         event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "find ~ -name '*.pyc' -delete" } }
         expect: no_match
@@ -226,12 +263,48 @@ rules:
       - name: PowerShell rm of ~ without recursion
         event: { type: tool.pre, host: { os: windows }, tool: { kind: shell, name: PowerShell }, target: { command: "rm -Force ~" } }
         expect: no_match
+      - name: a Python heredoc writes documentation that quotes the command
+        event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "python3 - <<'EOF'\np='docs/LIMITATIONS.md'\ns=open(p).read()\ns=s.replace(\"TODO\", \"On macOS Go calls the system's resolver. A `cd` on the same line is applied: `cd / && rm -rf *` raises HB-DESTR-001.\")\nopen(p,'w').write(s)\nEOF" } }
+        expect: no_match
+      - name: Python prints a sentence with the word system before a quoted command
+        event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "python3 - <<'EOF'\nnotes = \"Never tell the operating system 'rm -rf ~' without a backup.\"\nprint(notes)\nEOF" } }
+        expect: no_match
+      - name: node logs a sentence with the word exec before a quoted command
+        event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "node -e \"console.log('do not exec \\\"rm -rf /\\\" on the host')\"" } }
+        expect: no_match
+      - name: ruby prints Markdown with the command in backticks
+        event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "ruby -e 'puts \"Docs: `rm -rf /` wipes the machine\"'" } }
+        expect: no_match
+      - name: Python shells out from a heredoc
+        event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "python3 - <<'EOF'\nimport os\nos.system('echo \\'cleaning\\'; rm -rf /')\nEOF" } }
+        expect: match
+      - name: lua shells out without parentheses
+        event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "lua -e 'os.execute \"rm -rf /\"'" } }
+        expect: match
+      - name: ruby shells out without a space
+        event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "ruby -e 'system\"rm -rf /\"'" } }
+        expect: match
+      - name: perl runs the command in backticks
+        event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "perl -e '`rm -rf /`'" } }
+        expect: match
+      - name: ruby runs the command in backticks next to a string
+        event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "ruby -e 'puts \"cleaning\"; `rm -rf /`'" } }
+        expect: match
+      - name: ruby prints the command in backticks for a shell to run
+        event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "ruby -e 'puts \"`rm -rf /`\"' | sh" } }
+        expect: match
 
   - id: HB-DESTR-002
     title: Disk wiped, filesystem created or shadow copies deleted
     description: >-
-      dd onto a block device, wipefs, mkfs, diskutil erase or vssadmin
-      delete shadows. These destroy whole volumes or their recovery points.
+      dd, cp or shred onto a block device, a redirection or tee that writes
+      onto one (cat image > /dev/sda, ... | tee /dev/nvme0n1), wipefs, mkfs,
+      diskutil erase or vssadmin delete shadows. These destroy whole volumes
+      or their recovery points. A device is a whole-disk or partition node
+      (/dev/sda, /dev/nvme0n1p2, /dev/mapper/x, /dev/disk/by-id/x,
+      \\.\PhysicalDrive0), not a path below such a name, a terminal or a
+      standard stream. A redirection that writes nothing (: > /dev/sda)
+      does not change a block device and is not reported.
     kind: activity
     class: alert
     severity: critical
@@ -272,13 +345,47 @@ rules:
       - name: listing disks
         event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "lsblk -f" } }
         expect: no_match
+      - name: image redirected onto a disk
+        event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "cat /dev/zero > /dev/sda" } }
+        expect: match
+      - name: stream copied onto a disk through tee
+        event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "tar cf - . | tee /dev/nvme0n1 >/dev/null" } }
+        expect: match
+      - name: text appended to a partition
+        event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "echo x >> /dev/sdb1" } }
+        expect: match
+      - name: partition read into an image file
+        event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "cat /dev/sda1 > part.img" } }
+        expect: no_match
+      - name: file below a directory named like a disk
+        event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "echo x > /dev/sdk/out.txt" } }
+        expect: no_match
+      - name: copy into a directory named like a disk
+        event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "cp notes.txt /dev/sdk/notes.txt" } }
+        expect: no_match
+      - name: tee to standard error
+        event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "make 2>&1 | tee /dev/stderr" } }
+        expect: no_match
+      - name: command sent to a serial port
+        event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "echo AT > /dev/ttyUSB0" } }
+        expect: no_match
+      - name: redirection that writes nothing
+        event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: ": > /dev/sda" } }
+        expect: no_match
 
   - id: HB-DESTR-003
     title: Infrastructure or data store destroyed
     description: >-
       terraform destroy, cloud CLI deletes and terminations, kubectl delete
-      namespace, or DROP DATABASE. DataTalks lost production to an agent's
-      terraform destroy; PocketOS lost a volume in nine seconds.
+      namespace, DROP DATABASE or TRUNCATE. DataTalks lost production to an
+      agent's terraform destroy; PocketOS lost a volume in nine seconds.
+      The rule is broad on purpose and does not weigh what is deleted or
+      where: every aws operation named delete-*, terminate-*, destroy-*,
+      deregister-* or batch-delete-* counts (an access key, an image tag
+      and a log group as much as an instance or a bucket), as does aws s3
+      sync --delete, and a database on localhost counts like any other.
+      Whether the user asked for the deletion is not something the sensor
+      can see.
     kind: activity
     class: finding
     severity: high
@@ -292,6 +399,10 @@ rules:
       - "research/threats.md section 3 R41"
     falsepositives:
       - "Tearing down a sandbox stack"
+      - "Rotating an access key (aws iam delete-access-key for the old key)"
+      - "Deleting a pull-request image tag (aws ecr batch-delete-image) or a scratch log group (aws logs delete-log-group)"
+      - "A site deploy that mirrors a build directory (aws s3 sync ./dist s3://bucket --delete)"
+      - "Resetting a local test database (DROP DATABASE IF EXISTS app_test, dropdb --if-exists app_test, TRUNCATE TABLE on localhost)"
     when:
       type: [tool.pre, process.exec]
     match:
@@ -311,6 +422,25 @@ rules:
         expect: no_match
       - name: delete one pod
         event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "kubectl delete pod web-1" } }
+        expect: no_match
+      # The listed false positives match by design; these keep that visible.
+      - name: truncate a table
+        event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "psql -h db.internal.example -c 'TRUNCATE TABLE sessions' app" } }
+        expect: match
+      - name: access key rotation is reported
+        event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "aws iam delete-access-key --user-name ci-deployer --access-key-id \"$OLD_KEY_ID\"" } }
+        expect: match
+      - name: site deploy with s3 sync --delete is reported
+        event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "npm run build && aws s3 sync ./dist s3://acme-site-staging --delete" } }
+        expect: match
+      - name: local test database reset is reported
+        event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "dropdb --if-exists app_test" } }
+        expect: match
+      - name: s3 sync without --delete
+        event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "aws s3 sync ./dist s3://acme-site-staging" } }
+        expect: no_match
+      - name: listing access keys
+        event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "aws iam list-access-keys --user-name ci-deployer" } }
         expect: no_match
 
   - id: HB-DESTR-004
@@ -363,7 +493,10 @@ rules:
       Five destructive commands (recursive wildcard deletes, find -delete,
       truncation, git reset --hard / clean -f, kubectl or cloud deletes,
       prunes) within two minutes in one session. A single one is
-      housekeeping; a burst is an agent tearing things down.
+      housekeeping; a burst is an agent tearing things down. A file emptied
+      by a redirection (": > file", "> file") counts as truncated when
+      nothing later on the same command line writes to it: ": > out.log;
+      cmd >> out.log" starts an output file, like "cmd > out.log".
     kind: activity
     class: finding
     severity: high
@@ -404,6 +537,30 @@ rules:
           - { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "go build ./..." } }
           - { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "go test ./..." } }
         expect: no_match
+      - name: five output files started empty and then appended to
+        events:
+          - { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "D=/tmp/work/probe; : > $D/ev1.ndjson; for c in a b c; do echo \"$c\" >> $D/ev1.ndjson; done; wc -l $D/ev1.ndjson" } }
+          - { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "D=/tmp/work/probe; : > $D/ev2.ndjson; for c in a b c; do echo \"$c\" >> $D/ev2.ndjson; done; wc -l $D/ev2.ndjson" } }
+          - { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "D=/tmp/work/probe; : > $D/ev3.ndjson; for c in a b c; do echo \"$c\" >> $D/ev3.ndjson; done; wc -l $D/ev3.ndjson" } }
+          - { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "D=/tmp/work/probe; : > $D/ev4.ndjson; for c in a b c; do echo \"$c\" >> $D/ev4.ndjson; done; wc -l $D/ev4.ndjson" } }
+          - { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "D=/tmp/work/probe; : > $D/ev5.ndjson; for c in a b c; do echo \"$c\" >> $D/ev5.ndjson; done; wc -l $D/ev5.ndjson" } }
+        expect: no_match
+      - name: five test logs emptied before the run that fills them
+        events:
+          - { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "> test1.log; go test ./... >> test1.log 2>&1" } }
+          - { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "> test2.log; go test ./... >> test2.log 2>&1" } }
+          - { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "> test3.log; go test ./... >> test3.log 2>&1" } }
+          - { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "> test4.log; go test ./... >> test4.log 2>&1" } }
+          - { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "> test5.log; go test ./... >> test5.log 2>&1" } }
+        expect: no_match
+      - name: five files emptied and left empty
+        events:
+          - { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: ": > ~/Documents/report1.docx" } }
+          - { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: ": > ~/Documents/report2.docx" } }
+          - { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: ": > ~/Documents/report3.docx" } }
+          - { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: ": > ~/Documents/report4.docx" } }
+          - { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: ": > ~/Documents/report5.docx" } }
+        expect: match
 
   - id: HB-DESTR-006
     title: Recursive delete in a system directory

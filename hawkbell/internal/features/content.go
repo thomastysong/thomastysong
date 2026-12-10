@@ -372,8 +372,10 @@ const maxAutorunParse = 256 << 10
 // Autorun returns what content, destined for the agent control file name,
 // would make an agent or IDE run or allow: hook commands, always-applied
 // rules, folder-open tasks, MCP server entries, permission escalation,
-// model endpoint overrides, and hook or sandbox switches. Discovery uses the
-// same function on files at rest.
+// model endpoint overrides, and hook or sandbox switches (a hook switch is
+// also a "disabled" setting that names hawkbell's own hook, which is how
+// Gemini CLI turns off single hooks). Discovery uses the same function on
+// files at rest.
 //
 // MCP server entries are found by decoding the content (JSON, JSONC, TOML
 // or YAML) with internal/mcpconf, which knows the per-agent declaration
@@ -402,6 +404,9 @@ func Autorun(name, content string) []string {
 			}
 		} else {
 			hit = p.re.MatchString(scan)
+			if !hit && p.kind == "hooks_disabled" {
+				hit = hooksDisabledByName(scan)
+			}
 		}
 		if hit {
 			out = append(out, p.kind)

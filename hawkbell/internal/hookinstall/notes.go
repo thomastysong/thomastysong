@@ -116,7 +116,7 @@ func installNotes(t target, o Options, rel related, n *notes) {
 			n.add("Codex loads hooks.json beside the system config.toml as a managed layer, without asking the user to trust it")
 		default:
 			// codex-rs/hooks/src/engine/discovery.rs: hook_trust_status.
-			n.add("Codex runs user hooks only after the user trusts them in /hooks (or with --dangerously-bypass-hook-trust)")
+			n.add("Codex runs user hooks only after the user trusts them in /hooks (or with --dangerously-bypass-hook-trust, which skips that review for every hooks file, a repository's included; the hawkbell daemon reports such a run as HB-COV-004)")
 			if rel.managedOnly != "" {
 				n.add("allow_managed_hooks_only in " + rel.managedOnly + " makes Codex ignore user hooks; install in the managed scope")
 			}
@@ -128,15 +128,33 @@ func installNotes(t target, o Options, rel related, n *notes) {
 			n.add("Copilot CLI loads policy files only while they are root-owned and not group- or world-writable")
 		}
 	case "gemini":
+		if rel.disabledBy != "" {
+			n.add("installed but switched off: hooksConfig.disabled in " + rel.disabledBy + " lists " + sensorName + ", so Gemini CLI does not run the hook until the entry is removed there")
+		}
 		if managed {
-			n.add("GEMINI_CLI_SYSTEM_SETTINGS_PATH can point Gemini CLI at another system file, and hooksConfig.enabled=false turns hooks off: this tier is advisory")
+			n.add("install sets hooksConfig.enabled to true in this file where it is not set, so a user or project settings file that sets it to false no longer turns the hooks off; a hook listed in hooksConfig.disabled of any settings file still does not run (the lists merge and no file can take an entry back)")
+			n.add(geminiTrustNote)
+			n.add("GEMINI_CLI_SYSTEM_SETTINGS_PATH can point Gemini CLI at another system file: this tier is advisory")
 		} else {
-			n.add("hooksConfig.enabled=false turns hooks off")
+			n.add("hooksConfig.enabled=false in the system, user or project settings turns hooks off, and a hook listed in hooksConfig.disabled of any of them does not run")
+			n.add(geminiTrustNote)
 		}
 	case "cursor":
 		n.add("UNVERIFIED: the hooks.json fields timeout and failClosed could not be checked against Cursor documentation")
 	}
 }
+
+// geminiTrustNote: Gemini CLI registers the hooks of every settings file,
+// system and user included, as project hooks and drops them all when the
+// folder is not trusted; only hooks that an installed extension brings are
+// registered outside that check. Folder trust is on by default
+// (security.folderTrust.enabled) and the user's answers are kept in
+// trustedFolders.json. A session in an untrusted folder still runs tools
+// once the user approves them, with no hook called.
+// VERIFIED against @google/gemini-cli 0.71.1 (hookRegistry
+// processHooksFromConfig, read 2026-11-28) and by running it with a folder
+// marked DO_NOT_TRUST: no hook process is started.
+const geminiTrustNote = "Gemini CLI runs no settings hook, this one included, in a folder the user marked untrusted (trustedFolders.json): such a session reaches hawkbell through its transcript only, and guard mode cannot answer for it"
 
 // permNotes tells the operator about files beside a managed hook file that
 // a non-admin could change. Install takes them back, but their content was

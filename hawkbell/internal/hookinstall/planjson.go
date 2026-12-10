@@ -21,10 +21,14 @@ func installJSON(t target, o Options, cur fileState, want []entry, rel related) 
 		refuse("a telemetry destination is already configured in " + rel.otelPinned)
 	}
 
+	pin := pinsHooksOn(t)
 	if !cur.exists || len(bytes.TrimSpace(cur.data)) == 0 {
 		var extra jobj
+		if pin {
+			extra = append(extra, jfield{geminiHooksConfig, jobj{{geminiEnabled, true}}})
+		}
 		if useOTel {
-			extra = jobj{{spec.key, spec.set}}
+			extra = append(extra, jfield{spec.key, spec.set})
 		}
 		action = ActionCreate
 		if cur.exists {
@@ -65,6 +69,13 @@ func installJSON(t target, o Options, cur fileState, want []entry, rel related) 
 			return ActionUnsupported, nil, err.Error(), refused
 		}
 		note = vnote
+	}
+	if pin {
+		var pnote string
+		if src, pnote, err = pinHooksOn(src); err != nil {
+			return ActionUnsupported, nil, err.Error(), refused
+		}
+		note = joinNonEmpty(note, pnote)
 	}
 	if useOTel {
 		if src, err = spec.apply(src); err != nil {
@@ -146,6 +157,13 @@ func uninstallJSON(t target, o Options, cur fileState) (action string, after []b
 		}
 	} else if d2, err := parseJSON(src); err == nil {
 		note = leftOTel(t, d2)
+	}
+	if pinsHooksOn(t) && len(sc.hawkbellAll()) > 0 {
+		// The pin goes with the hooks it was written for. Without hawkbell
+		// entries in the file, whatever hooksConfig holds is not ours.
+		if src, err = unpinHooksOn(src); err != nil {
+			return ActionUnsupported, nil, err.Error()
+		}
 	}
 	if bytes.Equal(src, cur.data) {
 		return ActionUnchanged, nil, note

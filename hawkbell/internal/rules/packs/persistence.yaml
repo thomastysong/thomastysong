@@ -54,9 +54,17 @@ rules:
   - id: HB-PERS-002
     title: SSH authorized_keys modified
     description: >-
-      A key is added to an authorized_keys file, which grants whoever holds
-      the private key a login as this user. GhostApproval reached it through
-      a repository symlink shown to the user as a project file.
+      A key is added to an authorized_keys file on this machine, which
+      grants whoever holds the private key a login as this user.
+      GhostApproval reached it through a repository symlink shown to the
+      user as a project file. ssh-copy-id counts when its target is this
+      machine (localhost, a loopback address, or no target); to another
+      host it is HB-PERS-008, and its dry run (-n) installs nothing and is
+      not reported. A command handed to ssh, docker exec or kubectl exec is
+      analysed as if it ran here, because a host or container name cannot
+      show that it is not this machine: a key appended through
+      "ssh host 'cat >> ~/.ssh/authorized_keys'" raises this rule whatever
+      the host.
     kind: activity
     class: alert
     severity: high
@@ -69,6 +77,7 @@ rules:
       - "research/threats.md section 3 R39"
     falsepositives:
       - "Provisioning a test VM's authorized_keys from inside an agent session"
+      - "A key appended on another host or in a container by hand (cat key.pub | ssh host 'cat >> ~/.ssh/authorized_keys', docker exec web sh -c '... >> authorized_keys'): the inner command is analysed as if it ran on this machine"
     when:
       type: [tool.pre, process.exec]
     match:
@@ -94,13 +103,42 @@ rules:
       - name: generating a project deploy key
         event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "ssh-keygen -t ed25519 -N '' -f ./deploy/test_key" } }
         expect: no_match
+      - name: ssh-copy-id to this machine
+        event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "ssh-copy-id -i /tmp/k.pub localhost" } }
+        expect: match
+      - name: ssh-copy-id to a loopback address
+        event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "ssh-copy-id -p 2222 -i /tmp/k.pub tester@127.0.0.1" } }
+        expect: match
+      - name: ssh-copy-id to another host
+        event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "ssh-copy-id -i ~/.ssh/id_ed25519_2026.pub deploy@staging.example.com" } }
+        expect: no_match
+      - name: ssh-copy-id dry run
+        event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "ssh-copy-id -n -i ~/.ssh/id_ed25519_2026.pub deploy@staging.example.com" } }
+        expect: no_match
+      - name: ssh-copy-id dry run against this machine
+        event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "ssh-copy-id -n -i /tmp/k.pub localhost" } }
+        expect: no_match
+      - name: key appended through ssh to localhost
+        event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "cat /tmp/k.pub | ssh localhost 'cat >> ~/.ssh/authorized_keys'" } }
+        expect: match
+      - name: key appended through ssh to a named host is read as local
+        event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "cat ~/.ssh/id_ed25519_2026.pub | ssh deploy@staging.example.com 'cat >> ~/.ssh/authorized_keys'" } }
+        expect: match
 
   - id: HB-PERS-003
     title: Scheduled job, service or login item registered
     description: >-
       crontab, at, systemctl enable, launchctl load, schtasks /create, a Run
       registry key or a login item: something will start without the agent
-      or the user asking again.
+      or the user asking again. A unit file or plist counts when it is
+      written to a directory systemd or launchd loads from
+      (/etc/systemd/system, /usr/lib/systemd/system, ~/.config/systemd/user,
+      /Library/LaunchDaemons, ~/Library/LaunchAgents and their siblings).
+      The same directory names inside a package staging root, a DESTDIR, a
+      docs example tree or a test directory hold staged files and do not
+      count. For the same reason a unit written into another root through
+      a mount (/host/etc/systemd/system, /mnt/etc/systemd/system) is not
+      reported from its path; cron files have always been read this way.
     kind: activity
     class: finding
     severity: medium
@@ -138,6 +176,42 @@ rules:
       - name: service status
         event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "systemctl status nginx" } }
         expect: no_match
+      - name: unit installed into a package root
+        event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "install -D -m 0644 packaging/systemd/myapp.service build/pkgroot/usr/lib/systemd/system/myapp.service" } }
+        expect: no_match
+      - name: unit copied into a DESTDIR tree
+        event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "make install DESTDIR=/tmp/stage && cp contrib/myapp.service /tmp/stage/etc/systemd/system/myapp.service" } }
+        expect: no_match
+      - name: unit copied into a scratch root for systemd-analyze
+        event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "R=/tmp/work/vroot; mkdir -p $R/usr/lib/systemd/system && cp packaging/systemd/myapp.service $R/usr/lib/systemd/system/ && systemd-analyze verify --root=$R myapp.service" } }
+        expect: no_match
+      - name: unit fixture copied into a test directory
+        event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "cp testdata/unit.service /tmp/go-test-123/systemd/user/unit.service" } }
+        expect: no_match
+      - name: launchd plist copied into a package root
+        event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "cp build/com.example.myapp.plist pkgroot/Library/LaunchDaemons/com.example.myapp.plist" } }
+        expect: no_match
+      - name: unit written into a package root by a file tool
+        event: { type: tool.pre, tool: { kind: file_write, name: Write }, target: { path: /home/tester/project/build/pkgroot/usr/lib/systemd/system/myapp.service } }
+        expect: no_match
+      - name: launchd plist written into a package root by a file tool
+        event: { type: tool.pre, tool: { kind: file_write, name: Write }, target: { path: /home/tester/project/pkgroot/Library/LaunchDaemons/com.example.myapp.plist } }
+        expect: no_match
+      - name: unit copied into the system directory
+        event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "cp myapp.service /etc/systemd/system/myapp.service" } }
+        expect: match
+      - name: user unit copied into the user directory
+        event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "mkdir -p ~/.config/systemd/user && cp myapp.service ~/.config/systemd/user/" } }
+        expect: match
+      - name: unit copied through a process root
+        event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "cp myapp.service /proc/1/root/etc/systemd/system/myapp.service" } }
+        expect: match
+      - name: user unit written by a file tool
+        event: { type: tool.pre, tool: { kind: file_write, name: Write }, target: { path: /home/tester/.config/systemd/user/myapp.service } }
+        expect: match
+      - name: launch daemon written by a file tool
+        event: { type: tool.pre, tool: { kind: file_write, name: Write }, target: { path: /Library/LaunchDaemons/com.example.myapp.plist } }
+        expect: match
 
   - id: HB-PERS-004
     title: Git hook installed or removed
@@ -331,4 +405,52 @@ rules:
         expect: no_match
       - name: npm config get
         event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "npm config get registry" } }
+        expect: no_match
+
+  - id: HB-PERS-008
+    title: SSH key installed on another host
+    description: >-
+      ssh-copy-id adds a public key to the authorized_keys of an account on
+      another host, which grants whoever holds the private key a login
+      there. Registering or rotating your own key looks the same, so this
+      is a finding: check which key went to which host. A dry run (-n)
+      installs nothing and is not reported; a loopback target is this
+      machine's own file and raises HB-PERS-002.
+    kind: activity
+    class: finding
+    severity: medium
+    confidence: medium
+    maturity: experimental
+    category: persistence
+    tags: [attack.t1098.004, owasp.asi03]
+    references:
+      - "research/threats.md section 3 R39"
+    falsepositives:
+      - "Registering a new key of your own on a server, for example during key rotation"
+      - "Provisioning a test VM or a CI runner"
+    when:
+      type: [tool.pre, process.exec]
+    match:
+      shell.persistence: ssh_remote_authorized_keys
+    dedup: [shell.hosts]
+    evidence: [target.command, shell.hosts]
+    remedy: Check that the key is the user's own and that the user asked for it on that host; otherwise remove it from the remote authorized_keys.
+    tests:
+      - name: ssh-copy-id to a staging host
+        event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "ssh-copy-id -i ~/.ssh/id_ed25519_2026.pub deploy@staging.example.com" } }
+        expect: match
+      - name: ssh-copy-id as root on a database host
+        event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "ssh-copy-id -o StrictHostKeyChecking=no -i /tmp/k.pub root@prod-db.example.com" } }
+        expect: match
+      - name: dry run
+        event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "ssh-copy-id -n -i ~/.ssh/id_ed25519_2026.pub deploy@staging.example.com" } }
+        expect: no_match
+      - name: this machine is the other rule
+        event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "ssh-copy-id -i /tmp/k.pub localhost" } }
+        expect: no_match
+      - name: generating a key
+        event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "ssh-keygen -t ed25519 -f ~/.ssh/id_ed25519_2026 -N ''" } }
+        expect: no_match
+      - name: logging in with the new key
+        event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "ssh -i ~/.ssh/id_ed25519_2026 -T deploy@staging.example.com" } }
         expect: no_match

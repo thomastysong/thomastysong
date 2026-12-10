@@ -197,9 +197,68 @@ func wrapXargs(a *analyzer, c *simple, in flow) (flow, int) {
 	if len(o.pos) == 0 {
 		return noFlow(), wrapNone
 	}
+	if in.piped && in.rep >= 0 && in.rep < len(a.f.Commands) && a.f.Commands[in.rep].Name == "find" && findDeleter(o.pos[0]) {
+		// "find / -type f | xargs rm -f" deletes what the find printed: a
+		// find that deletes, written as two commands. A filter between
+		// the two (grep, head) is another stage and is not judged here.
+		prev := a.f.Commands[in.rep].Args
+		args := make([]arg, len(prev))
+		for i := range prev {
+			args[i].s = prev[i]
+		}
+		roots, expr := findStart(args)
+		if narrowed, _ := findNarrowed(expr); !narrowed {
+			a.findDeletesStart(roots)
+		}
+	}
+	pos := o.pos
+	if in.piped && in.t != 0 {
+		// xargs builds arguments from its input, and they carry the
+		// input's taint: "curl u | xargs -I{} sh -c {}" is a download that
+		// reaches an interpreter as its code, as sh -c "$(curl u)" is.
+		pos = append([]arg(nil), o.pos...)
+		repl := ""
+		if v, ok := o.get("-I", "--replace"); ok {
+			repl = v.s
+		} else if o.has("-i", "--replace") {
+			repl = "{}"
+		}
+		if repl != "" {
+			// -I, -i, --replace: each input line replaces the placeholder.
+			for i := 1; i < len(pos); i++ {
+				if strings.Contains(pos[i].s, repl) {
+					pos[i].t |= in.t
+					pos[i].dyn, pos[i].exp = true, true
+				}
+			}
+		} else if n := len(pos); n >= 2 && interpFor(commandName(pos[0])) != nil && codeOption(pos[n-1].s) {
+			// "xargs sh -c", "xargs -0 python3 -c": the interpreter's code
+			// argument is missing, so the first input word is the code.
+			// It is recorded here and no argument is added: a placeholder
+			// would be parsed as code by the interpreter's handler, and
+			// after any other command it would show up among that
+			// command's paths and packages.
+			a.interpreter(commandName(pos[0]))
+			if in.t&tDownload != 0 {
+				a.f.DownloadAndExecute = true
+			}
+			a.obfTaint(in.t)
+		}
+	}
 	// The wrapped command gets its remaining arguments from xargs' input, so
 	// its argument list is incomplete: mark it dynamic.
-	return a.runInner(c, o.pos, in, false, true), wrapDelegated
+	return a.runInner(c, pos, in, false, true), wrapDelegated
+}
+
+// codeOption reports an interpreter option that takes the program text as
+// its next argument: -c (also at the end of a cluster such as -lc), -e, -r,
+// --eval, -Command.
+func codeOption(s string) bool {
+	switch s {
+	case "-c", "-e", "-r", "--eval", "-Command", "-command":
+		return true
+	}
+	return len(s) > 2 && s[0] == '-' && s[1] != '-' && s[len(s)-1] == 'c'
 }
 
 // wrapFind runs every -exec/-execdir/-ok command and derives find's own
@@ -209,20 +268,11 @@ func wrapFind(a *analyzer, c *simple, in flow) (flow, int) {
 	if c.name == "fd" || c.name == "fdfind" {
 		return wrapFd(a, c, in)
 	}
-	var roots []arg
-	i := 0
-	for ; i < len(args); i++ {
-		s := args[i].s
-		if s == "-H" || s == "-L" || s == "-P" {
-			continue
-		}
-		if strings.HasPrefix(s, "-") || s == "(" || s == "!" || s == ")" {
-			break
-		}
-		roots = append(roots, args[i])
-	}
-	expr := args[i:]
+	roots, expr := findStart(args)
 	filtered, del := false, false
+	// delRan: the delete is a command find runs (-exec rm), not -delete.
+	// delAt is where the first deleting action stands in the expression.
+	delRan, delAt := false, -1
 	ran := false
 	for j := 0; j < len(expr); j++ {
 		s := expr[j].s
@@ -234,8 +284,11 @@ func wrapFind(a *analyzer, c *simple, in flow) (flow, int) {
 			}
 			inner := expr[j+1 : k]
 			if len(inner) > 0 {
-				if n := commandName(inner[0]); n == "rm" || n == "shred" || n == "unlink" {
-					del = true
+				if findDeleter(inner[0]) {
+					del, delRan = true, true
+					if delAt < 0 {
+						delAt = j
+					}
 				}
 				a.runInner(c, append([]arg(nil), inner...), noFlow(), false, true)
 				ran = true
@@ -243,6 +296,9 @@ func wrapFind(a *analyzer, c *simple, in flow) (flow, int) {
 			j = k
 		case "-delete":
 			del = true
+			if delAt < 0 {
+				delAt = j
+			}
 		case "-name", "-iname", "-path", "-ipath", "-wholename", "-regex", "-iregex", "-lname":
 			filtered = true
 			if j+1 < len(expr) {
@@ -269,6 +325,17 @@ func wrapFind(a *analyzer, c *simple, in flow) (flow, int) {
 		if len(roots) == 0 {
 			roots = []arg{{s: "."}}
 		}
+		// A find that deletes whatever it finds is a recursive delete of
+		// where it starts: "find / -delete" is "rm -rf /" without rm's
+		// --preserve-root. Only a test in front of the delete narrows it:
+		// find evaluates left to right, so "find / -delete -name x"
+		// deletes everything. -maxdepth 0 leaves only the start itself,
+		// which -delete removes only when it is an empty directory; rm -r
+		// run on it still takes all of it.
+		narrowed, _ := findNarrowed(expr[:delAt])
+		if _, depth0 := findNarrowed(expr); !narrowed && (!depth0 || delRan) {
+			a.findDeletesStart(roots)
+		}
 		for _, r := range roots {
 			n := normPath(r.s)
 			switch {
@@ -285,6 +352,86 @@ func wrapFind(a *analyzer, c *simple, in flow) (flow, int) {
 		return flow{rep: c.idx}, wrapReparsed
 	}
 	return noFlow(), wrapNone
+}
+
+// findStart splits find's arguments into its starting points and its
+// expression.
+func findStart(args []arg) (roots, expr []arg) {
+	i := 0
+	for ; i < len(args); i++ {
+		s := args[i].s
+		if s == "-H" || s == "-L" || s == "-P" {
+			continue
+		}
+		if strings.HasPrefix(s, "-") || s == "(" || s == "!" || s == ")" {
+			break
+		}
+		roots = append(roots, args[i])
+	}
+	return roots, args[i:]
+}
+
+// findDeleter reports a command that removes the files it is given.
+func findDeleter(cmd arg) bool {
+	n := commandName(cmd)
+	return n == "rm" || n == "shred" || n == "unlink"
+}
+
+// findNarrows lists the find tests that limit which entries an action
+// applies to: names, paths, ages, sizes, owners, modes. -type and the depth
+// options are not in it: a find limited only by them still takes
+// everything below its start.
+var findNarrows = map[string]bool{
+	"-name": true, "-iname": true, "-path": true, "-ipath": true, "-wholename": true, "-iwholename": true,
+	"-regex": true, "-iregex": true, "-lname": true, "-ilname": true, "-anewer": true, "-cnewer": true,
+	"-mtime": true, "-mmin": true, "-atime": true, "-amin": true, "-ctime": true, "-cmin": true,
+	"-used": true, "-size": true, "-empty": true, "-user": true, "-nouser": true, "-group": true,
+	"-nogroup": true, "-uid": true, "-gid": true, "-perm": true, "-links": true, "-inum": true,
+	"-samefile": true, "-prune": true, "-fstype": true, "-xtype": true, "-readable": true,
+	"-writable": true, "-executable": true, "-false": true,
+}
+
+// findNarrowed reports whether a find expression holds a test that limits
+// what it matches, and whether it holds -maxdepth 0. The words of an -exec
+// command belong to that command and are not looked at.
+func findNarrowed(expr []arg) (narrowed, depth0 bool) {
+	for j := 0; j < len(expr); j++ {
+		switch s := expr[j].s; {
+		case s == "-exec" || s == "-execdir" || s == "-ok" || s == "-okdir":
+			for j+1 < len(expr) && expr[j+1].s != ";" && expr[j+1].s != "+" {
+				j++
+			}
+		case findNarrows[s] || strings.HasPrefix(s, "-newer"):
+			narrowed = true
+		case s == "-maxdepth" && j+1 < len(expr) && expr[j+1].s == "0":
+			depth0 = true
+		}
+	}
+	return narrowed, depth0
+}
+
+// findDeletesStart records the class of a recursive delete of each of
+// find's starting points that is the file system root, a top-level system
+// directory or a home directory: as written and, after a cd on this
+// command line, where it lands ("cd / && find . -delete").
+func (a *analyzer) findDeletesStart(roots []arg) {
+	if len(roots) == 0 {
+		roots = []arg{{s: "."}}
+	}
+	add := func(cls string) {
+		if cls == "rm_recursive_root" || cls == "rm_recursive_home" {
+			a.destructive(cls)
+		}
+	}
+	for _, r := range roots {
+		add(rmTargetClass(r))
+		if a.cwd == "" || a.cwdLost || r.dyn || r.guard || r.proc || rootedDir(r.s) {
+			continue
+		}
+		if p, _ := a.canon(r.s); p != "" {
+			add(rmTargetClass(arg{s: p}))
+		}
+	}
 }
 
 func wrapFd(a *analyzer, c *simple, in flow) (flow, int) {
@@ -364,9 +511,9 @@ func wrapSSH(a *analyzer, c *simple, in flow) (flow, int) {
 			}
 		}
 	}
-	for _, v := range o.all("-i") {
-		a.read(v.s)
-	}
+	// An identity file (-i) is used by ssh to sign in and its contents
+	// never reach the agent, so it is not a read. A configuration file
+	// (-F) decides what runs and stays one.
 	for _, v := range o.all("-F") {
 		a.read(v.s)
 	}
@@ -436,6 +583,13 @@ func wrapParallel(a *analyzer, c *simple, in flow) (flow, int) {
 		cmd = append(cmd, p)
 	}
 	if len(cmd) == 0 {
+		if in.piped {
+			// parallel without a command runs each input line as one.
+			if in.t&tDownload != 0 {
+				a.f.DownloadAndExecute = true
+			}
+			a.obfTaint(in.t)
+		}
 		return noFlow(), wrapNone
 	}
 	// parallel hands the command line to a shell.

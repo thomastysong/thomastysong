@@ -2,7 +2,8 @@ package hookinstall
 
 import (
 	"strings"
-	"unicode/utf8"
+
+	"github.com/thomastysong/thomastysong/hawkbell/internal/hookinstall/hookline"
 )
 
 // posixQuote wraps s in single quotes. Inside single quotes sh, bash, zsh and
@@ -10,26 +11,12 @@ import (
 // Gemini and Cursor may hand the string to. The path is always quoted, even
 // when it would not need it, so the generated text does not change shape
 // when a path gains a space.
-func posixQuote(s string) string {
-	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
-}
+func posixQuote(s string) string { return hookline.PosixQuote(s) }
 
 // pwshQuote wraps s in a PowerShell single-quoted (verbatim) string.
 // PowerShell also treats the typographic quotes U+2018..U+201B as string
 // delimiters, so they are doubled like the ASCII apostrophe.
-func pwshQuote(s string) string {
-	var b strings.Builder
-	b.Grow(len(s) + 2)
-	b.WriteByte('\'')
-	for _, r := range s {
-		if isPwshQuote(r) {
-			b.WriteRune(r)
-		}
-		b.WriteRune(r)
-	}
-	b.WriteByte('\'')
-	return b.String()
-}
+func pwshQuote(s string) string { return hookline.PwshQuote(s) }
 
 // guardMode selects how a shell command line treats a hawkbell binary that is
 // not there.
@@ -66,14 +53,13 @@ func (p params) modeFor(failClosed bool) guardMode {
 	return guarded
 }
 
-// Shell fragments of the guarded forms. binaryOf parses exactly these.
+// Shell fragments of the guarded forms. They are rendered and parsed in
+// internal/hookinstall/hookline, which discovery uses too, so the inventory
+// and this package cannot disagree about what an installed hook looks like.
 const (
-	posixGuardHead = "[ -x "
-	posixGuardTail = " ] || exit 0; "
-	posixExec      = "exec "
-	pwshGuardHead  = "if (Test-Path -LiteralPath "
-	pwshGuardMid   = " -PathType Leaf) { & "
-	pwshGuardTail  = "; exit $LASTEXITCODE } else { exit 0 }"
+	posixGuardHead = hookline.PosixGuardHead
+	posixExec      = hookline.PosixExec
+	pwshGuardHead  = hookline.PwshGuardHead
 )
 
 // posixCommand is the hook command line for a POSIX shell:
@@ -93,7 +79,7 @@ func posixCommand(bin, agent string, m guardMode) string {
 	case strict:
 		return posixExec + q + hookMarker + agent
 	}
-	return posixGuardHead + q + posixGuardTail + posixExec + q + hookMarker + agent
+	return hookline.Posix(bin, hookMarker+agent)
 }
 
 // pwshCommand is the hook command line for PowerShell:
@@ -118,7 +104,7 @@ func pwshCommand(bin, agent string, m guardMode) string {
 	if m != guarded {
 		return "& " + q + hookMarker + agent
 	}
-	return pwshGuardHead + q + pwshGuardMid + q + hookMarker + agent + pwshGuardTail
+	return hookline.Pwsh(bin, hookMarker+agent)
 }
 
 // bareCommand is the unquoted form, valid in cmd.exe and PowerShell alike.
@@ -258,32 +244,19 @@ func classify(lines []string) (hawkbell bool, sensor string) {
 // In the guarded forms the checked path and the run path must be the same.
 // It returns "" when the line has another shape.
 func binaryOf(line string) string {
+	if t := strings.TrimSpace(line); strings.HasPrefix(t, posixGuardHead) || strings.HasPrefix(t, pwshGuardHead) {
+		run, args, ok := hookline.Guarded(t)
+		if !ok || !strings.HasPrefix(args, hookMarker) {
+			return ""
+		}
+		return run
+	}
 	i := strings.Index(line, hookMarker)
 	if i < 0 {
 		return ""
 	}
 	exe := strings.TrimSpace(line[:i])
 	switch {
-	case strings.HasPrefix(exe, posixGuardHead):
-		checked, rest, ok := cutPosixQuoted(exe[len(posixGuardHead):])
-		if !ok || !strings.HasPrefix(rest, posixGuardTail+posixExec) {
-			return ""
-		}
-		run, rest, ok := cutPosixQuoted(rest[len(posixGuardTail+posixExec):])
-		if !ok || rest != "" || run != checked {
-			return ""
-		}
-		return run
-	case strings.HasPrefix(exe, pwshGuardHead):
-		checked, rest, ok := cutPwshQuoted(exe[len(pwshGuardHead):])
-		if !ok || !strings.HasPrefix(rest, pwshGuardMid) {
-			return ""
-		}
-		run, rest, ok := cutPwshQuoted(rest[len(pwshGuardMid):])
-		if !ok || rest != "" || run != checked {
-			return ""
-		}
-		return run
 	case strings.HasPrefix(exe, "& "):
 		run, rest, ok := cutPwshQuoted(strings.TrimSpace(exe[2:]))
 		if !ok || rest != "" {
@@ -306,60 +279,9 @@ func binaryOf(line string) string {
 	return exe
 }
 
-// cutPosixQuoted reads one word written by posixQuote at the start of s:
-// single-quoted runs, where an apostrophe in the value is written as a
-// closing quote, a backslash-escaped apostrophe and an opening quote.
-func cutPosixQuoted(s string) (val, rest string, ok bool) {
-	if !strings.HasPrefix(s, "'") {
-		return "", s, false
-	}
-	var b strings.Builder
-	for {
-		end := strings.IndexByte(s[1:], '\'')
-		if end < 0 {
-			return "", s, false
-		}
-		b.WriteString(s[1 : 1+end])
-		s = s[end+2:]
-		if !strings.HasPrefix(s, `\''`) {
-			return b.String(), s, true
-		}
-		b.WriteByte('\'')
-		s = s[2:]
-	}
-}
+// cutPosixQuoted reads one word written by posixQuote at the start of s.
+func cutPosixQuoted(s string) (val, rest string, ok bool) { return hookline.CutPosixQuoted(s) }
 
 // cutPwshQuoted reads one PowerShell verbatim string written by pwshQuote
-// at the start of s: any single-quote character doubled stands for itself,
-// any other one ends the string.
-func cutPwshQuoted(s string) (val, rest string, ok bool) {
-	if !strings.HasPrefix(s, "'") {
-		return "", s, false
-	}
-	var b strings.Builder
-	for i := 1; i < len(s); {
-		r, n := utf8.DecodeRuneInString(s[i:])
-		if !isPwshQuote(r) {
-			// Copy bytes, not runes: an invalid byte must not turn into
-			// U+FFFD and name another file.
-			b.WriteString(s[i : i+n])
-			i += n
-			continue
-		}
-		if r2, n2 := utf8.DecodeRuneInString(s[i+n:]); r2 == r && n2 > 0 {
-			b.WriteString(s[i : i+n])
-			i += n + n2
-			continue
-		}
-		return b.String(), s[i+n:], true
-	}
-	return "", s, false
-}
-
-func isPwshQuote(r rune) bool {
-	switch r {
-	case '\'', '‘', '’', '‚', '‛':
-		return true
-	}
-	return false
-}
+// at the start of s.
+func cutPwshQuoted(s string) (val, rest string, ok bool) { return hookline.CutPwshQuoted(s) }

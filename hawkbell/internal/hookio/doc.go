@@ -93,11 +93,22 @@
 //     command_source, setup_trigger, file_event, directory_source,
 //     elicitation_mode, elicitation_action, error_context, stop_reason,
 //     stop_status, failure_type, hook_scope, hook_inferred, hook_error,
-//     sandbox_bypass. Identifier-valued: mcp_tool_prefix, model_from,
-//     parent_agent_id, original_request. Path-valued: project_dir.
+//     sandbox_bypass, skill_shell, invoked_by. Identifier-valued:
+//     mcp_tool_prefix, model_from, parent_agent_id, original_request,
+//     skill_name. Path-valued: project_dir.
+//   - A shell command a Claude Code skill or slash command runs while it
+//     loads (PreSkillShellCommand, 2.1.332 and later) is a tool.pre like a
+//     Bash call, with Labels["skill_shell"]="1", skill_name, command_source
+//     and invoked_by ("user" or "claude"). There is no post event for it.
 //   - An MCP elicitation (Claude Code) is a notification whose Tool carries
 //     only Kind "mcp" and MCPServer, so one query over tool.mcp_server finds
 //     tool calls and elicitations alike.
+//   - A Gemini CLI ToolPermission notification is a permission.decision with
+//     Outcome.Decision "ask". Its payload describes the confirmation dialog,
+//     not the call: Tool carries a Kind only ("shell", "file_edit", or "mcp"
+//     with MCPServer and MCPTool) and Target the dialog's command, file path
+//     or addresses. There is no tool name and no input digest; the BeforeTool
+//     event of the same call has them.
 //
 // # Replies
 //
@@ -108,6 +119,7 @@
 //
 //	agent    event                      deny                                   ask                     allow
 //	claude   PreToolUse                 hookSpecificOutput.permissionDecision  same, "ask"             same, "allow"
+//	claude   PreSkillShellCommand       hookSpecificOutput.permissionDecision  same, "ask" (refuses)   (nothing)
 //	claude   PermissionRequest          hookSpecificOutput.decision.behavior   (nothing)               behavior "allow"
 //	claude   UserPromptSubmit/Expansion decision "block" + reason              systemMessage warning   (nothing)
 //	claude   ConfigChange               decision "block" + reason              (nothing)               (nothing)
@@ -116,7 +128,8 @@
 //	codex    PermissionRequest          hookSpecificOutput.decision.behavior   (nothing)               behavior "allow"
 //	copilot  preToolUse / PreToolUse    permissionDecision + reason            same, "ask"             same, "allow"
 //	copilot  permissionRequest          behavior "deny" + message              (nothing)               behavior "allow"
-//	gemini   BeforeTool                 decision "deny" + reason               systemMessage warning   decision "allow"
+//	gemini   BeforeTool                 decision "deny" + reason               warning, or decision    decision "allow"
+//	                                                                           "ask" (Decision.Confirm)
 //	gemini   BeforeAgent                decision "deny" + reason               systemMessage warning   (nothing)
 //	cursor   beforeShell/MCPExecution   permission "deny" + messages           permission "ask"        permission "allow"
 //	cursor   beforeReadFile             permission "deny" + messages           (nothing)               permission "allow"
@@ -141,7 +154,23 @@
 //     exit code 2, which the Go runtime also uses for a fatal error.
 //     UNVERIFIED: the first Codex release that parses these JSON forms; a
 //     Codex too old to parse them fails open on a hawkbell block.
-//   - Gemini CLI has no ask decision: "ask" becomes a systemMessage warning.
+//   - Gemini CLI's hooks reference documents no ask decision, so "ask" is a
+//     systemMessage warning by default and the action goes on. That is a
+//     choice made here, not a limit of the agent: Gemini CLI 0.71.1 honours
+//     an undocumented decision "ask" on BeforeTool and shows its own
+//     confirmation dialog for it, under --yolo too. Respond sends
+//     {"decision":"ask","systemMessage":reason} there only when
+//     Decision.Confirm is set and the decision names a rule. In a headless
+//     run (gemini -p) that dialog waits for an answer nobody can give, so
+//     the switch is for deployments that opted in and for rule matches,
+//     never for an ask that replaces a verdict hawkbell could not reach in
+//     time. BeforeAgent has no dialog and always gets the warning.
+//   - Gemini CLI runs PreCompress before every model request, with trigger
+//     "auto", whether or not it then compresses anything. Events does not
+//     list it. Where an older registration still delivers it, only trigger
+//     "manual" (the /compress command) is a context.compact; the rest are
+//     notifications. Compactions of a Gemini session are otherwise not
+//     reported from hooks.
 //   - Copilot CLI drops the output of userPromptSubmitted command hooks, so
 //     prompts cannot be blocked there (Request.Blocking is false).
 //   - Copilot's camelCase payloads carry no event name. Register the
@@ -153,6 +182,20 @@
 //     edit what the agent does.
 //   - WorktreeCreate (Claude Code) reads the hook's stdout as a path. It is
 //     parsed if received but must never be registered for hawkbell.
+//   - PreSkillShellCommand (Claude Code) is not in Events: a Claude Code
+//     older than 2.1.332 does not know the name, and naming an unknown
+//     event in a settings file costs every hook in that file before
+//     2.1.101 and opens a dialog at each start from 2.1.101 to 2.1.331. It
+//     is offered by NewerEvents and EventsFor, for an installer that knows
+//     the release it writes for. Until it is registered, a skill's inline
+//     shell command passes no hook: nothing gates it, and only the process
+//     monitor can see it. On this event "ask" refuses the command (Claude
+//     Code cannot prompt while a skill loads), and no allow is ever sent.
+//   - Codex hands a hook no exit status for a shell command (the result is
+//     the command's output as a string), so a Codex tool.post for a shell
+//     call has outcome "unknown". It runs no hook at all for write_stdin
+//     (text typed into a running process) or for the code-mode "exec"
+//     wrapper; its hooks fire for the calls the wrapper's script makes.
 //
 // Facts about each wire format are cited next to the code that relies on
 // them; anything not confirmed from a primary source is marked UNVERIFIED.

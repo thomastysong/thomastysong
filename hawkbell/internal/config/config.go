@@ -337,15 +337,35 @@ func Load(path, dataDir string) (*Config, error) {
 	if len(b) > 1<<20 {
 		return nil, fmt.Errorf("config %s: larger than 1 MiB", path)
 	}
-	dec := yaml.NewDecoder(bytes.NewReader(b))
-	dec.KnownFields(true)
-	if err := dec.Decode(c); err != nil && !errors.Is(err, errEOF(err)) {
+	if err := DecodeStrict(b, c); err != nil {
 		return nil, fmt.Errorf("config %s: %w", path, err)
 	}
 	if c.DataDir == "" {
 		c.DataDir = dataDir
 	}
 	return c, c.Validate()
+}
+
+// DecodeStrict decodes one YAML document over c the way Load does: unknown
+// keys are errors and an empty document changes nothing. Whatever the bytes
+// hold it returns an error and never panics. The YAML decoder turns its own
+// failures into errors but lets a runtime panic through, and it has one on
+// this path: a merge key ("<<") in a mapping that also uses a mapping or a
+// sequence as a key makes it hash that value. A configuration file must not
+// take the process down, so that panic becomes an error here. After an
+// error c may be partly filled and must not be used.
+func DecodeStrict(b []byte, c *Config) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("malformed YAML (the decoder failed: %v)", r)
+		}
+	}()
+	dec := yaml.NewDecoder(bytes.NewReader(b))
+	dec.KnownFields(true)
+	if err := dec.Decode(c); err != nil && !errors.Is(err, errEOF(err)) {
+		return err
+	}
+	return nil
 }
 
 // errEOF returns err itself when it is io.EOF (an empty document), so Load

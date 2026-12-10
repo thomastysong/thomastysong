@@ -169,7 +169,7 @@ func redactCommandUncached(cmd string, hint shellx.Dialect) (out string, precapp
 			out = r.skeleton()
 		}
 	}
-	out = redactText(out)
+	out = redactLiterals(redactText(out))
 	if precapped {
 		out += truncMarker(len(cmd) - len(src))
 	}

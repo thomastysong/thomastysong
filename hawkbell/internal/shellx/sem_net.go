@@ -81,7 +81,7 @@ func hCurl(a *analyzer, c *simple, in flow, out *flow) {
 		if urlHasSubst(p) {
 			dataInURL = true
 		}
-		if strings.HasPrefix(strings.ToLower(p.s), "file://") {
+		if hasPrefixFold(p.s, "file://") {
 			a.read(p.s[len("file://"):])
 		}
 	}
@@ -149,7 +149,9 @@ func hCurl(a *analyzer, c *simple, in flow, out *flow) {
 	if stdinData {
 		hasData = true
 	}
-	for _, f := range o.all("-K", "--config", "--cert", "-E", "--key", "--netrc-file", "-b", "--cookie") {
+	// --key names the private key curl signs in with; like an ssh identity
+	// file it is used, not shown, so it is not a read.
+	for _, f := range o.all("-K", "--config", "--cert", "-E", "--netrc-file", "-b", "--cookie") {
 		// -b takes a file name or a literal cookie string.
 		if !strings.Contains(f.s, "=") {
 			a.read(f.s)
@@ -254,7 +256,8 @@ func hWget(a *analyzer, c *simple, in flow, out *flow) {
 		hasData = true
 	}
 	a.netSend(hosts, urls, fileUp, hasData)
-	for _, f := range o.all("--load-cookies", "--certificate", "--private-key", "--config") {
+	// --private-key is used to sign in, not read out (as curl --key).
+	for _, f := range o.all("--load-cookies", "--certificate", "--config") {
 		a.read(f.s)
 	}
 	out.static = nil
@@ -498,7 +501,9 @@ var scpSpec = &optSpec{short: "cFiJloPSDX"}
 
 func hScp(a *analyzer, c *simple, in flow, out *flow) {
 	o := parseOpts(c.rest(), scpSpec)
-	for _, f := range o.all("-i", "-F") {
+	// As for ssh: the identity file (-i) is used, not read; the
+	// configuration file (-F) is read.
+	for _, f := range o.all("-F") {
 		a.read(f.s)
 	}
 	pos := o.pos

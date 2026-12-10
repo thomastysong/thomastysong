@@ -342,3 +342,41 @@ func TestDoctorDirsExposedFiles(t *testing.T) {
 		t.Fatalf("world-readable local segment: %+v", c)
 	}
 }
+
+// A heartbeat dated in the future (the clock was ahead when it was
+// written) is a problem to report, not a fresh heartbeat: Fleet's policies
+// do not accept it either.
+func TestDoctorFutureHeartbeat(t *testing.T) {
+	cfg, _ := testConfig(t, "")
+	ta := newTestApp(t)
+	ta.mustRun(t, exitOK, "scan", "--config", cfg, "--host-root", fakeHostRoot(t), "--projects=false", "--state")
+	for _, tc := range []struct {
+		name   string
+		behind time.Duration // doctor's clock relative to the heartbeat
+		status string
+	}{
+		{"same clock", 0, "ok"},
+		{"heartbeat 30 s ahead", 30 * time.Second, "ok"},
+		{"heartbeat 9 h ahead", 9 * time.Hour, "fail"},
+		{"heartbeat a year ahead", 365 * 24 * time.Hour, "fail"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ta.app.now = func() time.Time { return time.Now().Add(-tc.behind) }
+			code := ta.run("doctor", "--config", cfg, "--json")
+			var r doctorReport
+			decodeJSON(t, ta.out.String(), &r)
+			c := checkOf(&r, "heartbeat")
+			if c.Status != tc.status {
+				t.Fatalf("heartbeat check = %+v, want %s", c, tc.status)
+			}
+			if tc.status == "fail" {
+				if code != exitCheck || !strings.Contains(c.Summary+c.Detail, "future") {
+					t.Errorf("exit %d, check %+v: a future heartbeat must fail and say so", code, c)
+				}
+				if strings.Contains(c.Summary, "-") {
+					t.Errorf("negative age shown: %q", c.Summary)
+				}
+			}
+		})
+	}
+}

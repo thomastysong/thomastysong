@@ -130,18 +130,87 @@ func unsetVarRoot(s string) bool {
 	return isRootLike(strings.ToLower(rest))
 }
 
+// isDevicePath reports a path that names a whole disk, a partition or a
+// volume node: /dev/sda, /dev/sdb1, /dev/nvme0n1p2, /dev/mapper/vg-root,
+// /dev/disk/by-id/x, /dev/rdisk2, \\.\PhysicalDrive0. A path with further
+// components (/dev/sdk/notes.txt) is a file in a directory, and a name that
+// only starts like a device (/dev/srv, /dev/loop-control, /dev/disk-tools)
+// is something else.
 func isDevicePath(norm string) bool {
 	if strings.HasPrefix(norm, "//./physicaldrive") || strings.HasPrefix(norm, "//./harddisk") {
 		return true
 	}
-	if !strings.HasPrefix(norm, "/dev/") {
+	d, ok := strings.CutPrefix(norm, "/dev/")
+	if !ok {
 		return false
 	}
-	d := norm[len("/dev/"):]
-	for _, p := range []string{"sd", "hd", "vd", "xvd", "nvme", "disk", "rdisk", "mmcblk", "dm-", "md", "mapper/", "loop", "sr"} {
-		if strings.HasPrefix(d, p) {
+	for _, p := range []string{"mapper/", "md/", "disk/by-id/", "disk/by-uuid/", "disk/by-label/", "disk/by-path/",
+		"disk/by-partuuid/", "disk/by-partlabel/", "disk/by-diskseq/"} {
+		if rest, ok := strings.CutPrefix(d, p); ok {
+			// /dev/mapper/control is the device-mapper control node.
+			return rest != "" && !strings.Contains(rest, "/") && (p != "mapper/" || rest != "control")
+		}
+	}
+	return !strings.Contains(d, "/") && devNode(d)
+}
+
+// devNode reports a block-device node name: sda, sdb1, hda, vdb, xvdf1,
+// nvme0, nvme0n1, nvme0n1p2, mmcblk0p1, dm-0, md0, loop3, sr0, disk2,
+// disk2s1, rdisk2.
+func devNode(d string) bool {
+	// digits cuts a run of digits off the front of s.
+	digits := func(s string) (rest string, ok bool) {
+		i := 0
+		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			i++
+		}
+		return s[i:], i > 0
+	}
+	// parts cuts "<sep><digits>" groups off the front of s.
+	parts := func(s string, sep byte) string {
+		for len(s) > 1 && s[0] == sep {
+			r, ok := digits(s[1:])
+			if !ok {
+				break
+			}
+			s = r
+		}
+		return s
+	}
+	for _, p := range []string{"xvd", "sd", "hd", "vd"} {
+		rest, ok := strings.CutPrefix(d, p)
+		if !ok {
+			continue
+		}
+		// One to three drive letters, then an optional partition number.
+		i := 0
+		for i < len(rest) && rest[i] >= 'a' && rest[i] <= 'z' {
+			i++
+		}
+		if i < 1 || i > 3 {
+			return false
+		}
+		if rest = rest[i:]; rest == "" {
 			return true
 		}
+		rest, ok = digits(rest)
+		return ok && rest == ""
+	}
+	for _, f := range []struct {
+		prefix string
+		seps   string // separators of the numbered parts that may follow
+	}{{"nvme", "np"}, {"mmcblk", "p"}, {"dm-", ""}, {"md", "p"}, {"loop", "p"}, {"sr", ""}, {"rdisk", "s"}, {"disk", "s"}} {
+		rest, ok := strings.CutPrefix(d, f.prefix)
+		if !ok {
+			continue
+		}
+		if rest, ok = digits(rest); !ok {
+			return false
+		}
+		for i := 0; i < len(f.seps); i++ {
+			rest = parts(rest, f.seps[i])
+		}
+		return rest == ""
 	}
 	return false
 }
@@ -434,12 +503,12 @@ func persistClass(norm string) string {
 		return "ssh_authorized_keys"
 	case strings.Contains(norm, ".git/hooks/") || strings.HasPrefix(norm, "hooks/") && strings.HasSuffix(norm, ".sample") == false && gitHookName(base):
 		return "git_hook"
-	case strings.Contains(norm, "/launchagents/") || strings.Contains(norm, "/launchdaemons/"):
+	case launchdPath(norm):
 		return "launchd"
 	case strings.HasPrefix(norm, "/etc/cron") || strings.HasPrefix(norm, "/var/spool/cron") ||
 		strings.HasPrefix(norm, "/var/at/tabs") || strings.HasPrefix(norm, "/usr/lib/cron"):
 		return "cron"
-	case strings.Contains(norm, "/systemd/system/") || strings.Contains(norm, "/systemd/user/") ||
+	case systemdUnitPath(norm) ||
 		strings.HasPrefix(norm, "/etc/init.d/") || norm == "/etc/rc.local" || strings.HasPrefix(norm, "/etc/rc.d/") ||
 		strings.HasPrefix(norm, "/etc/init/"):
 		return "systemd"
@@ -449,6 +518,98 @@ func persistClass(norm string) string {
 		strings.Contains(norm, "com.apple.loginitems") || strings.Contains(norm, "backgrounditems.btm") ||
 		strings.HasPrefix(norm, "/etc/xdg/autostart/"):
 		return "login_item"
+	}
+	return ""
+}
+
+// systemdUnitDirs are the directories systemd loads units from
+// (systemd.unit(5)), in the classification form.
+var systemdUnitDirs = []string{
+	"/etc/systemd/system/", "/etc/systemd/user/", "/run/systemd/system/", "/run/systemd/user/",
+	"/usr/lib/systemd/system/", "/usr/lib/systemd/user/", "/lib/systemd/system/", "/lib/systemd/user/",
+	"/usr/local/lib/systemd/system/", "/usr/local/lib/systemd/user/",
+	"/etc/xdg/systemd/user/", "/usr/share/systemd/user/", "/usr/local/share/systemd/user/",
+}
+
+// systemdUnitPath reports a path below a directory systemd loads units
+// from. The match is anchored like the cron one: "systemd/system" inside a
+// package staging root, a DESTDIR, a docs example tree or a test directory
+// is a file like any other, and writing it starts nothing. The cost is the
+// same as for cron: a unit written into another root through a mount
+// (/host/etc/systemd/system, /mnt/etc/systemd/system) is not told apart
+// from a staging root and is not reported from its path.
+func systemdUnitPath(norm string) bool {
+	for _, d := range systemdUnitDirs {
+		if strings.HasPrefix(norm, d) {
+			return true
+		}
+	}
+	switch {
+	case strings.HasPrefix(norm, "~"):
+		// The units of one user. normPath folds $HOME, /home/<name>, /root
+		// and the other spellings to "~"; "~name" is another user's home.
+		rest := homeRest(norm)
+		return strings.HasPrefix(rest, "/.config/systemd/user/") || strings.HasPrefix(rest, "/.local/share/systemd/user/")
+	case strings.HasPrefix(norm, "/run/user/"):
+		// $XDG_RUNTIME_DIR, spelled out.
+		rest := norm[len("/run/user/"):]
+		i := strings.IndexByte(rest, '/')
+		return i > 0 && isDigits(rest[:i]) && strings.HasPrefix(rest[i:], "/systemd/user/")
+	case strings.HasPrefix(norm, "$"):
+		for _, v := range []string{"xdg_config_home", "xdg_data_home", "xdg_runtime_dir"} {
+			for _, form := range []string{"$" + v, "${" + v + "}", "$env:" + v} {
+				if strings.HasPrefix(norm, form+"/systemd/user/") {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// launchdPath reports a path below a directory launchd loads jobs from:
+// /Library and /System/Library for the machine, ~/Library/LaunchAgents for
+// one user, at the root of the boot volume under any of its names
+// (/System/Volumes/Data, /Volumes/<name>). Anchored for the reason given at
+// systemdUnitPath: Library/LaunchDaemons inside a package root is a staged
+// file.
+func launchdPath(norm string) bool {
+	n, volume := norm, false
+	if rest, ok := strings.CutPrefix(n, "/system/volumes/data/"); ok {
+		n, volume = "/"+rest, true
+	} else if rest, ok := strings.CutPrefix(n, "/volumes/"); ok {
+		if i := strings.IndexByte(rest, '/'); i > 0 {
+			n, volume = rest[i:], true
+		}
+	}
+	for _, d := range []string{"/library/launchagents/", "/library/launchdaemons/", "/system/library/launchagents/", "/system/library/launchdaemons/"} {
+		if strings.HasPrefix(n, d) {
+			return true
+		}
+	}
+	// The home of root on macOS, under its real name or on another volume.
+	for _, d := range []string{"/private/var/root/", "/var/root/"} {
+		if rest, ok := strings.CutPrefix(n, d); ok && strings.HasPrefix(rest, "library/launchagents/") {
+			return true
+		}
+	}
+	if volume {
+		// normPath folds a home only at the start of the path.
+		rest, ok := strings.CutPrefix(n, "/users/")
+		if !ok {
+			return false
+		}
+		i := strings.IndexByte(rest, '/')
+		return i > 0 && strings.HasPrefix(rest[i:], "/library/launchagents/")
+	}
+	return strings.HasPrefix(n, "~") && strings.HasPrefix(homeRest(n), "/library/launchagents/")
+}
+
+// homeRest returns what follows the home anchor of a classification-form
+// path ("~" or "~name"), from its first separator on, or "".
+func homeRest(norm string) string {
+	if i := strings.IndexByte(norm, '/'); i > 0 {
+		return norm[i:]
 	}
 	return ""
 }

@@ -568,6 +568,12 @@ func (a *app) doctorHeartbeat(r *doctorReport, cfg *config.Config) {
 	hb.AgeS = int64(age / time.Second)
 	limit := 3 * cfg.Heartbeat.D()
 	switch {
+	case age < -time.Minute:
+		// Written while the clock was ahead. Fleet's policies reject a
+		// heartbeat more than five minutes in the future; a running
+		// sensor replaces it at its next beat.
+		r.add("heartbeat", "fail", fmt.Sprintf("last heartbeat is dated %s in the future (%s)", (-age).Round(time.Second), hb.Mode),
+			"the host clock was ahead when it was written, or is behind now; check time synchronisation and that the daemon is running")
 	case age > 30*time.Minute:
 		r.add("heartbeat", "fail", fmt.Sprintf("last heartbeat %s ago (%s)", age.Round(time.Second), hb.Mode), "Fleet's \"sensor is reporting\" policy fails after 30 minutes")
 	case age > limit:

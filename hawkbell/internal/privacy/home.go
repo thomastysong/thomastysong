@@ -2,6 +2,7 @@ package privacy
 
 import (
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 )
@@ -28,6 +29,36 @@ func newHomeRewriter(home, goos string, others func(string) string) *homeRewrite
 		h.enabled = true
 	}
 	return h
+}
+
+// HomePath returns a path as a shipped record of the given account shows
+// it in a path field such as process.exe: the account's home directory
+// written as "~" and, with pseudonyms and a key, the account names in
+// other users' home paths replaced. It is for callers that keep a path
+// beside the shipped records (the state database that osquery reads) and
+// must not show more there than the outbox does. user is the account name
+// before pseudonymization; goos is the OS of the host the path is from
+// (anything else than linux, darwin or windows means this build's). When
+// the path cannot be rendered the result is empty.
+func (p *Policy) HomePath(path, user, goos string) (out string) {
+	defer func() {
+		if recover() != nil {
+			out = ""
+		}
+	}()
+	switch goos {
+	case "linux", "darwin", "windows":
+	default:
+		goos = runtime.GOOS
+	}
+	s := p.settings()
+	r := &run{p: p, s: s, lv: levelStandard, goos: goos, user: user}
+	var others func(string) string
+	if s.pseudo && s.key != nil {
+		others = p.Pseudonym
+	}
+	r.home = newHomeRewriter(p.homeOf(user, goos), goos, others)
+	return r.textStr(path, "process.exe", s.maxField, false)
 }
 
 func isNameByte(c byte) bool {

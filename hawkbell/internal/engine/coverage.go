@@ -26,8 +26,8 @@ import (
 //	absent   known (inventory, earlier activity) but nothing delivers
 //
 // The hook-bypass FINDING needs an independent root-observed surface: the
-// process monitor (Options.RootSaw, or root-integrity agent.process
-// records) must see that agent running for the same account, at least
+// process monitor must have seen that agent running for the same account
+// while the session made the calls (rootSawSession), at least
 // BypassMinUnmatched tool calls must have reached hawkbell on another surface
 // without a hook record (or the agent's OTel hook-run counts must exceed
 // the hook records received by as many), and Options.Hooked must say hooks
@@ -35,6 +35,11 @@ import (
 // signal, at most one per session. Everything is keyed by the account the
 // collector established, so one account's records never count for
 // another's.
+//
+// A process that stopped is remembered for procLinger. The calls of a run
+// that lasts a few seconds are counted only after it has ended (the session
+// log is read by polling and its records wait HoldFor for their hook
+// twins), and by then the monitor no longer sees the process.
 //
 // The process table only takes agent.process.start and stop records that
 // are root-integrity and come from the process monitor or osquery: a
@@ -80,7 +85,20 @@ type proc struct {
 	hookFree  bool
 	integrity event.Integrity
 	seen      time.Time
+	// stopped is when the monitor reported the process gone (zero while
+	// it runs) and gone when this pipeline learned that.
+	stopped, gone time.Time
 }
+
+const (
+	// procLinger is how long a stopped agent process is remembered: the
+	// hold window and a generous allowance for the polls that deliver the
+	// last records of its session.
+	procLinger = HoldFor + time.Minute
+	// procSlack allows for the precision of a start time read from the
+	// operating system.
+	procSlack = 2 * time.Second
+)
 
 // userKey is how an account is named to Hooked, RootSaw and in Coverage:
 // its name when the collector knows it, else its uid/SID.
@@ -207,16 +225,38 @@ func (p *Pipeline) trackProcess(ev *event.Event, now time.Time, start bool) {
 	}
 	k := procKey(ev.Process)
 	if !start {
-		delete(p.procs, k)
+		pr := p.procs[k]
+		if pr == nil {
+			// The start never arrived (a monitor that began later, a full
+			// queue). The stop still says when the process lived.
+			pr = p.addProc(k, ev, now)
+		}
+		if pr.stopped.IsZero() {
+			pr.stopped, pr.gone = ev.TS.Time, now
+			if pr.stopped.IsZero() {
+				pr.stopped = now
+			}
+		}
+		if ev.Session != nil && ev.Session.ID != "" {
+			// The monitor names the session at the end, when it has read it.
+			pr.ap.SessionID = ev.Session.ID
+		}
 		return
 	}
-	if len(p.procs) >= maxProcs {
+	p.addProc(k, ev, now)
+}
+
+// addProc puts the process of a start or stop record into the table.
+func (p *Pipeline) addProc(k string, ev *event.Event, now time.Time) *proc {
+	if _, known := p.procs[k]; !known && len(p.procs) >= maxProcs {
+		// A stopped process goes before a running one.
 		var oldest string
 		var at time.Time
-		first := true
+		first, stopped := true, false
 		for pk, pr := range p.procs {
-			if first || pr.seen.Before(at) {
-				oldest, at, first = pk, pr.seen, false
+			st := !pr.stopped.IsZero()
+			if first || (st && !stopped) || (st == stopped && pr.seen.Before(at)) {
+				oldest, at, first, stopped = pk, pr.seen, false, st
 			}
 		}
 		delete(p.procs, oldest)
@@ -244,21 +284,74 @@ func (p *Pipeline) trackProcess(ev *event.Event, now time.Time, start bool) {
 		pr.ap.ContainerID = ev.Container.ID
 	}
 	p.procs[k] = pr
+	return pr
+}
+
+// pruneProcs forgets processes that stopped procLinger ago.
+func (p *Pipeline) pruneProcs(now time.Time) {
+	for k, pr := range p.procs {
+		if !pr.gone.IsZero() && now.Sub(pr.gone) >= procLinger {
+			delete(p.procs, k)
+		}
+	}
 }
 
 // rootSaw reports whether the process monitor sees the agent running for
-// the account: Options.RootSaw when given, else the root-integrity process
-// records this pipeline received.
+// the account now: Options.RootSaw when given, else the root-integrity
+// process records this pipeline received.
 func (p *Pipeline) rootSaw(agent, user string) bool {
 	if p.o.RootSaw != nil {
 		return p.o.RootSaw(agent, user)
 	}
 	for _, pr := range p.procs {
-		if pr.key.agent == agent && pr.key.user == user && pr.integrity == event.IntegrityRoot {
+		if pr.stopped.IsZero() && pr.key.agent == agent && pr.key.user == user && pr.integrity == event.IntegrityRoot {
 			return true
 		}
 	}
 	return false
+}
+
+// rootSawSession reports whether the process monitor saw the agent of a
+// session running while the session made the calls its hooks did not
+// report. A process counts when the monitor read this session's id from
+// it, or when it belongs to the same agent and account and its lifetime
+// (running or remembered after its stop) overlaps the time of those calls.
+// A process of the same agent and account that started only afterwards
+// says nothing about the session. When the process records name no process
+// of that agent and account at all (a pipeline that runs unprivileged
+// keeps none), Options.RootSaw's answer about the present is all there is.
+func (p *Pipeline) rootSawSession(s *session) bool {
+	agent, user := s.agent.ID, userKey(s.user)
+	from, to := s.unmFirst, s.unmLast
+	if from.IsZero() {
+		// Only the OTel hook-run counts differ: the session as a whole.
+		from, to = s.first, s.last
+	}
+	known := false
+	for _, pr := range p.procs {
+		if pr.key.agent != agent || pr.key.user != user || pr.integrity != event.IntegrityRoot {
+			continue
+		}
+		known = true
+		if pr.ap.SessionID != "" && pr.ap.SessionID == s.sess.ID {
+			return true
+		}
+		begin := pr.ap.StartTime
+		if begin.IsZero() {
+			begin = pr.seen
+		}
+		if begin.Add(-procSlack).After(to) {
+			continue
+		}
+		if !pr.stopped.IsZero() && pr.stopped.Add(procSlack).Before(from) {
+			continue
+		}
+		return true
+	}
+	if known || p.o.RootSaw == nil {
+		return false
+	}
+	return p.o.RootSaw(agent, user)
 }
 
 // hooked returns discovery's hook state for the agent and account, or
@@ -302,6 +395,9 @@ func (p *Pipeline) coverage(now time.Time) []event.Coverage {
 	}
 	running := map[covKey]*agg{}
 	for _, pr := range p.procs {
+		if !pr.stopped.IsZero() {
+			continue
+		}
 		a := running[pr.key]
 		if a == nil {
 			a = &agg{since: pr.seen}
@@ -376,7 +472,7 @@ func (p *Pipeline) checkBypass(now time.Time) {
 		if !p.hooksExpected(s.agent.ID, user) {
 			continue
 		}
-		if p.rootSaw(s.agent.ID, user) {
+		if p.rootSawSession(s) {
 			s.bypassFinding = true
 			p.ctr.bypassFindings++
 			p.detection(p.bypassRecord(s, now, unmatched, mismatch, true), s, now)
@@ -466,12 +562,19 @@ func surfaceList(s *session) string {
 }
 
 // stateProcesses is the agent_processes table content, with the account
-// pseudonymized exactly as the privacy stage pseudonymizes it in records.
+// pseudonymized exactly as the privacy stage pseudonymizes it in records
+// and the executable path as a shipped record shows process.exe (the
+// account's home as "~", no account name with pseudonyms): the table is
+// read by osquery and must not show more than the outbox does.
 func (p *Pipeline) stateProcesses() []state.AgentProcess {
 	out := make([]state.AgentProcess, 0, len(p.procs))
 	for _, pr := range p.procs {
+		if !pr.stopped.IsZero() {
+			continue
+		}
 		ap := pr.ap
 		ap.Flags = append([]string(nil), pr.ap.Flags...)
+		ap.Exe = p.pol.HomePath(ap.Exe, ap.User, p.o.Host.OS)
 		ap.User, ap.UserID = p.pseudoUser(ap.User, ap.UserID)
 		out = append(out, ap)
 	}

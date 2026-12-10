@@ -94,7 +94,7 @@ type reinstallPlan struct {
 // planReinstall selects the hook files at o.Scope that hold hawkbell entries,
 // recovers each one's options and plans the rewrite with o.Binary.
 func planReinstall(cat *catalog.Catalog, o hookinstall.Options, ex explicitOpts) ([]reinstallPlan, error) {
-	so := hookinstall.Options{Scope: o.Scope, Agents: o.Agents, Root: o.Root, Home: o.Home, Env: o.Env, GOOS: o.GOOS}
+	so := hookinstall.Options{Scope: o.Scope, Agents: o.Agents, Root: o.Root, Home: o.Home, Env: o.Env, GOOS: o.GOOS, Installed: o.Installed}
 	states, err := hookinstall.Status(cat, so)
 	if err != nil {
 		return nil, err
@@ -182,6 +182,7 @@ func recoverHookOptions(cat *catalog.Catalog, o hookinstall.Options, st hookinst
 			try := hookinstall.Options{
 				Scope: o.Scope, Agents: []string{st.AgentID}, Root: o.Root, Home: o.Home, Env: o.Env, GOOS: o.GOOS,
 				Binary: bins[0], Guard: fc, FailClosed: fc, Timeout: t, Coexist: true, Force: o.Force,
+				Installed: o.Installed,
 			}
 			plans, err := hookinstall.PlanInstall(cat, try)
 			if err != nil {
@@ -202,8 +203,17 @@ func recoverHookOptions(cat *catalog.Catalog, o hookinstall.Options, st hookinst
 			try.Binary = ""
 			if states, err := hookinstall.Status(cat, try); err == nil {
 				for _, s := range states {
-					if s.Path == st.Path && strings.Contains(s.Detail, legacyEntriesMarker) {
+					if s.Path != st.Path {
+						continue
+					}
+					if strings.Contains(s.Detail, legacyEntriesMarker) {
 						return hookOpts{failClosed: fc, timeout: t}, true, bins[0], ""
+					}
+					if strings.Contains(s.Detail, hookinstall.OtherReleaseDetail) {
+						// Exactly what install writes with these options for
+						// other releases of the agent than the ones here now
+						// (the agent was updated, or an older one appeared).
+						return hookOpts{failClosed: fc, timeout: t}, false, bins[0], ""
 					}
 				}
 			}

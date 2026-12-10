@@ -17,12 +17,13 @@ ADD --checksum=sha256:${HAWKBELL_SHA256} \
 RUN chmod 0755 /usr/local/bin/hawkbell
 
 # 2. Managed hooks for the agents in this image (root-owned policy files the
-#    workspace user cannot edit), a small configuration, and a data
-#    directory owned by the user the daemon runs as (here uid 1000).
+#    workspace user cannot edit), a small configuration, and a directory
+#    owned by the user the daemon runs as (here uid 1000) in which the
+#    daemon creates its data directory.
 RUN /usr/local/bin/hawkbell hooks install --scope managed --binary /usr/local/bin/hawkbell \
       --agents claude-code,codex,gemini-cli,copilot-cli \
  && install -d -m 0755 /etc/hawkbell /usr/local/share/hawkbell \
- && printf 'data_dir: /var/lib/hawkbell\noutput:\n  stdout: true\n' > /etc/hawkbell/hawkbell.yaml \
+ && printf 'data_dir: /var/lib/hawkbell/data\noutput:\n  stdout: true\n' > /etc/hawkbell/hawkbell.yaml \
  && chmod 0644 /etc/hawkbell/hawkbell.yaml \
  && install -d -m 0700 -o 1000 -g 1000 /var/lib/hawkbell
 COPY hawkbell-entrypoint.sh /usr/local/share/hawkbell/hawkbell-entrypoint.sh
@@ -30,6 +31,16 @@ RUN chmod 0755 /usr/local/share/hawkbell/hawkbell-entrypoint.sh
 
 USER 1000
 # With a read-only root file system, mount a writable volume (emptyDir) at
-# /var/lib/hawkbell owned by that user (fsGroup or an init step).
+# /var/lib/hawkbell. Keep data_dir a subdirectory of the mount, as above: a
+# kubelet creates the volume owned by root with mode 0777 (root:<gid>, mode
+# 2777 with securityContext.fsGroup; fsGroup does not change the owner), and
+# the daemon does not start in a data directory it can not make private.
+# The subdirectory it creates itself. Pointing data_dir at the mount needs
+# an init container that runs as root and chowns it.
+#
+# The daemon is started by this ENTRYPOINT only. A pod that sets `command:`
+# (or `docker run --entrypoint`) replaces it: the hooks then spool with no
+# daemon to read them and the container's log stays empty. In Kubernetes
+# set `args:`, or put the wrapper first in the command.
 ENTRYPOINT ["/usr/local/share/hawkbell/hawkbell-entrypoint.sh"]
 CMD ["sleep", "infinity"]

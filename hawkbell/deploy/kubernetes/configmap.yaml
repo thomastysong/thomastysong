@@ -11,9 +11,23 @@ metadata:
     app.kubernetes.io/component: node-sensor
 data:
   hawkbell.yaml: |
-    # An emptyDir: the outbox, local ring and state database live only as long
-    # as the pod. Records leave through stdout (the kubelet's log pipeline).
-    data_dir: /var/lib/hawkbell
+    # A directory inside the emptyDir mounted at /var/lib/hawkbell, created by
+    # the daemon. Not the mount point itself: a kubelet creates every
+    # emptyDir owned by root with mode 0777, whatever user the pod runs as,
+    # and the daemon does not start in a data directory it can not make
+    # private (it exits with "chmod ...: operation not permitted").
+    #
+    # Everything in it lives only as long as the pod: the outbox, the local
+    # ring, the state database, and the key that record ids are derived from
+    # (checkpoints/identity.key). A container restart inside the same pod
+    # keeps the key. A new pod (rollout, changed image or ConfigMap, drain,
+    # eviction) creates a new one, and reports the findings of agent
+    # processes that are still running again with a different "id" and
+    # "dedupe": a destination that deduplicates on "id" does not absorb
+    # them. The heartbeat counter identity.key_stored: 1 says the key is on
+    # this volume, not that it outlives the pod. Records leave through
+    # stdout (the kubelet's log pipeline).
+    data_dir: /var/lib/hawkbell/data
     privacy:
       # minimal: detections, health (with per-agent coverage), inventory,
       # posture and session summaries leave the node; process activity stays

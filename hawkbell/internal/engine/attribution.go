@@ -20,13 +20,24 @@ import (
 //
 //   - exactly one: the record takes that session's account, but only as a
 //     correlation key. Any local user can post OTel, so an attributed
-//     record only corroborates and is compared: it adds its surface, folds
-//     into its twin (same Dedupe) and feeds the hook-run comparison. A
-//     record that does not fold (no twin within HoldFor, or nothing to fold
-//     into) is processed without an account, like a record no session
-//     claimed, so its content, and any rule finding from it, is never put
-//     on an account it cannot prove; for the same reason it never counts as
-//     a tool call the hook missed (the input of the hook-bypass finding).
+//     record only corroborates and is compared: it folds into its twin
+//     (same Dedupe) and feeds the hook-run comparison. A record that does
+//     not fold (no twin within HoldFor, or nothing to fold into) is
+//     processed without an account, like a record no session claimed, so
+//     its content, and any rule finding from it, is never put on an
+//     account it cannot prove; for the same reason it never counts as a
+//     tool call the hook missed (the input of the hook-bypass finding).
+//     Naming a session proves nothing either (a session id can show in
+//     the arguments of the agent's process, which other accounts can
+//     read), so the record leaves no mark on the account's session or
+//     coverage (its surface, the last activity, the coverage clock) and
+//     takes no place in the account's correlation state unless it carries
+//     the tool-call id of a call that the account's own hook or
+//     session-log record reported: that id is known to the agent and to
+//     whoever can read the account's records. The same proof decides
+//     whether a record that matches an exclusion (it names an excluded
+//     repository) excludes the account's session, or is only dropped
+//     itself.
 //   - several (two accounts claim the same session id, which only a forgery
 //     produces): the record is dropped and counted.
 //   - none yet: the record waits up to HoldFor (OTel batches usually arrive
@@ -144,7 +155,7 @@ func (p *Pipeline) excludeAttr(key string) {
 // account".
 func (p *Pipeline) attribute(ev *event.Event, now time.Time, final bool) (how attribution, ok bool) {
 	k := p.attrKeyOf(ev)
-	if _, excl := p.attrExcl[k]; excl {
+	if _, excl := p.attrExcl[k]; excl || p.exclMem.has(domExcludedAttr, k, now) {
 		p.ctr.excluded++
 		return attrOwn, false
 	}

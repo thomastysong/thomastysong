@@ -84,7 +84,13 @@ func (r *run) target() {
 		return
 	}
 	mf := r.s.maxField
-	t.Command = r.commandStr(t.Command, "target.command", mf)
+	if r.lv != levelFull && typedText(r.src) && !commandIsEvidence(r.src.Detection) {
+		// Text typed into a running process is tool input, except in
+		// a finding about the line itself: see typed.go.
+		t.Command = r.typedMarker(len(t.Command))
+	} else {
+		t.Command = r.commandStr(t.Command, "target.command", mf)
+	}
 	t.Path = r.textStr(t.Path, "target.path", mf, false)
 	t.Paths = r.list(t.Paths, "target.paths", func(v string) string { return r.textStr(v, "target.paths", mf, false) })
 	t.URL = r.urlStr(t.URL, "target.url", r.lv == levelFull, mf)
@@ -180,7 +186,7 @@ func (r *run) tool() {
 	}
 	t.Input = r.toolInput(input)
 	if haveOutput {
-		t.Output = r.textStr(output, "tool.output", r.s.maxField, true)
+		t.Output = r.contentStr(output, "tool.output", r.s.maxField)
 	} else {
 		t.Output = ""
 	}
@@ -233,10 +239,16 @@ func (r *run) toolInput(in map[string]any) map[string]any {
 					red := redactArgv(args)
 					l := make([]any, len(red))
 					for i, a := range red {
-						l[i] = a
+						l[i] = redactLiterals(a)
 					}
 					pre[k] = l
 				}
+			}
+		case "chars":
+			// Text typed into a running process is a command line when
+			// the process is a shell (typed.go).
+			if t, ok := v.(string); ok && typedTool(r.src) {
+				pre[k] = r.typedChars(t)
 			}
 		}
 	}
@@ -244,6 +256,18 @@ func (r *run) toolInput(in map[string]any) map[string]any {
 	for _, p := range truncated {
 		r.note("tool.input." + p)
 	}
+	// Two things the map redaction leaves in a value. A URL ("url", an
+	// MCP "endpoint") keeps "user:" in front of the redacted password;
+	// Emit's safety pass would replace it, but tool input is also
+	// rendered as evidence, which has none. And a credential can be a
+	// value without a telling key (literals.go).
+	walkAny(red, "", 0, func(s slot) {
+		if v := s.get(); v != "" {
+			if m := maskURLUserinfo(redactLiterals(v)); m != v {
+				s.set(m)
+			}
+		}
+	})
 	return red
 }
 
@@ -338,7 +362,7 @@ func (r *run) prompt() {
 	pr.SHA256 = r.digest(domPrompt, sha, n)
 	pr.Len = r.length(n)
 	if r.lv == levelFull {
-		pr.Text = r.textStr(text, "prompt.text", r.s.maxField, true)
+		pr.Text = r.contentStr(text, "prompt.text", r.s.maxField)
 	} else {
 		pr.Text = ""
 	}
@@ -349,7 +373,15 @@ func (r *run) process() {
 	if pr == nil {
 		return
 	}
-	pr.Args = r.argsStr(pr.Args, "process.args", r.s.maxField, maxArgs)
+	args := pr.Args
+	if r.lv != levelFull {
+		// Prompt text leaves only in full: see agentargs.go.
+		args = r.maskAgentPrompts(r.src, args)
+		if _, agent := agentOfProcess(r.src, pr.Args); agent && isTitle(pr.Name) {
+			pr.Name = r.maskTitle(pr.Name)
+		}
+	}
+	pr.Args = r.argsStr(args, "process.args", r.s.maxField, maxArgs)
 	pr.Exe = r.textStr(pr.Exe, "process.exe", r.s.maxField, false)
 	pr.Ancestors = r.list(pr.Ancestors, "process.ancestors", func(v string) string { return r.textStr(v, "process.ancestors", maxNameLen, false) })
 	pr.EnvMarkers = r.list(pr.EnvMarkers, "process.env_markers", func(v string) string { return r.textStr(v, "process.env_markers", maxNameLen, false) })
@@ -365,7 +397,7 @@ func (r *run) outcome() {
 	if r.lv == levelFull {
 		max = r.s.maxField
 	}
-	o.Error = r.textStr(o.Error, "outcome.error", max, true)
+	o.Error = r.contentStr(o.Error, "outcome.error", max)
 }
 
 func (r *run) repo() {
@@ -488,7 +520,7 @@ func (r *run) strMap(m map[string]string, name string, max int) map[string]strin
 	}
 	out := make(map[string]string, len(keys))
 	for _, k := range keys {
-		out[k] = r.valueStr(m[k], joinName(name, k), max)
+		out[k] = r.configStr(m[k], joinName(name, k), max)
 	}
 	return out
 }
@@ -499,9 +531,139 @@ func (r *run) check() {
 		return
 	}
 	mf := r.s.maxField
-	c.Subject = r.valueStr(c.Subject, "check.subject", mf)
-	c.Expected = r.valueStr(c.Expected, "check.expected", mf)
-	c.Actual = r.valueStr(c.Actual, "check.actual", mf)
+	c.Subject = r.configStr(c.Subject, "check.subject", mf)
+	c.Expected = r.configStr(c.Expected, "check.expected", mf)
+	c.Actual = r.configStr(c.Actual, "check.actual", mf)
+	if !r.s.pseudo {
+		return
+	}
+	// The text of a check is written by the sensor, and some of it from
+	// the record's own identity fields ("owner=<name>"). With pseudonyms
+	// on, the name would ship next to its pseudonym in check.owner and
+	// undo it, so the record's own account names are replaced here too
+	// (removed when there is no key). Home paths were rewritten above.
+	for _, name := range ownAccountNames(r.src) {
+		repl := ""
+		if r.s.key != nil {
+			repl = r.p.Pseudonym(name)
+		}
+		fold := r.goos == "darwin" || r.goos == "windows"
+		for _, f := range []*string{&c.Subject, &c.Expected, &c.Actual} {
+			if out, n := replaceName(*f, name, repl, fold); n > 0 {
+				*f = out
+				if repl != "" {
+					r.keyed = true
+				}
+			}
+		}
+	}
+}
+
+// ownAccountNames lists the account names a record carries in its identity
+// fields, longest first. Numeric ids are left out: a uid is not a name,
+// and "1000" as a word occurs in text for other reasons. So are names of
+// one byte and names too long to be one.
+func ownAccountNames(e *event.Event) []string {
+	if e == nil {
+		return nil
+	}
+	var names []string
+	add := func(n string) {
+		if len(n) < 2 || len(n) > maxNameLen || !utf8.ValidString(n) || allDigit(n) {
+			return
+		}
+		for _, have := range names {
+			if have == n {
+				return
+			}
+		}
+		names = append(names, n)
+	}
+	if e.User != nil {
+		add(e.User.Name)
+		add(e.User.ID)
+	}
+	if e.Process != nil {
+		add(e.Process.User)
+	}
+	if e.Asset != nil {
+		add(e.Asset.Owner)
+	}
+	if e.Check != nil {
+		add(e.Check.Owner)
+	}
+	sort.SliceStable(names, func(i, j int) bool { return len(names[i]) > len(names[j]) })
+	return names
+}
+
+func allDigit(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return s != ""
+}
+
+// replaceName replaces name in s where it stands as a whole word (no
+// letter, digit, underscore or non-ASCII byte on either side) and outside
+// redaction markers, folding ASCII case when fold is set. It returns the
+// result and the number of replacements.
+func replaceName(s, name, repl string, fold bool) (string, int) {
+	if name == "" || len(name) > len(s) {
+		return s, 0
+	}
+	hay, needle := s, name
+	if fold {
+		hay, needle = asciiLowerStr(s), asciiLowerStr(name)
+	}
+	if !strings.Contains(hay, needle) {
+		return s, 0
+	}
+	wordByte := func(c byte) bool {
+		return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c >= 0x80
+	}
+	spans := protectedSpans(s)
+	var b strings.Builder
+	n, last := 0, 0
+	for off := 0; off+len(needle) <= len(hay); {
+		i := strings.Index(hay[off:], needle)
+		if i < 0 {
+			break
+		}
+		i += off
+		end := i + len(needle)
+		if (i > 0 && wordByte(hay[i-1])) || (end < len(hay) && wordByte(hay[end])) || inSpans(spans, i, end) {
+			off = i + 1
+			continue
+		}
+		b.WriteString(s[last:i])
+		b.WriteString(repl)
+		last, off = end, end
+		n++
+	}
+	if n == 0 {
+		return s, 0
+	}
+	b.WriteString(s[last:])
+	return b.String(), n
+}
+
+// asciiLowerStr lower-cases ASCII letters only, so byte offsets in the
+// result are offsets in s.
+func asciiLowerStr(s string) string {
+	for i := 0; i < len(s); i++ {
+		if c := s[i]; c >= 'A' && c <= 'Z' {
+			b := []byte(s)
+			for ; i < len(b); i++ {
+				if b[i] >= 'A' && b[i] <= 'Z' {
+					b[i] += 'a' - 'A'
+				}
+			}
+			return string(b)
+		}
+	}
+	return s
 }
 
 func (r *run) detection() {

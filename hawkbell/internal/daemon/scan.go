@@ -13,18 +13,25 @@ import (
 	"github.com/thomastysong/thomastysong/hawkbell/internal/config"
 	"github.com/thomastysong/thomastysong/hawkbell/internal/discovery"
 	"github.com/thomastysong/thomastysong/hawkbell/internal/event"
+	"github.com/thomastysong/thomastysong/hawkbell/internal/gitremote"
 	"github.com/thomastysong/thomastysong/hawkbell/internal/hookinstall"
 	"github.com/thomastysong/thomastysong/hawkbell/internal/platform"
+	"github.com/thomastysong/thomastysong/hawkbell/internal/privacy"
 )
 
 // scanner schedules discovery: a full scan at start and every
 // scan.full_every, differential scans every scan.interval, and a project
 // scan for every new session working directory. It also refreshes the hook
-// registration view the pipeline's Hooked reads.
+// registration view the pipeline's Hooked reads. And it tells the pipeline
+// which records belong to an excluded repository (markExcludedRepos).
 type scanner struct {
 	d     *daemon
 	projQ chan projectReq
-	mnt   *mountView // whose working directories mean the same here (mountview.go)
+	mnt   *mountView       // whose working directories mean the same here (mountview.go)
+	repos *gitremote.Cache // the repository a directory belongs to, for privacy.exclude.repos
+
+	repoMu     sync.Mutex
+	repoAgents map[string]repoMark // uid + agent pid -> the excluded repository that agent process started in
 
 	mu       sync.Mutex
 	recent   map[string]time.Time // uid + cwd -> when queued
@@ -50,6 +57,11 @@ const (
 	projectPause       = 200 * time.Millisecond
 	maxRecentProjects  = 4096
 	hooksEvery         = 10 * time.Minute
+
+	repoAnswerTTL  = time.Minute     // a directory's repository is read again after this
+	repoAnswerWait = 2 * time.Second // the longest a collector waits for a file system to answer
+	maxRepoAgents  = 1024            // agent processes remembered as started in an excluded repository
+	maxRepoDirs    = 4               // directories of one record that are looked up
 )
 
 func newScanner(d *daemon) *scanner {
@@ -57,6 +69,7 @@ func newScanner(d *daemon) *scanner {
 		d:       d,
 		projQ:   make(chan projectReq, projectQueue),
 		mnt:     newMountView("/proc"),
+		repos:   gitremote.NewCache(repoAnswerTTL, repoAnswerWait),
 		recent:  map[string]time.Time{},
 		perUser: map[string]*hourCount{},
 		projIDs: map[string]bool{},
@@ -69,10 +82,13 @@ func (s *scanner) projectsEnabled() bool {
 	return s.enabled() && config.On(s.d.cfg.Sources.Scan.Projects, true) && s.d.cfg.HostRoot == ""
 }
 
-// noteSessions queues a project scan for working directories of sessions
-// not seen recently. It runs on the collectors' goroutines before the
-// pipeline takes the events.
+// noteSessions looks at the records the collectors hand over, before the
+// pipeline takes them: it marks those of an excluded repository
+// (markExcludedRepos, whether or not project scans are on) and queues a
+// project scan for working directories of sessions not seen recently. It
+// runs on the collectors' goroutines.
 func (s *scanner) noteSessions(evs []*event.Event) {
+	s.markExcludedRepos(evs)
 	if !s.projectsEnabled() {
 		return
 	}
@@ -138,6 +154,13 @@ func (s *scanner) queueProject(probe *event.Event, pid int) {
 		s.mark(foreignKey, now)
 		return
 	}
+	if s.reposExcluded() && (probe.Repo == nil || probe.Repo.Remote == "") {
+		// The directory's repository, as for a record (markExcludedRepos):
+		// a project in an excluded repository is not read.
+		if m, ok := s.excludedRepoAt(cwd, uid); ok {
+			setRepo(probe, m)
+		}
+	}
 	if s.d.policy.Excluded(probe) {
 		s.d.board.add("scan.project_excluded", 1)
 		s.mark(key, now)
@@ -162,6 +185,184 @@ func (s *scanner) queueProject(probe *event.Event, pid int) {
 	default:
 		s.d.board.add("scan.project_dropped", 1)
 	}
+}
+
+// Repository exclusions (privacy.exclude.repos) for the records the daemon
+// collects.
+//
+// The exclusion matches a record's repo.remote, and only OTLP records carry
+// one: a transcript, a hook record and a process record name a directory.
+// So before the pipeline takes a record, the daemon finds the repository
+// that directory belongs to by reading the repository's own files (package
+// gitremote: no git is run, no symbolic link is opened, only files owned by
+// the record's account are read) and, when a remote of it is excluded, puts
+// that remote and the repository's root on the record. The pipeline's
+// exclusion step then drops the record and remembers its session, as for
+// any other exclusion. A record that is not excluded is left as it came:
+// what is read from a repository is never put on a record that is written.
+//
+// What is looked up: the session's working directory and the directory it
+// started in, and the path of a project-scoped asset or check. For a
+// process record the directory is the one the process named, which is read
+// only when it is the same directory in the sensor's own view
+// (mountview.go). Not looked up, and so not excluded by repository: in
+// host_root mode (a record's path names a directory of the host, not of the
+// sensor); a process in another mount namespace; a directory the sensor's
+// own view hides (with the packaged unit: the accounts' /tmp); a repository
+// on a file system that does not answer within repoAnswerWait.
+//
+// An agent process that started in an excluded repository is remembered by
+// pid until its stop record, and every process record attributed to it is
+// excluded with it: its commands run wherever they run, and they are still
+// that session's. The stop record itself names no directory.
+
+// repoMark is the excluded repository a record belongs to.
+type repoMark struct{ root, remote string }
+
+// reposExcluded reports whether repositories are excluded and the paths in
+// records name directories in the sensor's own view.
+func (s *scanner) reposExcluded() bool {
+	return s.d.policy != nil && len(s.d.policy.Exclude.Repos) > 0 && s.d.cfg.HostRoot == ""
+}
+
+// markExcludedRepos puts the excluded repository on the records that
+// belong to one.
+func (s *scanner) markExcludedRepos(evs []*event.Event) {
+	if !s.reposExcluded() {
+		return
+	}
+	for _, ev := range evs {
+		s.markExcludedRepo(ev)
+	}
+	if n := s.repos.Timeouts() + s.repos.Refused(); n > 0 {
+		s.d.board.set("exclude.repo_unanswered", n)
+	}
+}
+
+func (s *scanner) markExcludedRepo(ev *event.Event) {
+	defer func() {
+		// The collectors call this for every record: a bug here costs the
+		// answer for one record, not the collector.
+		if recover() != nil {
+			s.d.board.add("exclude.repo_errors", 1)
+		}
+	}()
+	if ev == nil || ev.Kind == event.KindHealth || ev.User == nil || ev.User.ID == "" {
+		return
+	}
+	if ev.Repo != nil && ev.Repo.Remote != "" {
+		return // the record names its repository itself
+	}
+	uid := ev.User.ID
+	fromProcess := ev.Source == event.SourceProcess || ev.Source == event.SourceOsquery
+	agent := ""
+	if fromProcess && ev.Agent != nil && ev.Agent.PID > 0 {
+		agent = uid + "\x00" + strconv.Itoa(ev.Agent.PID)
+	}
+	if agent != "" && ev.Type != event.TypeAgentProcessStart {
+		s.repoMu.Lock()
+		m, ok := s.repoAgents[agent]
+		if ok && ev.Type == event.TypeAgentProcessStop {
+			delete(s.repoAgents, agent)
+		}
+		s.repoMu.Unlock()
+		if ok {
+			setRepo(ev, m)
+			s.d.board.add("exclude.repo_matched", 1)
+			return
+		}
+	}
+	m, ok := s.excludedRepoOf(ev, uid, fromProcess)
+	if agent != "" && ev.Type == event.TypeAgentProcessStart {
+		// A start record is the first of its process: what an earlier
+		// process with this pid was is forgotten either way.
+		s.repoMu.Lock()
+		if ok {
+			if s.repoAgents == nil {
+				s.repoAgents = map[string]repoMark{}
+			}
+			if len(s.repoAgents) >= maxRepoAgents {
+				clear(s.repoAgents)
+			}
+			s.repoAgents[agent] = m
+		} else {
+			delete(s.repoAgents, agent)
+		}
+		s.repoMu.Unlock()
+	}
+	if ok {
+		setRepo(ev, m)
+		s.d.board.add("exclude.repo_matched", 1)
+	}
+}
+
+// excludedRepoOf looks the record's directories up.
+func (s *scanner) excludedRepoOf(ev *event.Event, uid string, fromProcess bool) (repoMark, bool) {
+	dirs := privacy.SessionDirs(ev)
+	if ev.Asset != nil && ev.Asset.Scope == event.ScopeProject && ev.Asset.Path != "" {
+		dirs = append(dirs, ev.Asset.Path)
+	}
+	if ev.Check != nil && ev.Check.Scope == event.ScopeProject && ev.Check.Subject != "" {
+		dirs = append(dirs, ev.Check.Subject)
+	}
+	if len(dirs) > maxRepoDirs {
+		dirs = dirs[:maxRepoDirs]
+	}
+	for _, dir := range dirs {
+		if !filepath.IsAbs(dir) || len(dir) > 4096 {
+			continue
+		}
+		if fromProcess && !s.sameView(ev, dir) {
+			s.d.board.add("exclude.repo_foreign_ns", 1)
+			continue
+		}
+		if m, ok := s.excludedRepoAt(dir, uid); ok {
+			return m, true
+		}
+	}
+	return repoMark{}, false
+}
+
+// excludedRepoAt returns the repository dir belongs to when one of its
+// remotes is excluded. dir may also be a file in the repository.
+func (s *scanner) excludedRepoAt(dir, uid string) (repoMark, bool) {
+	repo, ok := s.repos.Lookup(filepath.Clean(dir), gitremote.Options{Owner: uid})
+	if !ok {
+		return repoMark{}, false
+	}
+	if remote := s.d.policy.ExcludedRemote(repo.Remotes); remote != "" {
+		return repoMark{root: repo.Root, remote: remote}, true
+	}
+	return repoMark{}, false
+}
+
+// sameView reports whether dir, a directory a process record names, is that
+// directory in the sensor's own view: for the process itself or, when it is
+// gone (most commands end before their record is read), for the agent
+// process it belongs to.
+func (s *scanner) sameView(ev *event.Event, dir string) bool {
+	pid := 0
+	if ev.Process != nil {
+		pid = ev.Process.PID
+	}
+	if pid > 0 && s.mnt.same(pid, dir) {
+		return true
+	}
+	if ev.Agent != nil && ev.Agent.PID > 0 && ev.Agent.PID != pid {
+		return s.mnt.same(ev.Agent.PID, dir)
+	}
+	return pid <= 0 && s.mnt.same(0, dir)
+}
+
+// setRepo puts the excluded repository on a record, keeping what the
+// record already says about its repository.
+func setRepo(ev *event.Event, m repoMark) {
+	r := event.Repo{}
+	if ev.Repo != nil {
+		r = *ev.Repo
+	}
+	r.Root, r.Remote = m.root, m.remote
+	ev.Repo = &r
 }
 
 func (s *scanner) mark(key string, now time.Time) {

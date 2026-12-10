@@ -6,6 +6,8 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	"github.com/klauspost/compress/zstd"
 )
 
 func modeOf(parser Parser, path string) fileMode {
@@ -65,7 +67,13 @@ func (t *Tailer) process(p *pass, w *work) {
 		t.openProblem(p, w.path, tr, err)
 		return
 	}
-	defer f.Close()
+	// An archive read over several polls keeps its file open (archive).
+	kept := false
+	defer func() {
+		if !kept {
+			f.Close()
+		}
+	}()
 	if !ownerOK(meta, w.user.ID) {
 		t.standing(p, ProblemOwnerMismatch, w.path, sessionOf(tr), fmt.Sprintf("file owner %q is not the root's user %q", meta.owner, w.user.ID))
 		return
@@ -75,6 +83,10 @@ func (t *Tailer) process(p *pass, w *work) {
 		return
 	}
 	delete(t.reported, w.path)
+	if t.arch != nil && t.arch.path == w.path {
+		// Still there and still ours to read; see Poll.
+		p.archSeen = true
+	}
 
 	if tr == nil {
 		u := w.user
@@ -103,11 +115,20 @@ func (t *Tailer) process(p *pass, w *work) {
 		t.dirty = true
 		return
 	}
+	if mode == modeZstd && t.arch != nil && t.arch.path != w.path {
+		// One archive is read at a time: only one file and one decoder
+		// are ever held open between polls. This one waits its turn.
+		if !tr.more {
+			tr.more = true
+			t.dirty = true
+		}
+		return
+	}
 	switch mode {
 	case modeTail:
 		t.tail(p, tr, w.parser, f, meta)
 	case modeZstd:
-		t.archive(p, tr, w.parser, f, meta)
+		kept = t.archive(p, tr, w.parser, f, meta)
 	case modeDocument:
 		t.document(p, tr, w.parser, f, meta)
 	}
@@ -212,7 +233,7 @@ func (t *Tailer) prime(tr *tracked, parser Parser, f *os.File, upTo int64) {
 // timestamp" that belongs to old records.
 func quiesce(st *FileState) {
 	st.Lines, st.Unknown, st.Malformed, st.Oversize = 0, 0, 0, 0
-	st.Pending, st.pendOrder, st.hints = nil, nil, nil
+	st.Pending, st.pendOrder, st.hints, st.unknownKinds = nil, nil, nil, nil
 	st.lastTS = time.Time{}
 }
 
@@ -258,6 +279,8 @@ func (t *Tailer) verify(p *pass, tr *tracked, f *os.File, meta fileMeta) {
 }
 
 func (t *Tailer) tail(p *pass, tr *tracked, parser Parser, f *os.File, meta fileMeta) {
+	before := statsOf(tr.st)
+	defer func() { t.account(p, tr, before) }()
 	stop := func() bool { return p.ctx.Err() != nil }
 	res, err := readLines(f, tr.cp.Offset, meta.size, t.o.MaxLine, tr.skipping, &p.budget, stop, func(line []byte) {
 		evs, _ := parser.ParseLine(line, tr.st)
@@ -277,34 +300,116 @@ func (t *Tailer) tail(p *pass, tr *tracked, parser Parser, f *os.File, meta file
 	t.checkDrift(p, tr)
 }
 
-// archive reads a compressed rollout whole. There is nothing to tail: the
-// archive is written once, after the session went idle.
-func (t *Tailer) archive(p *pass, tr *tracked, parser Parser, f *os.File, meta fileMeta) {
-	tr.st = t.newState(tr.path, tr.st.user)
+// archiveRun is an archive that is being read: the open file, its decoder
+// and how far the lines have been handed on. An archive that expands to more
+// than a poll's byte budget is read over several polls, so the run outlives
+// the poll. A Tailer has at most one.
+type archiveRun struct {
+	path        string
+	f           *os.File
+	dec         *zstd.Decoder
+	sc          *lineScanner
+	id          string
+	size, mtime int64
+}
+
+// closeArchive ends the run in progress, if any. Its archive is read again
+// from its checkpoint when it next comes up.
+func (t *Tailer) closeArchive() {
+	if t.arch == nil {
+		return
+	}
+	t.arch.dec.Close()
+	t.arch.f.Close()
+	t.arch = nil
+}
+
+// archive reads a compressed rollout. There is nothing to tail: the archive
+// is written once, after the session went idle. It is read as a stream and
+// charged to the poll's byte budget by what it expands to, so a small file
+// that decompresses to gigabytes costs a poll no more than a plain log of
+// that size would. When the budget runs out the run stays open and the next
+// poll continues it; the checkpoint meanwhile counts decompressed bytes up
+// to the last complete line, which is where a restarted Tailer resumes. It
+// reports whether it kept f.
+func (t *Tailer) archive(p *pass, tr *tracked, parser Parser, f *os.File, meta fileMeta) (kept bool) {
+	run := t.arch
+	same := func(id string, size, mtime int64) bool {
+		return id == meta.id && size == meta.size && mtime == meta.mtime
+	}
+	if run != nil && !same(run.id, run.size, run.mtime) {
+		// Rewritten or replaced while it was being read: what follows in
+		// the old file no longer exists. Start over on the new one.
+		t.closeArchive()
+		run = nil
+		tr.more = false
+	}
+	if run == nil && !tr.more && tr.cp.Offset == meta.size && same(tr.cp.FileID, tr.cp.Size, tr.cp.MTime) {
+		// This very file has been read to its end. It is looked at again
+		// only where metadata lags (statLazy), and there is nothing to do.
+		return false
+	}
+	if run == nil {
+		dec, err := newZstdReader(f)
+		if err != nil {
+			tr.cp = Checkpoint{Offset: meta.size, Size: meta.size, FileID: meta.id, MTime: meta.mtime}
+			tr.more, tr.lazy, tr.lastRead = false, false, p.now.Unix()
+			t.dirty = true
+			t.standing(p, ProblemUnreadable, tr.path, sessionOf(tr), "decompress: "+errText(err))
+			return false
+		}
+		run = &archiveRun{path: tr.path, f: f, dec: dec, sc: newLineScanner(dec, t.o.MaxLine), id: meta.id, size: meta.size, mtime: meta.mtime}
+		if tr.more && tr.cp.Offset > 0 && same(tr.cp.FileID, tr.cp.Size, tr.cp.MTime) {
+			// A run of this same file was cut short (restart, or its
+			// file was out of reach for a poll): the parser state is the
+			// one of the checkpoint, and the lines before it are skipped.
+			run.sc.skip = tr.cp.Offset
+		} else {
+			tr.st = t.newState(tr.path, tr.st.user)
+		}
+		t.arch, kept = run, true
+		p.archSeen = true
+	}
+
+	before := statsOf(tr.st)
+	defer func() { t.account(p, tr, before) }()
 	stop := func() bool { return p.ctx.Err() != nil }
-	oversize, err := readZstdLines(f, t.o.MaxLine, stop, func(line []byte) {
+	oversize, done := run.sc.oversize, run.sc.done
+	err := run.sc.scan(&p.budget, t.o.maxArchive, stop, func(line []byte) {
 		evs, _ := parser.ParseLine(line, tr.st)
 		p.evs = append(p.evs, evs...)
 	})
-	p.budget -= meta.size
-	tr.st.Oversize += oversize
+	tr.st.Oversize += run.sc.oversize - oversize
 	t.dirty = true
-	if errors.Is(err, errStopped) {
-		// Cancelled midway: leave the checkpoint at zero so the archive
-		// is read again. Its records have no log ids (Codex), so the
-		// repeated events carry the same ids as long as the line key is
-		// the same: in this process always, after a restart when the key
-		// is kept (IdentityKey or the key file; keyfile.go).
-		tr.cp = Checkpoint{FileID: meta.id}
-		tr.more = true
-		return
+	if run.sc.done != done {
+		tr.lastRead = p.now.Unix()
 	}
+	if errors.Is(err, errStopped) || errors.Is(err, errPaused) {
+		// More to read: the next poll goes on from here. Should the run be
+		// lost first, the records after the checkpoint are read again;
+		// they have no log ids (Codex), so the repeated events carry the
+		// same ids as long as the line key is the same: in this process
+		// always, after a restart when the key is kept (IdentityKey or
+		// the key file; keyfile.go).
+		tr.cp = Checkpoint{Offset: run.sc.done, Size: meta.size, FileID: meta.id, MTime: meta.mtime}
+		tr.more, tr.lazy = true, false
+		return kept
+	}
+	read := run.sc.read
+	t.closeArchive()
 	tr.cp = Checkpoint{Offset: meta.size, Size: meta.size, FileID: meta.id, MTime: meta.mtime}
 	tr.more, tr.lazy, tr.lastRead = false, false, p.now.Unix()
-	if err != nil {
+	switch {
+	case errors.Is(err, errTooLarge):
+		// Not read again until it changes: what was read stands, the
+		// rest is given up, and that is said once.
+		p.problem(ProblemArchiveAbandoned, tr.path, sessionOf(tr),
+			fmt.Sprintf("archive expands to more than %d bytes; the first %d were read, the rest is not", t.o.maxArchive, read))
+	case err != nil:
 		t.standing(p, ProblemUnreadable, tr.path, sessionOf(tr), "decompress: "+errText(err))
 	}
 	t.checkDrift(p, tr)
+	return kept
 }
 
 // document reads a file that is one JSON document rewritten on every
@@ -320,9 +425,56 @@ func (t *Tailer) document(p *pass, tr *tracked, parser Parser, f *os.File, meta 
 		return
 	}
 	p.budget -= int64(len(b))
+	before := statsOf(tr.st)
 	evs, _ := parser.ParseLine(b, tr.st)
 	p.evs = append(p.evs, evs...)
 	tr.lastRead = p.now.Unix()
+	t.account(p, tr, before)
+}
+
+func statsOf(st *FileState) FormatStats {
+	return FormatStats{Lines: st.Lines, Unknown: st.Unknown, Malformed: st.Malformed, Oversize: st.Oversize}
+}
+
+// account adds what a file's parser state gained since before to the
+// counts of its format, and reports each unknown record type the first
+// time this tailer meets it in that format.
+func (t *Tailer) account(p *pass, tr *tracked, before FormatStats) {
+	st := tr.st
+	now := statsOf(st)
+	d := FormatStats{
+		Lines: gain(now.Lines, before.Lines), Unknown: gain(now.Unknown, before.Unknown),
+		Malformed: gain(now.Malformed, before.Malformed), Oversize: gain(now.Oversize, before.Oversize),
+	}
+	if d != (FormatStats{}) {
+		if t.stats == nil {
+			t.stats = map[string]FormatStats{}
+		}
+		s := t.stats[tr.format]
+		s.Lines, s.Unknown, s.Malformed, s.Oversize = s.Lines+d.Lines, s.Unknown+d.Unknown, s.Malformed+d.Malformed, s.Oversize+d.Oversize
+		t.stats[tr.format] = s
+	}
+	kinds := st.unknownKinds
+	st.unknownKinds = nil
+	for _, kind := range kinds {
+		key := tr.format + "\x00" + kind
+		if _, seen := t.unknownSeen[key]; seen || len(t.unknownSeen) >= maxUnknownNotes {
+			continue
+		}
+		if t.unknownSeen == nil {
+			t.unknownSeen = map[string]struct{}{}
+		}
+		t.unknownSeen[key] = struct{}{}
+		p.problem(ProblemUnknownRecord, tr.path, st.SessionID,
+			fmt.Sprintf("record type %q is not known to the %s parser; such records are counted, not read", kind, tr.format))
+	}
+}
+
+func gain(now, before uint64) uint64 {
+	if now < before {
+		return 0
+	}
+	return now - before
 }
 
 func (t *Tailer) checkDrift(p *pass, tr *tracked) {

@@ -1,7 +1,9 @@
 package daemon
 
 import (
+	"bytes"
 	"context"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,6 +14,7 @@ import (
 	"github.com/thomastysong/thomastysong/hawkbell/internal/event"
 	"github.com/thomastysong/thomastysong/hawkbell/internal/platform"
 	"github.com/thomastysong/thomastysong/hawkbell/internal/procmon"
+	"github.com/thomastysong/thomastysong/hawkbell/internal/transcript"
 )
 
 // TestTranscriptPriming walks the start-at-end rules through restarts, a
@@ -344,4 +347,143 @@ func (r *transcriptRunner) hasAdmitted(dir string) bool {
 		}
 	}
 	return false
+}
+
+func transcriptSurface(t *testing.T, d *daemon) event.SurfaceStatus {
+	t.Helper()
+	for _, s := range d.board.surfaces() {
+		if s.Name == "transcripts" {
+			return s
+		}
+	}
+	t.Fatal("no transcripts surface")
+	return event.SurfaceStatus{}
+}
+
+// A record type the parser does not know (a new release of an agent) must
+// show in the heartbeat: counted per format with every record, announced
+// once per type with its name in the daemon's log, and flagged as schema
+// drift on the transcripts surface. It is not an error of the collector.
+func TestTranscriptUnknownRecordsReachTheHeartbeat(t *testing.T) {
+	f := newFixture(t)
+	home := f.user.Home
+	cwd := filepath.Join(home, "repo")
+	a := filepath.Join(home, ".claude", "projects", "-repo", "a.jsonl")
+	mustWrite(t, a, claudeLines("sa", cwd, "toolu_a", "ls", time.Now()), 0o600)
+	alt := filepath.Join(f.root, "alt-claude")
+	altFile := filepath.Join(alt, "projects", "-repo", "c.jsonl")
+	mustWrite(t, altFile, claudeLines("sc", cwd, "toolu_c", "ls", time.Now()), 0o600)
+	if err := os.Chmod(alt, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	d, _ := f.unitDaemon()
+	var logged bytes.Buffer
+	d.log = slog.New(slog.NewTextHandler(&logged, nil))
+	r := newTranscriptRunner(d)
+	ctx := context.Background()
+	r.step(ctx) // primes
+
+	odd := func(typ, id string) string {
+		return `{"type":"` + typ + `","sessionId":"sa","uuid":"` + id + `","timestamp":"2026-12-01T10:00:00.000Z"}` + "\n"
+	}
+	appendFile(t, a, odd("hologram_frame", "u-1")+odd("hologram_frame", "u-2")+"this is not JSON\n")
+	r.step(ctx)
+
+	const format = transcript.FormatClaude
+	for name, want := range map[string]uint64{
+		"transcript.unknown_record":              1, // one new type
+		"transcript.unknown_records." + format:   2, // two records of it
+		"transcript.malformed_records." + format: 1,
+		"transcript.lines." + format:             3,
+		"transcript.other":                       0,
+	} {
+		if got := d.board.get(name); got != want {
+			t.Errorf("%s = %d, want %d", name, got, want)
+		}
+	}
+	s := transcriptSurface(t, d)
+	if !s.SchemaDrift || s.Errors != 0 || s.Status != "ok" {
+		t.Errorf("transcripts surface = %+v, want schema drift, no errors, status ok", s)
+	}
+	if got := logged.String(); strings.Count(got, "hologram_frame") != 1 || !strings.Contains(got, a) {
+		t.Errorf("log does not name the type and the file once:\n%s", got)
+	}
+
+	// A new root makes the runner prime and replace its tailer, which
+	// forgets what it has announced. The same type is not announced twice.
+	d.procs.set([]procmon.AgentProc{{PID: 42, AgentID: "claude-code", User: event.User{Name: "alice", ID: f.user.UID}, ConfigHome: alt}}, d.users)
+	r.step(ctx)
+	if d.board.get("transcript.primes") != 2 {
+		t.Fatalf("primes = %d", d.board.get("transcript.primes"))
+	}
+	appendFile(t, a, odd("hologram_frame", "u-3"))
+	r.step(ctx)
+	if got := d.board.get("transcript.unknown_record"); got != 1 {
+		t.Errorf("the same type was announced again: transcript.unknown_record = %d", got)
+	}
+	if got := d.board.get("transcript.unknown_records." + format); got != 3 {
+		t.Errorf("transcript.unknown_records.%s = %d, want 3", format, got)
+	}
+	if n := strings.Count(logged.String(), "hologram_frame"); n != 1 {
+		t.Errorf("type logged %d times", n)
+	}
+	// Another new type is.
+	appendFile(t, a, odd("teleport_marker", "u-4"))
+	r.step(ctx)
+	if got := d.board.get("transcript.unknown_record"); got != 2 {
+		t.Errorf("transcript.unknown_record = %d, want 2", got)
+	}
+	if !strings.Contains(logged.String(), "teleport_marker") {
+		t.Error("second type not logged")
+	}
+	if s := transcriptSurface(t, d); s.Errors != 0 {
+		t.Errorf("errors = %d", s.Errors)
+	}
+}
+
+// What the runner announces is bounded however many type names the logs
+// invent, and an archive cut off at its size bound is an error with a
+// counter of its own.
+func TestTranscriptProblemAccounting(t *testing.T) {
+	f := newFixture(t)
+	d, _ := f.unitDaemon()
+	var logged bytes.Buffer
+	d.log = slog.New(slog.NewTextHandler(&logged, nil))
+	r := newTranscriptRunner(d)
+
+	var probs []transcript.Problem
+	for i := 0; i < 4*maxUnknownAnnounced; i++ {
+		probs = append(probs, transcript.Problem{Kind: transcript.ProblemUnknownRecord, Path: "/h/x.jsonl",
+			Detail: "record type \"t" + strings.Repeat("x", i%7) + string(rune('a'+i%26)) + "-" + time.Duration(i).String() + "\" is not known"})
+	}
+	r.handle(nil, probs, nil)
+	if got := d.board.get("transcript.unknown_record"); got != maxUnknownAnnounced {
+		t.Errorf("transcript.unknown_record = %d, want the bound %d", got, maxUnknownAnnounced)
+	}
+	if n := strings.Count(logged.String(), "\n"); n != maxUnknownAnnounced {
+		t.Errorf("%d log lines, want %d", n, maxUnknownAnnounced)
+	}
+	if s := transcriptSurface(t, d); s.Errors != 0 || !s.SchemaDrift {
+		t.Errorf("surface = %+v", s)
+	}
+
+	r.handle(nil, []transcript.Problem{
+		{Kind: transcript.ProblemArchiveAbandoned, Path: "/h/rollout-x.jsonl.zst", Detail: "archive expands to more than 1 bytes"},
+		{Kind: transcript.ProblemTruncated, Path: "/h/y.jsonl"},
+		{Kind: "something_new", Path: "/h/z.jsonl"},
+	}, nil)
+	for name, want := range map[string]uint64{
+		"transcript.archive_abandoned": 1, "transcript.truncated": 1, "transcript.other": 1,
+	} {
+		if got := d.board.get(name); got != want {
+			t.Errorf("%s = %d, want %d", name, got, want)
+		}
+	}
+	if s := transcriptSurface(t, d); s.Errors != 3 {
+		t.Errorf("errors = %d, want 3", s.Errors)
+	}
+	if !strings.Contains(logged.String(), "rollout-x.jsonl.zst") {
+		t.Error("the abandoned archive is not named in the log")
+	}
 }

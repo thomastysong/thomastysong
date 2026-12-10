@@ -68,6 +68,36 @@ host:
   unregisters, the extension), and no `post_install_script` in the package
   files.
 
+**Two things only the extension does.** They follow from who opens the
+state database: under ATC osquery reads the file itself, under the
+extension hawkbell's own code does.
+
+- *Upgrade order.* An ATC query names every column of the tables of the
+  hawkbell version that generated it. osquery cannot prepare that query
+  against a state database that lacks one of the columns ("ATC Table: Error
+  Code: 1 Could not generate data: Could not prepare database" in its log),
+  the whole table reads as empty, and every hawkbell policy that reads it
+  fails on that host. So when a hawkbell version adds a column, **upgrade
+  the sensors first and apply that version's ATC fragment afterwards**;
+  agent options must never be newer than the oldest sensor they reach. The
+  extension serves an older database as far as it goes (a column the file
+  lacks reads as empty), so tier 3 has no such order. No released version
+  has changed the tables yet (state schema 1); the failure was produced by
+  dropping a column from a test database, not by an upgrade.
+- *Whose file it is.* The daemon and the extension refuse, on Linux and
+  macOS, a state database that is not a regular file, is not owned by the
+  account they run as (root), or is writable by group or others, and the
+  same for its directory. ATC has no such check: osquery reads whatever is
+  at the path. A state database that root has made writable for other
+  accounts is therefore refused in tier 3 (the tables read as empty, the
+  policies fail, the host joins "hawkbell sensor unhealthy") and believed
+  in tier 2 until its heartbeat goes stale; the daemon refuses to open such
+  a file at its next start, so the heartbeat does go stale unless someone
+  writes one into the file. Where the integrity of the state database
+  matters, use tier 3. On Windows neither tier checks the file's ACL (read
+  from the code, not run); the installer's ACL on the data directory is the
+  protection there.
+
 Fleet runs scripts without environment variables, so the tier is set in the
 script file itself, next to the download URLs and hashes (`TIER=` in
 `install-hawkbell.sh`, `$Tier` in `install-hawkbell.ps1`); `HAWKBELL_TIER` only
@@ -144,9 +174,12 @@ built the packages yourself.
 A missing state database reads as zero rows, under ATC and under the
 extension alike, so a policy "no critical detection exists" would pass on a
 host where the sensor was never installed, has stopped, or had its database
-deleted. Every hawkbell policy therefore also requires a fresh
-`hawkbell_health.heartbeat` (built with `state.PolicySQLWithin`), and two
-windows are used:
+deleted. A database that is there but cannot be used reads as zero rows
+too: a damaged file in both tiers, and under the extension also a file or
+directory that another account could have written (the extension logs the
+reason, at most once per ten minutes). Every hawkbell policy therefore also
+requires a fresh `hawkbell_health.heartbeat` (built with
+`state.PolicySQLWithin`), and two windows are used:
 
 - **"hawkbell - sensor is reporting"** accepts a heartbeat up to **30 minutes**
   old. This is the policy to alert on, and the "hawkbell sensor unhealthy" label
@@ -167,14 +200,31 @@ Under the hood a policy is
 
 ```sql
 SELECT 1 WHERE EXISTS (SELECT 1 FROM hawkbell_health
-                       WHERE heartbeat >= strftime('%Y-%m-%dT%H:%M:%S.000000Z', 'now', '-86400 seconds'))
+                       WHERE heartbeat >= strftime('%Y-%m-%dT%H:%M:%S.000000Z', 'now', '-86400 seconds')
+                         AND heartbeat <= strftime('%Y-%m-%dT%H:%M:%S.000000Z', 'now', '+300 seconds'))
          AND NOT EXISTS (<the violation>);
 ```
+
+The second bound is about the host clock. A heartbeat written while the
+clock was ahead (a boot before time synchronisation, say) is dated in the
+future, and with only the lower bound it would keep every policy green for
+as long as the clock had been ahead, long after the sensor stopped. A
+heartbeat more than 5 minutes ahead of osquery's clock therefore counts as
+no heartbeat, in both windows and in the "hawkbell sensor unhealthy" label.
+A running sensor replaces such a heartbeat at its next beat (every 5
+minutes by default), and `hawkbell doctor` reports one as a failure. The other
+direction needs no rule: a clock that is behind writes old heartbeats, and
+those fail the lower bound.
 
 A host whose hawkbell tables are not loaded at all (extension not running, ATC
 agent options not delivered) cannot run these queries; Fleet shows *no
 response*, which counts as neither pass nor fail. The label **"hawkbell tables
-unavailable"** catches those hosts using only osquery's own tables.
+unavailable"** catches those hosts using only osquery's own tables. A host
+whose tables are loaded but whose state database is damaged or untrusted
+is not in that label: its tables read as empty, its policies fail, and it
+is in **"hawkbell sensor unhealthy"**. One case is left to neither label:
+a query that osquery itself cancels or that fails inside the extension is
+an error, and Fleet shows no response for that one run.
 
 ## Agent options: merge, never replace
 

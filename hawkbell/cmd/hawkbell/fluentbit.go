@@ -113,10 +113,12 @@ func checkFluentBitAPI(ctx context.Context, c *http.Client, api string) ([]fbFin
 	}
 	var metrics struct {
 		Output map[string]struct {
+			Processed     uint64 `json:"proc_records"`
 			Errors        uint64 `json:"errors"`
 			Retries       uint64 `json:"retries"`
 			RetriesFailed uint64 `json:"retries_failed"`
 			Dropped       uint64 `json:"dropped_records"`
+			Retried       uint64 `json:"retried_records"`
 		} `json:"output"`
 	}
 	var se *httpStatusError
@@ -135,6 +137,20 @@ func checkFluentBitAPI(ctx context.Context, c *http.Client, api string) ([]fbFin
 			if o.RetriesFailed > 0 {
 				out = append(out, fbFinding{Code: "shipper.unsafe_config", Status: "warn",
 					Detail: fmt.Sprintf("output %s gave up %d time(s): retries are bounded; set retry_limit: no_limits", name, o.RetriesFailed)})
+			}
+			// Neither counter above moves while a chunk is sent again and
+			// again: with retry_limit no_limits nothing is given up, and a
+			// destination that rejects one record of a bulk request but
+			// answers the request itself with 200 (Elasticsearch,
+			// OpenSearch) leaves no rejected chunk either. What does move
+			// is the number of records sent again; once it passes the
+			// number delivered since Fluent Bit started, the output has
+			// been mostly repeating itself. One sample cannot tell a
+			// destination that was down for long from one that rejects
+			// for good, so the finding names both.
+			if o.Dropped == 0 && o.RetriesFailed == 0 && o.Retried > o.Processed {
+				out = append(out, fbFinding{Code: "shipper.retrying", Status: "warn",
+					Detail: fmt.Sprintf("output %s has sent %d record(s) again in %d retries and delivered %d since Fluent Bit started, with none dropped: either the destination was out of reach for a long time, or it rejects records and Fluent Bit keeps sending them (Elasticsearch and OpenSearch answer a bulk request 200 with an error for each rejected record, so nothing is dropped and storage.keep.rejected keeps no copy). The destination's answer is in Fluent Bit's log; for the es and opensearch fragments, install the index template that is next to them", name, o.Retried, o.Retries, o.Processed)})
 			}
 		}
 	}
@@ -202,7 +218,7 @@ func readFluentBitYAML(path string, b []byte, depth int) ([]fbSection, error) {
 		Service  map[string]any   `yaml:"service"`
 		Pipeline map[string][]any `yaml:"pipeline"`
 	}
-	if err := yaml.Unmarshal(b, &doc); err != nil {
+	if err := unmarshalYAML(b, &doc); err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
 	var out []fbSection
@@ -230,6 +246,20 @@ func readFluentBitYAML(path string, b []byte, depth int) ([]fbSection, error) {
 		out = append(out, more...)
 	}
 	return out, nil
+}
+
+// unmarshalYAML is yaml.Unmarshal that never panics. The decoder turns its
+// own failures into errors but lets a runtime panic through, and it has
+// one: a merge key ("<<") in a mapping that also uses a mapping or a
+// sequence as a key makes it hash that value. Doctor reads a file the
+// operator names and must report it as unreadable instead.
+func unmarshalYAML(b []byte, v any) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("malformed YAML (the decoder failed: %v)", r)
+		}
+	}()
+	return yaml.Unmarshal(b, v)
 }
 
 func lowerProps(m map[string]any) map[string]string {

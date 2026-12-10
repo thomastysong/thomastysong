@@ -33,7 +33,9 @@ func TestTailCodexZstdArchive(t *testing.T) {
 	writeFile(t, arch, string(zstdBytes(t, lines(codexMain...)+`{"timestamp":"2026-11-01T10:00:20.000Z","type":"event_msg","payload":{"type":"user_message","message":"unterminated tail`)))
 	tl := e.tailer()
 	evs, probs := mustPoll(t, tl)
-	if len(probs) != 0 {
+	// codexMain ends with three records of made-up types; each is named
+	// once, and nothing else is wrong with the archive.
+	if n := len(unknownNotes(probs)); n != 3 || len(probs) != 3 {
 		t.Fatalf("problems: %+v", probs)
 	}
 	if len(evs) != 19 {

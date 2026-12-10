@@ -98,11 +98,17 @@
 //     streams no consumer reads, then unread data (activity first, detections
 //     last), and every unread byte dropped is reported as a health.error with
 //     reason outbox.dropped_unshipped and counted. The newest segment of a
-//     stream is never removed. shipper_lag_bytes is the unread total.
+//     stream is never removed by the cap, and by age only once its hour is
+//     over (nothing is appended to it after that), under the same rule as
+//     any other segment: read by every consumer of its stream, or read by
+//     none. shipper_lag_bytes is the unread total.
 //   - Shippers: sink.NewShipper over the outbox for output.forward and
 //     output.otlp (experimental), checkpoints under the checkpoint directory.
 //   - Local ring: sink.Files under <data>/local (0700, files 0600), pruned by
-//     retention.local and retention.local_bytes. It is never tailed.
+//     retention.local and retention.local_bytes. It is never tailed. The
+//     last segment of a stream that has gone silent expires with its age
+//     like the others; only retention.local_bytes always spares the newest
+//     segment of each stream.
 //   - State: state.Store at <data>/state.db; the pipeline applies records;
 //     the daemon runs Prune on the heartbeat interval and MarkScan.
 //   - Pipeline: engine.New in daemon mode, Tick about every second.

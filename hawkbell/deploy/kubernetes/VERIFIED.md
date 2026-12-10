@@ -1,5 +1,24 @@
 # deploy/kubernetes: verification record
 
+Four dated records, oldest first; each describes the tree as it was that
+day and was left as recorded.
+
+| Date | What ran | Where |
+|---|---|---|
+| 2026-11-12 | the manifests under Docker, before the rename | "Results" |
+| 2026-11-12 | the same after the rename | "Rerun after the rename" |
+| 2026-11-27 | the manifests of commit 1e07b36 under a real kubelet | "Under a kubelet" |
+| 2026-12-10 | the manifests as changed after that run, under Docker only | "After the changes, under Docker" |
+
+**The manifests in their present form have not run under a kubelet.** The
+kubelet run found that the DaemonSet of commit 1e07b36 did not start; what
+it then verified, it verified with one line of the ConfigMap changed by
+hand. That change and three others were made in the tree afterwards and
+were checked under Docker, with the data volume owned as a kubelet makes
+it. The first two records mounted the data volume owned by the sensor's
+own uid (`--tmpfs ...:uid=65532,gid=65532,mode=0700`), which is why they
+passed.
+
 Recorded before the rename from the working name spoor to hawkbell: commands, paths and names below use the old name.
 
 Captured 2026-11-12 (re-run after the review fixes: the seccomp profile,
@@ -304,3 +323,264 @@ The two gap bullets above and the sentence "Records are `integrity: user`"
 describe the earlier run and were left as recorded.
 
 Not rerun: `kubeconform` (not installed here, as noted above).
+
+## Under a kubelet (2026-11-27, commit 1e07b36)
+
+The built release was run on a single-node Kubernetes cluster, twice: the
+second run repeated the first from copies of its scripts and added
+controls. The cluster was removed afterwards. The scripts and logs of the
+two runs are not part of the source tree; the numbers below are the ones
+they recorded.
+
+### Test bed
+
+kind v0.29.0 with the node image `mirror.gcr.io/kindest/node:v1.33.1`:
+Kubernetes 1.33.1, containerd 2.1.1, runc 1.3.0, libseccomp 2.5.4, one
+node, cgroup v1 with the systemd cgroup driver, Linux 6.18.44 (the same
+VM as above), no AppArmor, SELinux not enabled. kind needed containerd's
+`restrict_oom_score_adj = true` because the VM has no `CAP_SYS_RESOURCE`.
+The image was the repository `Dockerfile` at 1e07b36, built from a
+vendored copy of the commit (`hawkbell 0.0.0-dev (1e07b36463e2...)`; 39.2
+MB in Docker, 10.4 MB in containerd) and loaded into the node with
+`docker save` and `ctr images import`.
+
+### What did not work at that commit
+
+1. **The DaemonSet did not start.** `kubectl apply -k .` as committed:
+   restartCount 3 within 45 s, exit code 1 each time,
+   `chmod /var/lib/hawkbell: operation not permitted`. The kubelet creates
+   an `emptyDir` owned by root with mode 0777, and the daemon sets the mode
+   of its data directory, which only the owner may do. With `data_dir:
+   /var/lib/hawkbell/data` in the ConfigMap the pod was Ready within
+   seconds with 0 restarts. Outside the cluster, `docker run` with
+   `--tmpfs /var/lib/hawkbell:uid=0,mode=0777` (or `gid=65532,mode=2777`)
+   failed the same way.
+2. **The in-image daemon did not start on a mounted volume, silently.** A
+   pod from the `in-image/Dockerfile.example` layout with a read-only
+   root, an `emptyDir` at `/var/lib/hawkbell` and `fsGroup`: the daemon
+   stopped at start for the same reason, the pod stayed Ready, and no
+   finding was written. With `data_dir` in a subdirectory it worked, with
+   and without `fsGroup`.
+3. **The Fluent Bit fragment parsed nothing.**
+   `deploy/fluent-bit/kubernetes.yaml` as committed routed 0 of 16 log
+   lines by kind (0 of 44 in the second run): it parsed the key
+   `message`, and the `cri` parser stores the line in `log`. With
+   `key_name: log`, 13 of 13 stdout records (41 of 41 in the second run)
+   were parsed and routed by kind, with the tail database on a hostPath,
+   and the 3 stderr lines stayed on the input tag.
+4. **The sensor lost its place on a full node.** No `priorityClassName`.
+   2,900m of the node's 4,000m allocatable CPU was unrequested; after a
+   tenant pod took it, a rollout of the DaemonSet left desired 1, ready 0,
+   unavailable 1, the new sensor pod Pending and the tenant pod running.
+   With `priorityClassName: system-node-critical` the sensor preempted it.
+5. **One pod's finding hid the same finding from another pod.** Two pods
+   on the node, same uid and agent, no session id: pod B's install-script
+   agent started 8 s after pod A's and its `curl | sh` 6 s after: 4
+   findings for pod A (2 critical alerts, 2 high findings), 0 for pod B.
+   This is in the rule engine's suppression key for records without a
+   session id, not in anything in this directory, and is not re-tested by
+   the record below.
+6. **Ids change when the pod is replaced.** The same process with the
+   same start time was reported after a rollout with a new `id` and
+   `dedupe`: the key they are derived from is in the `emptyDir`. After a
+   SIGKILL of the sensor inside the same pod (restartCount 1, same
+   volume) the finding came back with the same `id` and `dedupe`. In
+   both cases the finding is written again: what was already reported is
+   kept in memory only.
+7. **In-image hook mode did nothing in a pod that sets `command:`.** Two
+   pods from the same image: without `command:`, 1 daemon process, 1
+   heartbeat, 1 `detection.finding`; with `command: ["sleep",
+   "infinity"]`, Ready, 0 daemon processes, the hook exits 0 with nothing
+   on stdout or stderr, 0 lines in the container log, and 1 event in the
+   user's spool that nothing reads. A pod with `args:` only ran the daemon
+   (1 process, 1 heartbeat).
+8. **Findings name the workload by `container.id` and `container.pod_uid`
+   only.** Pod metadata a log agent adds is the sensor pod's.
+
+### What held, with `data_dir` moved to a subdirectory by hand
+
+- The API server accepted the manifests: `kubectl apply -k
+  --dry-run=server --validate=strict`, 4 objects, no warning.
+- Pod Security Standards: a namespace enforcing `baseline` rejected the
+  pod (host namespaces, the two capabilities, AppArmor `Unconfined`,
+  `seLinuxOptions`), `restricted` rejected it (additionally
+  `allowPrivilegeEscalation`), `privileged` admitted it with no warning.
+- The running sensor: Uid and Gid 65532, CapPrm = CapEff = CapBnd =
+  `0000000000080004`, CapAmb 0, NoNewPrivs 0; `Seccomp: 2` with 1 filter
+  (runc with libseccomp 2.5.4 accepted the profile's syscall names); the
+  node's pid namespace, its own network namespace, root mount `ro`, no
+  service-account token mount, 0 listening sockets (the same command
+  counted 5 for coredns), Ready with 0 restarts. The file capabilities
+  survived `docker build`, `docker save`, `ctr import` and containerd's
+  overlayfs snapshotter.
+- Seccomp under containerd: a uid-65532 probe with the sensor's file
+  capabilities and security context, against a uid-0 process in another
+  pod: `ptrace_attach`, `process_vm_writev`, `process_vm_readv`,
+  `pidfd_getfd` and `kcmp` all `ok` under `RuntimeDefault`, all `EPERM`
+  under `hawkbell/node-sensor.json`; `environ_read=ok` and
+  `mem_open_write=EACCES` under both.
+- Intended failures: without the profile file on the node the pod stays in
+  `CreateContainerError` ("cannot load seccomp profile ... no such file or
+  directory"); with only one of the two capabilities, `exec
+  /usr/bin/hawkbell: operation not permitted`, exit 255,
+  CrashLoopBackOff.
+- With `allowPrivilegeEscalation: false` the sensor still started with
+  CapEff `0x80004` and NoNewPrivs 1, as under Docker; the manifest keeps
+  `true`.
+- An agent in another pod was seen and attributed: `container.id` equal to
+  the pod's containerd id, `container.runtime` `containerd`,
+  `container.pod_uid` equal to the pod's UID, `user.id` 1000, the session
+  id and the markers `CLAUDECODE` and `CLAUDE_CODE_SESSION_ID` read from
+  the uid-1000 child's environ, `integrity` `root`.
+- Records in `kubectl logs`: every stdout line was one `v: 1` record (19
+  of 19 in the second run) and the daemon's own log was JSON on stderr (3
+  lines). The sensor wrote HB-EXEC-001 (high), HB-EXEC-008, HB-PROC-001,
+  HB-PROC-002, HB-PROC-004 and HB-AGENT-008 for the agent in the other
+  pod. `host.id` and `host.name` were the node's name. A sensor with the
+  `standard` profile wrote 31 heartbeats at 300 to 301 s intervals, each
+  with processes `degraded/exec_source_poll`, `procs_unreadable: 0` and
+  coverage `blind` for claude-code.
+- `kubectl exec ... hawkbell scan --host-root /proc/<pid>/root --json` as
+  uid 65532 read a 0600 `~/.claude.json` in a 0700 home (an MCP server,
+  user dev/1000) and stamped the container id, runtime and pod UID on its
+  records. The same scan reported `complete: false` with one denial,
+  "denied (file not owned by the expected user):
+  /etc/codex/requirements.toml", for the root-owned file that `hawkbell
+  hooks install --scope managed` writes; that was noted and not followed
+  up.
+- In-image hook mode in a pod with no volume and no `command:`: hook exit
+  0 with nothing on stdout or stderr, HB-EXEC-001 (high) on the pod's
+  stdout, `integrity: user`, user dev/1000.
+- `hawkbell export kubernetes --out DIR` wrote 11 files; `diff -r` against
+  the commit's `deploy/kubernetes` reported only `VERIFIED.md` missing.
+- Delete and rollout: pod delete took 0.9 s (1.1 s in the second run)
+  with a final heartbeat and `hawkbell stopped`; a rollout restart 1.4 s
+  (1.6 s); after `kubectl delete -k` the pod directory with the
+  `emptyDir`, the log directories and all processes were gone, leaving
+  the seccomp profile and the image.
+
+### Measurements
+
+| What | Result |
+|---|---|
+| CPU and memory of the sensor, four 30 s phases (cgroup counters) | agent present and quiet 14m / 21Mi; plus 1,000 idle node processes 20m / 29Mi; plus about 20 agent children per second 24m / 29Mi; no agent, 1,000 processes 17m / 30Mi; peak 31Mi; VmRSS 39 to 44 MB (second run: 12 to 21m, at most 30Mi). Requests are 50m / 64Mi, the limit 512Mi |
+| `emptyDir` use after that load | 412K (`sizeLimit: 1Gi`) |
+| Share of an agent's children recorded at the 200 ms poll, by lifetime (40 children each, 100 to 299 ms apart) | 20 ms 12%, 50 ms 32%, 100 ms 40%, 150 ms 80%, 250 ms 100%, 400 ms 100% |
+
+### Not run
+
+cgroup v2 and private cgroup namespaces; AppArmor and SELinux (the API
+server accepted both fields, the runtime had nothing to apply them to);
+CRI-O; the kubelet's cgroupfs driver; user-namespaced pods (`hostUsers:
+false` fails in kind in a hook of the node image); more than one node
+(`maxUnavailable: 10%`, per-node host ids); `emptyDir` `sizeLimit`
+eviction against the retention caps; kubelet log rotation with the log
+agent down.
+
+## After the changes, under Docker (2026-12-10)
+
+Changes made in the tree after the kubelet run, each for one of the
+numbered items above:
+
+| Item | Change |
+|---|---|
+| 1 | `configmap.yaml`: `data_dir: /var/lib/hawkbell/data` |
+| 2 | `in-image/Dockerfile.example` and the devcontainer Feature: the same `data_dir`; `in-image/hawkbell-entrypoint.sh` exits 1 when the daemon stops while starting, instead of running the command without it |
+| 3 | `deploy/fluent-bit/kubernetes.yaml` rewritten (its record is in `deploy/fluent-bit/VERIFIED.md`) |
+| 4 | `daemonset.yaml`: `priorityClassName: system-node-critical` |
+| 6, 7, 8 | described in `README.md` and in the comments of the manifests; no change in behaviour |
+
+**None of this has run under a kubelet**: the cluster was gone and its
+node image could not be fetched again on the disk that was left. What was
+run instead, on the same VM (Docker 29.9.2, runc, cgroup v1, Linux
+6.18.44), from an uncommitted tree on top of 1e07b36:
+
+### The DaemonSet's pod spec on a volume owned as a kubelet makes it
+
+`test/e2e/container_test.go` now mounts the data volume as
+`--tmpfs /var/lib/hawkbell:uid=0,gid=0,mode=0777`. The image was built by
+the test from the repository `Dockerfile`.
+
+```
+HAWKBELL_E2E_CONTAINER=1 go test -tags e2e ./test/e2e -run 'TestContainerNodeSensor' -v -count=1
+--- PASS: TestContainerNodeSensor (47.67s)
+    --- PASS: TestContainerNodeSensor/image (0.53s)
+    --- PASS: TestContainerNodeSensor/refuses_to_start_without_both_capabilities (0.78s)
+    --- PASS: TestContainerNodeSensor/capabilities_are_effective_for_the_non-root_sensor (0.00s)
+    --- PASS: TestContainerNodeSensor/finds_the_in-container_agent_and_attributes_it (0.55s)
+    --- PASS: TestContainerNodeSensor/container_scan_refuses_planted_symlink_escapes (0.21s)
+    --- PASS: TestContainerNodeSensor/seccomp_profile_stops_ptrace-class_control_of_root_processes (0.98s)
+    --- PASS: TestContainerNodeSensor/shipped_ConfigMap_configuration_runs (0.71s)
+    --- PASS: TestContainerNodeSensor/no_new_privs_(observation) (0.34s)
+EVIDENCE sensor process (host pid 4484): Uid="65532\t65532\t65532\t65532" CapPrm=0000000000080004 CapEff=0000000000080004 CapBnd=0000000000080004 CapAmb=0000000000000000 NoNewPrivs=0
+EVIDENCE scan of /proc/<workspace pid>/root as uid 65532: files=3 denied=13 skipped=3 errors=0; canary-5abbcf940f2b absent from the output
+EVIDENCE ledger: paths refused below the directory links (denied, path resolves outside its root): map[.copilot:4 .gemini:8]
+EVIDENCE same probe under deploy/kubernetes/seccomp/node-sensor.json: Uid=65532 65532 65532 65532 CapEff=0000000000080004 environ_read=ok mem_open_write=EACCES mem_open_read=ok ptrace_attach=EPERM process_vm_writev=EPERM process_vm_readv=EPERM pidfd_getfd=EPERM kcmp=EPERM
+EVIDENCE shipped config: 2 heartbeat(s), last at shutdown: host.id=node-e2e-5abbcf940f2b surfaces=map[hooks:ok/ outbox:ok/ processes:degraded/exec_source_poll scan:disabled/config transcripts:disabled/config]
+```
+
+The other evidence lines are as in the rerun above, except the scan
+counts, which were `denied=12` and `.gemini:7` on 2026-11-12 (one more
+path refused below the planted `.gemini` link; why was not looked into).
+
+The same image with the DaemonSet's flags and the ConfigMap's
+configuration, started by hand on three volume shapes, before and after
+the change of `data_dir` (state after 3 s, heartbeats on stdout):
+
+| `data_dir` | Volume | Result |
+|---|---|---|
+| `/var/lib/hawkbell` (as at 1e07b36) | `uid=0,gid=0,mode=0777` (kubelet `emptyDir`) | exited 1, 0 heartbeats, `chmod /var/lib/hawkbell: operation not permitted` |
+| `/var/lib/hawkbell` | `uid=0,gid=65532,mode=2777` (with `fsGroup`) | exited 1, 0 heartbeats, the same message |
+| `/var/lib/hawkbell` | `uid=65532,gid=65532,mode=0700` (the earlier test's) | running, 1 heartbeat |
+| `/var/lib/hawkbell/data` | `uid=0,gid=0,mode=0777` | running, 1 heartbeat |
+| `/var/lib/hawkbell/data` | `uid=0,gid=65532,mode=2777` | running, 1 heartbeat |
+| `/var/lib/hawkbell/data` | `uid=65532,gid=65532,mode=0700` | running, 1 heartbeat |
+
+### In-image hook mode on mounted volumes
+
+`TestContainerInImageVolumes` builds `in-image/Dockerfile.example` (its
+`FROM` replaced by the test's workspace image with a uid-1000 user added,
+and the release download by the binary under test; the rest as shipped)
+and runs it as uid 1000:
+
+```
+HAWKBELL_E2E_CONTAINER=1 go test -tags e2e ./test/e2e -run 'TestContainerInImage' -v -count=1
+--- PASS: TestContainerInImageHookMode (7.34s)
+--- PASS: TestContainerInImageVolumes (10.99s)
+    --- PASS: TestContainerInImageVolumes/no_volume (1.29s)
+    --- PASS: TestContainerInImageVolumes/read-only_root,_emptyDir (1.30s)
+    --- PASS: TestContainerInImageVolumes/read-only_root,_emptyDir_with_fsGroup (1.37s)
+    --- PASS: TestContainerInImageVolumes/data_dir_on_the_mount_point_stops_the_container:_uid=0,gid=0,mode=0777 (1.32s)
+    --- PASS: TestContainerInImageVolumes/data_dir_on_the_mount_point_stops_the_container:_uid=0,gid=1000,mode=2777 (1.33s)
+EVIDENCE no volume: /var/lib/hawkbell 1000:1000 700; /var/lib/hawkbell/data 1000:1000 711; /var/lib/hawkbell/data/spool 1000:1000 711
+EVIDENCE read-only root, emptyDir: /var/lib/hawkbell 0:0 777; /var/lib/hawkbell/data 1000:1000 711; /var/lib/hawkbell/data/spool 1000:1000 711
+EVIDENCE read-only root, emptyDir with fsGroup: /var/lib/hawkbell 0:1000 2777; /var/lib/hawkbell/data 1000:1000 711; /var/lib/hawkbell/data/spool 1000:1000 711
+EVIDENCE in-image detection on container stdout: type=detection.finding rule=HB-EXEC-001 severity=high user=map[id:1000 name:dev] integrity=user
+```
+
+The last line was printed for each of the three layouts, with the hook's
+stdout and stderr empty. In the two last subtests the image's
+configuration was replaced by one with `data_dir: /var/lib/hawkbell`: the
+container exited 1, with the daemon's `operation not permitted` message
+and the wrapper's `hawkbell-entrypoint: the hawkbell daemon stopped while
+starting` in its log. At 1e07b36 the wrapper went on to run the command
+without a daemon (item 2: the pod stayed Ready).
+
+`packaging/kubelet_test.go` (no container needed) holds the manifests to
+this: `data_dir` strictly below the `emptyDir`'s mount path in the
+ConfigMap and in both in-image examples, no `fsGroup` advice, the
+priority class, and the wrapper's behaviour with a daemon that exits 1,
+exits 0, keeps running, is disabled or is missing.
+
+### Not verified for the present manifests
+
+- Anything under a kubelet, containerd or CRI-O. In particular the
+  DaemonSet with `priorityClassName: system-node-critical` has not been
+  sent to an API server (the field was applied by hand in the kubelet
+  run, where the sensor then preempted the tenant pod; clusters whose
+  quota restricts the `system-` classes were not tried).
+- The wrapper sees a daemon that stops within `HAWKBELL_START_WAIT`
+  (default 1 s; the daemon's start-up failure took 7 to 9 ms here). A
+  daemon that stops later is not noticed.
+- The devcontainer Feature was not run with the devcontainer CLI.
+- Everything under "Not run" in the kubelet record.

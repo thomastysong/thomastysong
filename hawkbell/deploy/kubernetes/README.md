@@ -1,23 +1,35 @@
 # hawkbell on Kubernetes and in containers
 
 Two ways to watch AI coding agents that run in containers, and a list of
-places where neither works. What is stated here as verified was run with
-Docker 29.9.2 on a Linux 6.18 VM (runc, overlayfs, cgroup v1, no AppArmor or
-SELinux); the captured results are in `VERIFIED.md` next to this file in the
-source tree (`test/e2e/container_test.go`; last run after the rename: 4
-tests and 8 subtests passed). Nothing here has run under a kubelet, on
-containerd's or CRI-O's runtime, or on cgroup v2. The e2e test reproduces
-the pod spec with `docker run` flags it reads from `daemonset.yaml`
-(`--pid=host`, the user, the added capabilities, `--read-only`, the
-seccomp profile). `packaging/packaging_test.go` checks the manifests
-(`TestDaemonSet`, `TestSeccompProfile`) and loads the ConfigMap's
-configuration with the daemon's own loader. An earlier version of the
-manifests passed `kubeconform -strict` against the Kubernetes 1.31.0
-schemas (VERIFIED.md). That run predates the switch of `seccompProfile`
-to `Localhost`, the `HAWKBELL_HOST_NAME` variable and the rename from the
-working name spoor, and was not repeated: the shipped manifests have not
-been checked against the API schemas. `appArmorProfile` needs Kubernetes
-1.30 or later.
+places where neither works. Two kinds of run stand behind what is stated
+here as verified; the captured results of both are in `VERIFIED.md` next to
+this file in the source tree.
+
+- **Under a kubelet, on 2026-11-27**: the manifests of commit 1e07b36 on a
+  single-node kind cluster (Kubernetes 1.33.1, containerd 2.1.1, runc
+  1.3.0, cgroup v1 with the systemd cgroup driver, no AppArmor or SELinux).
+  The DaemonSet as it was then did not start (the data directory, below);
+  with `data_dir` moved to a subdirectory it ran, and what this page marks
+  "under a kubelet" was seen in that run.
+- **Under Docker 29.9.2** on a Linux 6.18 VM (runc, overlayfs, cgroup v1,
+  no AppArmor or SELinux), with `test/e2e/container_test.go`: the test
+  reproduces the pod spec with `docker run` flags it reads from
+  `daemonset.yaml` (`--pid=host`, the user, the added capabilities,
+  `--read-only`, the seccomp profile) and mounts the data volume with the
+  owner and mode a kubelet gives an `emptyDir` (root, 0777).
+
+The manifests changed after the kubelet run: the data directory, the
+`priorityClassName` and the in-image entrypoint. **In their present form
+they have run under Docker only, not under a kubelet.** Nothing has run on
+CRI-O, on cgroup v2, with AppArmor or SELinux enforcing, with the kubelet's
+cgroupfs driver, or on more than one node.
+
+`packaging/packaging_test.go` and `packaging/kubelet_test.go` check the
+manifests and load the ConfigMap's configuration with the daemon's own
+loader. A Kubernetes 1.33.1 API server accepted the manifests of commit
+1e07b36 (`kubectl apply -k --dry-run=server --validate=strict`: 4 objects,
+no warning); the `priorityClassName` field added since has not been
+through an API server. `appArmorProfile` needs Kubernetes 1.30 or later.
 
 ```
 # on every Linux node first (section 1, "Seccomp profile"):
@@ -45,16 +57,27 @@ Every process on the node, through the host pid namespace: agent roots
 (`agent.process.start`: agent id, pid, uid, executable, risky flags such as
 `--dangerously-skip-permissions`), their children (`process.exec` with the
 agent's session id and marker variables read from `/proc/<pid>/environ`),
-and the container each one runs in (`container.id`, `container.runtime`, from
-`/proc/<pid>/cgroup`). Rules run on these records; detections, sensor health
-with per-agent coverage, and session summaries go to stdout. With the default
-`minimal` privacy profile process activity stays in the pod's local ring;
-`standard` ships it, redacted.
+and the container each one runs in (`container.id`, `container.runtime` and
+the pod's UID in `container.pod_uid`, from `/proc/<pid>/cgroup`). Rules run on
+these records; detections, sensor health with per-agent coverage, and session
+summaries go to stdout. With the default `minimal` privacy profile process
+activity stays in the pod's local ring; `standard` ships it, redacted.
+
+A record names the workload by those three fields and nothing else: no pod
+name, namespace or labels. The sensor has no API token to look them up, and
+a log agent's Kubernetes metadata describes the pod whose log it reads,
+which is the sensor's. Join `container.pod_uid` (or `container.id`) with
+the pod inventory your SIEM already has: the pod UID is `metadata.uid` in
+the Kubernetes API, and Fluent Bit's `kubernetes` filter documents it as
+`kubernetes.pod_id` on the workload's own logs. No such join was run here.
 
 Verified (VERIFIED.md): a fake Claude Code running as uid 1000 inside another
 container was reported with its container id, uid, risky flag, and the
 session id and markers of its child, by a sensor running as uid 65532 with
-only the two capabilities below.
+only the two capabilities below. Under a kubelet (commit 1e07b36 with the
+data directory moved): the same for an agent in another pod, with
+`container.id` equal to the pod's containerd id, `container.runtime`
+`containerd` and `container.pod_uid` equal to the pod's UID.
 
 ### Why the pod spec looks like this
 
@@ -67,11 +90,12 @@ only the two capabilities below.
 | file capabilities on the binary | for a non-root process, exec grants capabilities only from the binary's file capabilities (or the ambient set), so `add` alone leaves the effective set empty. The image's `/usr/bin/hawkbell` carries `cap_dac_read_search,cap_sys_ptrace=ep`, set in the Dockerfile's build stage (`packaging/container/filecap`). Verified: the attribute survives `COPY --from` into the final image, and the running sensor has CapPrm = CapEff = `0x80004` (exactly those two). |
 | `allowPrivilegeEscalation: true` | `false` sets no_new_privs, which is meant to stop exec from granting file capabilities. Under Docker the sensor still got both (runc had put them in the permitted set before exec, and no_new_privs intersects with it); that is a runtime detail this deployment does not rely on. |
 | both capabilities in the bounding set, or no start | with the effective bit set, the kernel refuses to execute a binary whose file capabilities it cannot grant in full. Verified: without them, or with only one, `exec /usr/bin/hawkbell: operation not permitted`. A misconfigured sensor crash-loops instead of running blind. |
-| `readOnlyRootFilesystem`, `emptyDir` at `/var/lib/hawkbell` (`sizeLimit: 1Gi`) | the outbox, local ring and state database live as long as the pod; records leave through stdout. |
+| `readOnlyRootFilesystem`, `emptyDir` at `/var/lib/hawkbell` (`sizeLimit: 1Gi`), `data_dir: /var/lib/hawkbell/data` | the kubelet creates an `emptyDir` owned by root with mode 0777 (root and the group with mode 2777 under `fsGroup`), and the daemon sets the mode of its data directory, which only the owner may do. With `data_dir` on the mount point the daemon stopped at every start with `chmod /var/lib/hawkbell: operation not permitted` (under a kubelet at commit 1e07b36: 3 restarts in 45 s). So the data directory is a subdirectory the daemon creates for itself (mode 0711, owner 65532; run in this form under Docker on a root 0777 mount, not under a kubelet). The outbox, local ring, state database and the key that record ids are derived from live as long as the pod; records leave through stdout. A new pod (rollout, eviction, node drain) starts with a new key: findings it reports again for agent processes that are still running have a new `id` and `dedupe`, so a destination that deduplicates on `id` keeps both. A container restart inside the same pod keeps the volume and the ids (under a kubelet: same `id` and `dedupe` after a SIGKILL of the sensor). |
+| `priorityClassName: system-node-critical` | without a priority class the sensor pod has priority 0 and no claim to its node. Under a kubelet at commit 1e07b36, on a node whose spare CPU a tenant pod had taken, a rollout left the new sensor pod Pending (desired 1, ready 0) while the tenant pod ran; with `system-node-critical` the sensor preempted it. The class is built in and is what node agents such as kube-proxy use. A `ResourceQuota` scoped to priority classes can refuse it in a namespace: the pod is then not created at all, so check that the DaemonSet's `numberUnavailable` is 0 after `kubectl apply` (clusters that restrict the `system-` classes outside `kube-system` were not tried here; a `PriorityClass` of your own with a high value does the same job). |
 | no `hostPath`, `automountServiceAccountToken: false`, `hostNetwork: false` | nothing of the node's file system is mounted, the pod holds no API token, and nothing listens. Without the host network namespace the Linux process connector does not deliver, so the sensor polls `/proc` (200 ms while an agent runs, 2 s otherwise; heartbeat surface `processes: degraded/exec_source_poll`): processes shorter than the poll interval can be missed. |
 | `appArmorProfile: Unconfined`, `seLinuxOptions.type: spc_t` | container default profiles allow ptrace-class reads only toward peers under the same profile, which would hide other containers' `environ` (containerd's AppArmor template). UNVERIFIED: the test node has neither AppArmor nor SELinux. |
 | namespace labelled `pod-security.kubernetes.io/enforce: privileged` | hostPID and these two capabilities are outside the Pod Security Standards' baseline. Keep nothing else in the namespace. |
-| `HAWKBELL_HOST_ID` and `HAWKBELL_HOST_NAME` from `spec.nodeName` | the container has no machine id of its own, and its kernel host name is the pod's name. With both set, `host.id` and `host.name` in records are the node's name (internal/platform/hostid.go); the log pipeline adds pod metadata. The container test set `HAWKBELL_HOST_ID` only (`host.id` verified); `HAWKBELL_HOST_NAME` is covered by unit tests. |
+| `HAWKBELL_HOST_ID` and `HAWKBELL_HOST_NAME` from `spec.nodeName` | the container has no machine id of its own, and its kernel host name is the pod's name. With both set, `host.id` and `host.name` in records are the node's name (internal/platform/hostid.go; under a kubelet both were the node name). Pod metadata a log agent adds is the sensor pod's, not the watched workload's ("What it sees"). The container test set `HAWKBELL_HOST_ID` only; `HAWKBELL_HOST_NAME` is also covered by unit tests. |
 
 ### What a compromised sensor can do
 
@@ -115,10 +139,15 @@ Kubernetes reads `Localhost` profiles from the kubelet's seccomp directory
 the file must be on every Linux node before the DaemonSet starts: put it in
 the node image or the node bootstrap, or distribute it with the Security
 Profiles Operator (a `SeccompProfile` with the same rules; then set
-`localhostProfile` to the path the operator reports). Not run under a
-kubelet here. A pod on a node without the file should stay in
-`CreateContainerError` (Kubernetes' documented behaviour for a missing
-`Localhost` profile, not observed here), which is the intended failure.
+`localhostProfile` to the path the operator reports; the operator was not
+run here). Under a kubelet (commit 1e07b36, containerd 2.1.1, runc 1.3.0
+with libseccomp 2.5.4) the profile was applied in filter mode, and a
+uid-65532 probe with the sensor's capabilities got `EPERM` for `ptrace`,
+`process_vm_readv`, `process_vm_writev`, `pidfd_getfd` and `kcmp` against a
+root process in another pod, where containerd's `RuntimeDefault` allowed
+all five. A pod on a node without the file stayed in
+`CreateContainerError` ("cannot load seccomp profile ... no such file or
+directory"), which is the intended failure.
 Switching to
 `type: RuntimeDefault` works everywhere and makes a compromised sensor
 root-equivalent on the node (above); do it only knowingly.
@@ -169,9 +198,31 @@ collects them.
   configuration (`output.stdout: true`), a data directory owned by the
   workspace user, and `in-image/hawkbell-entrypoint.sh` as the entrypoint.
 - `in-image/hawkbell-entrypoint.sh`: starts `hawkbell run` next to the image's
-  command so the daemon's stdout is the container's log.
+  command so the daemon's stdout is the container's log. If the daemon
+  stops while starting (an unusable data directory, a configuration it
+  rejects) the wrapper prints why and exits 1 instead of running the
+  command without a sensor; it waits `HAWKBELL_START_WAIT` seconds
+  (default 1) to see that, and does not watch the daemon afterwards.
+  `HAWKBELL_DISABLE=1` runs the command without hawkbell.
 - `in-image/devcontainer-feature/`: the same as a devcontainer Feature
   (SKETCH, not run with the devcontainer CLI).
+
+**The daemon runs only if the wrapper does.** A pod that sets `command:`,
+or `docker run --entrypoint`, replaces the image's ENTRYPOINT: no daemon
+starts, the hooks still exit 0 and append to a spool nobody reads, and the
+container log stays empty (under a kubelet at commit 1e07b36: no daemon, no
+finding). Three ways to keep it:
+
+- set `args:` only (it replaces the image's CMD; the wrapper still runs.
+  Under a kubelet at commit 1e07b36 such a pod ran the daemon);
+- put the wrapper first in `command:`:
+  `["/usr/local/bin/hawkbell-entrypoint.sh", "your", "command"]`;
+- or do without a daemon: `sources.hooks.detect_in_hook: true` makes each
+  hook evaluate the rules itself and append its findings to the spool
+  (`go doc ./internal/hookcmd`, "Modes"), and `hawkbell ci exec`
+  (experimental) wraps one CI command. Neither puts records on the
+  container's stdout: something has to collect the spool. Not run in a
+  container here.
 
 Hook stdout is the agent's control channel (Claude Code adds plain stdout to
 the model's context for some events), so hooks never write records there:
@@ -185,8 +236,22 @@ printed nothing.
 This is telemetry, not a tamper-proof control: anyone who runs commands in
 the container as its user can stop the daemon or change what it reads, and
 its records are `integrity: user`. Records of the last second can be lost
-when the container's main command exits. With a read-only root file system,
-mount a writable volume at `/var/lib/hawkbell` owned by the workspace user.
+when the container's main command exits.
+
+With a read-only root file system, mount a writable volume at
+`/var/lib/hawkbell` and leave `data_dir` on the subdirectory the examples
+use (`/var/lib/hawkbell/data`): the daemon creates it, owned by the user
+it runs as. A Kubernetes `emptyDir` belongs to root, `fsGroup` changes its
+group and not its owner, and the daemon does not start on a data directory
+it does not own. At commit 1e07b36 the examples put `data_dir` on the
+mount point, and in a pod with a read-only root, an `emptyDir` and
+`fsGroup` the daemon stopped at start while the pod stayed Ready with no
+sensor (seen under a kubelet). Run under Docker in the present form, on
+mounts owned as a kubelet makes them (root 0777, and root with the group
+2777): a finding on the container's stdout in both, and with `data_dir`
+put back on the mount point the container exits 1 with the reason in its
+log.
+
 Experimental alternatives: `output.forward` / `output.otlp` shippers to a
 collector Service (not run here); `hawkbell ci exec` for CI jobs.
 

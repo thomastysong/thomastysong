@@ -257,22 +257,40 @@ func (p *Pipeline) stateAdd(out, src *event.Event) {
 	p.stateQ = append(p.stateQ, &c)
 }
 
-// flushState applies the batched state changes; pmu is held.
-func (p *Pipeline) flushState(now time.Time) {
+// applyState writes the batched record changes to the state store; pmu is
+// held. A batch the store refuses is counted and not retried, as before.
+func (p *Pipeline) applyState() {
 	st := p.o.State
-	if st == nil {
-		p.stateQ = nil
+	batch := p.stateQ
+	p.stateQ = nil
+	if st == nil || len(batch) == 0 {
 		return
 	}
-	if len(p.stateQ) > 0 {
-		batch := p.stateQ
-		p.stateQ = nil
-		if err := st.Apply(batch); err != nil {
+	defer func() {
+		// The worker calls this outside a Tick: a store that panics must
+		// not take the daemon down.
+		if r := recover(); r != nil {
+			p.ctr.panics++
 			p.ctr.stateErrors++
 			p.ctr.errors++
-		} else {
-			p.ctr.stateApplied += uint64(len(batch))
 		}
+	}()
+	if err := st.Apply(batch); err != nil {
+		p.ctr.stateErrors++
+		p.ctr.errors++
+		return
+	}
+	p.ctr.stateApplied += uint64(len(batch))
+}
+
+// flushState applies the batched state changes and rewrites the tables
+// that are computed from the pipeline's memory (coverage, agent
+// processes); pmu is held.
+func (p *Pipeline) flushState(now time.Time) {
+	p.applyState()
+	st := p.o.State
+	if st == nil {
+		return
 	}
 	cov := p.coverage(now)
 	for i := range cov {

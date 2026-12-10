@@ -10,9 +10,18 @@ import (
 )
 
 // Exclusions are evaluated before any content processing, on identity
-// fields only (working directory, repository root and remote, account), so
-// an excluded session's prompts and commands are never inspected by this
-// package. Health records are the sensor's own and are never excluded.
+// fields only (working directory, the directory the session started in,
+// repository root and remote, account), so an excluded session's prompts
+// and commands are never inspected by this package. Health records are the
+// sensor's own and are never excluded.
+//
+// Excluded decides from the record alone. Two things it cannot know are
+// the callers' to add: which repository a directory belongs to (records
+// carry no remote, see ExcludedRemote) and whether an earlier record of
+// the session was excluded (the hook and the pipeline each remember the
+// sessions they excluded). Paths are compared as text; only the hook,
+// which runs as the account, also matches what a path resolves to through
+// symbolic links.
 //
 // Glob syntax: "*", "?" and "[...]" match within one path segment, "**"
 // matches any number of segments, a leading "~/" is the acting user's
@@ -67,14 +76,112 @@ func (p *Policy) Excluded(e *event.Event) (excluded bool) {
 		}
 	}
 	if len(ex.Repos) > 0 && e.Repo != nil && e.Repo.Remote != "" {
-		remote := normalizeRemote(e.Repo.Remote)
-		for _, g := range ex.Repos {
-			if matchRepoGlob(g, remote) {
-				return true
-			}
+		if remoteExcluded(ex.Repos, e.Repo.Remote) {
+			return true
 		}
 	}
 	return false
+}
+
+// maxRemoteLen is the longest remote that is matched. A remote comes from
+// a file the account controls; a longer one is not a URL of a repository
+// anybody excluded.
+const maxRemoteLen = 4096
+
+func remoteExcluded(globs []string, raw string) bool {
+	if len(raw) > maxRemoteLen {
+		return false
+	}
+	remote := normalizeRemote(raw)
+	for _, g := range globs {
+		if matchRepoGlob(g, remote) {
+			return true
+		}
+	}
+	return false
+}
+
+// ExcludedRemote returns the first of remotes that privacy.exclude.repos
+// matches, or "" when none does. Records do not say which repository a
+// session works in (only the OTLP source reports one, in repo.remote), so
+// a caller that can read the session's directory finds the repository's
+// remotes itself (package gitremote) and asks here. The answer is for the
+// exclusion decision: a caller that wants the pipeline to drop the record
+// and remember its session sets Repo.Remote to the returned value, which
+// Excluded then matches; nothing else needs a remote on a record. The
+// returned value is the remote without the user name and password a URL
+// may carry in front of its host: it goes on a record, and although that
+// record is dropped, a credential has no business there.
+func (p *Policy) ExcludedRemote(remotes []string) (matched string) {
+	if p == nil || len(p.Exclude.Repos) == 0 {
+		return ""
+	}
+	defer func() {
+		if recover() != nil {
+			// As in Excluded: a matcher bug must not turn exclusion off.
+			// The first remote stands in for the one that would match.
+			matched = ""
+			for _, r := range remotes {
+				if strings.TrimSpace(r) != "" {
+					matched = r
+					break
+				}
+			}
+		}
+	}()
+	for _, r := range remotes {
+		if strings.TrimSpace(r) != "" && remoteExcluded(p.Exclude.Repos, r) {
+			return withoutUserinfo(r)
+		}
+	}
+	return ""
+}
+
+// withoutUserinfo returns a URL remote without the "user:password@" in
+// front of its host. A remote that would be matched differently without it
+// is returned as it is: the answer must stay one Excluded agrees with.
+func withoutUserinfo(raw string) string {
+	i := strings.Index(raw, "://")
+	if i <= 0 || i >= 32 {
+		return raw
+	}
+	rest := raw[i+3:]
+	end := strings.IndexAny(rest, "/?#")
+	if end < 0 {
+		end = len(rest)
+	}
+	at := strings.LastIndexByte(rest[:end], '@')
+	if at < 0 {
+		return raw
+	}
+	out := raw[:i+3] + rest[at+1:]
+	if normalizeRemote(out) != normalizeRemote(raw) {
+		return raw
+	}
+	return out
+}
+
+// LabelProjectDir is the label hook records carry when the directory the
+// session started in differs from the one it is in now.
+const LabelProjectDir = "project_dir"
+
+// SessionDirs lists the directories that say where an activity record's
+// session works: its working directory and, when the agent reports it and
+// it differs, the directory the session started in. Path exclusions match
+// both; a caller that resolves the session's repository (ExcludedRemote)
+// looks in both.
+func SessionDirs(e *event.Event) []string {
+	if e == nil {
+		return nil
+	}
+	var out []string
+	if e.Session != nil && e.Session.CWD != "" {
+		out = append(out, e.Session.CWD)
+	}
+	if d := e.Labels[LabelProjectDir]; d != "" && (len(out) == 0 || out[0] != d) {
+		out = append(out, d)
+	}
+	return out
 }
 
 func userCandidates(e *event.Event) []string {
@@ -101,10 +208,9 @@ func userCandidates(e *event.Event) []string {
 }
 
 func pathCandidates(e *event.Event) []string {
-	var out []string
-	if e.Session != nil && e.Session.CWD != "" {
-		out = append(out, e.Session.CWD)
-	}
+	// The working directory and the directory the session started in: an
+	// agent that changed directory is still the same session.
+	out := SessionDirs(e)
 	if e.Repo != nil && e.Repo.Root != "" {
 		out = append(out, e.Repo.Root)
 	}

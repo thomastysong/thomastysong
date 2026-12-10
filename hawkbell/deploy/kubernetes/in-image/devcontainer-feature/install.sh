@@ -33,11 +33,13 @@ install -m 0755 "$tmp" /usr/local/bin/hawkbell
 
 install -d -m 0755 /etc/hawkbell /usr/local/share/hawkbell
 if [ ! -e /etc/hawkbell/hawkbell.yaml ]; then
-	printf 'data_dir: /var/lib/hawkbell\noutput:\n  stdout: true\n' >/etc/hawkbell/hawkbell.yaml
+	printf 'data_dir: /var/lib/hawkbell/data\noutput:\n  stdout: true\n' >/etc/hawkbell/hawkbell.yaml
 	chmod 0644 /etc/hawkbell/hawkbell.yaml
 fi
 # The daemon runs as the workspace user when the container does not run as
-# root; give that user the data directory.
+# root; give that user the directory its data directory is created in. The
+# data directory is one level below so that a volume mounted here (which
+# belongs to root, mode 0777, when a kubelet creates it) works as well.
 install -d -m 0700 /var/lib/hawkbell
 uid=$(id -u "$USER_NAME" 2>/dev/null || echo 0)
 gid=$(id -g "$USER_NAME" 2>/dev/null || echo 0)
@@ -50,9 +52,19 @@ else
 	cat >/usr/local/share/hawkbell/hawkbell-entrypoint.sh <<'EOF'
 #!/bin/sh
 set -eu
+
 HAWKBELL=${HAWKBELL_BIN:-/usr/local/bin/hawkbell}
 if [ "${HAWKBELL_DISABLE:-0}" != 1 ] && [ -x "$HAWKBELL" ]; then
 	"$HAWKBELL" run --config "${HAWKBELL_CONFIG:-/etc/hawkbell/hawkbell.yaml}" --log-format json &
+	pid=$!
+	sleep "${HAWKBELL_START_WAIT:-1}"
+	# Gone, or exited and not yet collected by this shell (state Z).
+	if ! kill -0 "$pid" 2>/dev/null || grep -q '^[0-9]* (.*) Z ' "/proc/$pid/stat" 2>/dev/null; then
+		code=0
+		wait "$pid" || code=$?
+		echo "hawkbell-entrypoint: the hawkbell daemon stopped while starting (exit $code); its own message is above. Stopping the container instead of running it without the sensor. HAWKBELL_DISABLE=1 runs the command without hawkbell." >&2
+		exit 1
+	fi
 fi
 exec "$@"
 EOF

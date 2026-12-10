@@ -718,3 +718,174 @@ measured that it locks it the same way); a working directory another
 account can write (the case where `./taildb-copy` could be a link planted
 by that account), beyond the reviewer's report; Windows, where the status
 read's temporary directory comes from `%TMP%`.
+
+## Added 2026-12-10: the Kubernetes fragment and the Elasticsearch fragment
+
+Two fragments that the sections above list as not run, or as validated
+with `--dry-run` only, were run and changed. Fluent Bit 5.2.0 (the same
+image), Docker 29.9.2, Linux 6.18.44, an uncommitted tree on top of commit
+1e07b36.
+
+### Kubernetes fragment
+
+`kubernetes.yaml` as it was at 1e07b36 delivered no hawkbell record. On a
+real cluster (2026-11-27, Kubernetes 1.33.1, containerd 2.1.1; the record
+is in `deploy/kubernetes/VERIFIED.md`) it routed 0 of 16 log lines by
+kind, and 0 of 44 in a second run: its parser filter read the key
+`message`, and Fluent Bit's `cri` parser stores the line in `log`. With
+`key_name: log` and nothing else changed, 13 of 13 stdout records (41 of
+41) were routed by kind there.
+
+`TestFluentBitKubernetesFragment` (new) writes a node's log directory as a
+kubelet lays it out (`/var/log/pods/<namespace>_<pod>_<uid>/<container>/0.log`
+with the symbolic link in `/var/log/containers`), in containerd's CRI
+format and in Docker's json-file format, with 7 records on stdout (one
+longer than 32 KiB, which both runtimes store in 3 pieces), 2 log lines on
+stderr, 1 stdout line that is not JSON and the logs of 2 other pods, and
+runs the fragment unmodified. Against the fragment of 1e07b36 it failed
+for both formats: no record was tagged by kind; every line of the sensor's
+log, the stderr lines included, arrived on the input tag `hawkbell.k8s`
+still in the runtime's envelope.
+
+The fragment now uses `multiline.parser: docker, cri`, drops the stderr
+stream, parses the key `log`, and sends a stdout line that is not a record
+to `hawkbell.parse_error`. Two further settings came from what the
+restart test showed once records were being parsed. The same 500 records,
+then 300 more read while the destination was down, in the kubelet's layout
+(symbolic links) and with plain files:
+
+| Fragment | Layout | After a graceful restart with nothing new | The 300 read while the destination was down, after SIGKILL and restart |
+|---|---|---|---|
+| key and parsers corrected only | symbolic links | 1,000 received for 500 written (read again from the head) | 800 distinct received |
+| key and parsers corrected only | plain files | 500 | 0 of 300 |
+| plus `emitter_storage.type: filesystem` | symbolic links | 1,000 received for 500 written | 800 distinct, 1,600 received |
+| plus `emitter_storage.type: filesystem` | plain files | 500 | 300 of 300 |
+| plus that, and no `db.compare_filename` (as shipped now) | symbolic links | 500 | 300 of 300 |
+| plus that, and no `db.compare_filename` (as shipped now) | plain files | 500 | 300 of 300 |
+
+- `rewrite_tag` re-emits each record through an input of its own, whose
+  buffer is in memory unless `emitter_storage.type` says otherwise
+  (`/api/v1/storage` listed the 500-record chunk under the input
+  `emitter_for_rewrite_tag.2`, which Fluent Bit's log introduces with
+  `storage_strategy='memory' (memory only)`): what had been read and not
+  delivered was lost with the process, although the tail input buffers on
+  the file system. The outbox inputs (`hawkbell-inputs.yaml`) use
+  `rewrite_tag` only for lines their parser could not read, so only those
+  lines pass through such a buffer there; that was left as it is and not
+  measured.
+- With `db.compare_filename: true` and the kubelet's symbolic links, the
+  file was read again from its head at every restart. Without the setting
+  the tail database identifies a file by its inode alone: if a log file
+  is deleted while Fluent Bit is down and a new one gets the same inode
+  number, the new file is read from the old offset. That case was not
+  run. The outbox inputs keep `db.compare_filename: true`; the outbox
+  holds plain files.
+
+```
+HAWKBELL_E2E_FLUENTBIT=1 go test -tags e2e ./test/e2e -run 'TestFluentBitKubernetesFragment' -v -count=1
+EVIDENCE kubernetes.yaml over a cri log: 7 of 7 stdout records parsed and tagged by kind (one stored by the runtime in 3 pieces), 1 unparsable stdout line on hawkbell.parse_error, 2 stderr lines and 2 other pods' logs not delivered
+EVIDENCE kubernetes.yaml over a docker log: 7 of 7 stdout records parsed and tagged by kind (one stored by the runtime in 3 pieces), 1 unparsable stdout line on hawkbell.parse_error, 2 stderr lines and 2 other pods' logs not delivered
+--- PASS: TestFluentBitKubernetesFragment (8.29s)
+    --- PASS: TestFluentBitKubernetesFragment/cri (4.29s)
+    --- PASS: TestFluentBitKubernetesFragment/docker (3.92s)
+EVIDENCE kubernetes.yaml restarts: 500 delivered, 500 in total after a restart with nothing new; 300 read with the destination down, then stopped (graceful=false): 300 of 300 delivered after the restart (300 in total)
+EVIDENCE kubernetes.yaml restarts: 500 delivered, 500 in total after a restart with nothing new; 300 read with the destination down, then stopped (graceful=true): 300 of 300 delivered after the restart (300 in total)
+--- PASS: TestFluentBitKubernetesFragmentRestart (30.88s)
+    --- PASS: TestFluentBitKubernetesFragmentRestart/SIGKILL (14.85s)
+    --- PASS: TestFluentBitKubernetesFragmentRestart/graceful_stop (15.96s)
+```
+
+A second check fed the fragment what the daemon itself writes: `hawkbell
+run` with `output.stdout: true` at the `full` profile, given hook events
+with awkward content (quotes and control characters that expand when
+encoded, 4-byte characters around the line cap, 5,000 argument names,
+3,000 labels), wrote 38 records to stdout (the longest line 16,049 bytes)
+and 6 log lines to stderr. Framed in each format and split over two log
+files as after one rotation, 38 of 38 records arrived on
+`hawkbell.<kind>` (22 activity, 2 detection, 3 health, 11 summary), each
+with its event time equal to `ts`, for CRI and for Docker.
+
+Not run: the fragment in its present form in a cluster (the log files
+above were written by the tests, not by a kubelet or a container runtime);
+CRI-O; the kubelet rotating the log (`0.log` renamed, a new `0.log`);
+the fragment merged into the Fluent Bit Helm chart's configuration; a
+`kubernetes` metadata filter after it.
+
+### Elasticsearch
+
+`outputs/elasticsearch.yaml` had only passed `--dry-run`. It was run
+against Elasticsearch 8.15.3 (the official image, one node, TLS with a CA
+made for the run, data on a tmpfs), unmodified, with the shipped inputs.
+The records came from a daemon at the `standard` profile that was fed 121
+hook events through a user's spool: one `curl | sh` call whose tool input
+and labels carry an empty key name, and 120 calls with 16 label keys and
+16 tool-input keys each that no other call has. The outbox held 367
+records: 242 activity, 2 detection, 2 health, 121 summary.
+
+| | Index made by dynamic mapping | With `outputs/elasticsearch-index-template.json` installed first |
+|---|---|---|
+| Records in the index | 268 of 367 (activity 143 of 242; detection 2 of 2, health 2 of 2, summary 121 of 121) | 367 of 367 |
+| Fields in the index | 990 (the limit is 1,000) | 251; `labels` is `flattened` |
+| Output counters after 30 s | `proc_records` 125, `retries` 10, `retried_records` 990, `dropped_records` 0, `retries_failed` 0, `errors` 0 | `proc_records` 367, `retries` 0, `retried_records` 0, `dropped_records` 0 |
+| 8 s later | `retries` 14, `retried_records` 1,386, nothing else changed | |
+| Fluent Bit's log | "field name cannot be an empty string", repeated with the retries (15 lines) | no warning or error line |
+| `hawkbell doctor` (Fluent Bit findings) | `shipper.retrying`: "output hawkbell_es has sent 1089 record(s) again in 11 retries and delivered 125 since Fluent Bit started, with none dropped ..." | none |
+
+One of the records that did not arrive, sent to the first index by hand,
+was answered 400 `document_parsing_exception`, "Limit of total fields
+[1000] has been exceeded while adding new fields [12]". Elasticsearch
+answers the bulk request itself with 200, so Fluent Bit drops nothing,
+keeps no rejected chunk and sends the chunk again for as long as
+`retry_limit: no_limits` says: until this run, doctor reported such a
+pipeline as safe. (The harness retries every 1 to 2 s; `hawkbell.yaml`
+sets `scheduler.base: 3` and `scheduler.cap: 300`.)
+
+The template stores `labels`, `tool.input` and `detection.evidence` as
+`flattened` with `ignore_above: 8191`. The last setting was checked by
+hand: a document with a 44 KB value under `tool.input` was answered 400 by
+an index whose `tool.input` is `flattened` without it, and was created in
+the index made from the shipped template. `health.counters`,
+`summary.tool_calls` and `asset.detail`, whose key names the sensor
+chooses from fixed lists, are left to dynamic mapping; they account for
+most of the 251 fields.
+
+`TestFluentBitElasticsearchFragment` (new, gated by
+`HAWKBELL_E2E_ELASTICSEARCH=<image>`) repeats both columns with records it
+writes itself: a finding with an empty key name in its labels, tool input
+and evidence, 120 tool calls with 16 new label keys and 16 new argument
+names each, one argument name that holds a number in one call and an
+object in the next, a 44 KB argument value, 2 heartbeats, 2 summaries and
+2 more findings written last.
+
+```
+HAWKBELL_E2E_FLUENTBIT=1 HAWKBELL_E2E_ELASTICSEARCH=mirror.gcr.io/library/elasticsearch:8.15.3 go test -tags e2e ./test/e2e -run 'TestFluentBitElasticsearchFragment' -v -count=1
+EVIDENCE Elasticsearch 8.15.3, no template: 27 of 130 records arrived; index has 956 fields, labels mapped as ""; output: proc_records=4 retries=3 retried_records=104 dropped_records=0 retries_failed=0
+EVIDENCE Elasticsearch 8.15.3, template installed: 130 of 130 records arrived (3 findings); index has 42 fields, labels mapped as "flattened"; output: proc_records=130 retries=0 retried_records=0 dropped_records=0
+--- PASS: TestFluentBitElasticsearchFragment (26.74s)
+    --- PASS: TestFluentBitElasticsearchFragment/without_the_index_template (4.55s)
+    --- PASS: TestFluentBitElasticsearchFragment/with_the_index_template (2.54s)
+```
+
+With the template the test also finds exactly one record for each of
+`labels.s7_0003: 1`, `labels.team: blue`, `tool.input.s7_0003: 1`,
+`detection.evidence.target_command: echo` (the fragment's `replace_dots`
+turns the dot of the key into an underscore) and for the numeric ranges
+`summary.tool_calls.shell >= 2` and `health.counters.detections >= 1`.
+
+Not run:
+
+- **OpenSearch.** `outputs/opensearch.yaml` and
+  `outputs/opensearch-index-template.json` (the same template with
+  `flat_object` in place of `flattened` and without `ignore_above`) have
+  not met an OpenSearch server: no image was at hand. The fragment still
+  only passed `--dry-run`.
+- Elasticsearch other than 8.15.3; an index that existed before the
+  template was installed; data streams and index lifecycle policies.
+- doctor's `shipper.retrying` compares two counters at one moment (more
+  records sent again than delivered since Fluent Bit started). A few
+  refused records in a pipeline that delivers much more than it retries
+  stay below it, and a destination that was down for long and has come
+  back trips it until Fluent Bit has delivered more than it had retried,
+  or is restarted.
+- Delivery into Splunk, Sentinel, SecOps, S3, Kafka, Loki or a real OTLP
+  collector: unchanged, not run.

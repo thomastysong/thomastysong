@@ -1,0 +1,39 @@
+{
+  "index_patterns": [
+    "hawkbell",
+    "hawkbell-*"
+  ],
+  "priority": 200,
+  "template": {
+    "settings": {
+      "index.mapping.total_fields.limit": 2000
+    },
+    "mappings": {
+      "properties": {
+        "labels": {
+          "type": "flattened",
+          "ignore_above": 8191
+        },
+        "tool": {
+          "properties": {
+            "input": {
+              "type": "flattened",
+              "ignore_above": 8191
+            }
+          }
+        },
+        "detection": {
+          "properties": {
+            "evidence": {
+              "type": "flattened",
+              "ignore_above": 8191
+            }
+          }
+        }
+      }
+    }
+  },
+  "_meta": {
+    "description": "hawkbell records: the objects whose key names come from agents, operators or rules are stored as one field each (see elasticsearch.yaml)"
+  }
+}

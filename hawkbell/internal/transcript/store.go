@@ -13,7 +13,10 @@ import (
 	"github.com/thomastysong/thomastysong/hawkbell/internal/event"
 )
 
-// Checkpoint is how far a file has been read.
+// Checkpoint is how far a file has been read. For a compressed archive that
+// is still being read, Offset counts decompressed bytes up to the last
+// complete line; once the archive has been read it is, like Size, the size
+// of the file.
 type Checkpoint struct {
 	Offset int64  `json:"offset"`
 	Size   int64  `json:"size"`

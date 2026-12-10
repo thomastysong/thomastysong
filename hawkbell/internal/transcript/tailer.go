@@ -48,7 +48,8 @@ type TailerOptions struct {
 
 	// MaxPollBytes bounds how much one Poll reads, and so how many events
 	// it can return (default 64 MiB). A file with more to read continues
-	// on the next Poll.
+	// on the next Poll. A compressed archive counts by what it expands
+	// to, not by its size on disk.
 	MaxPollBytes int64
 	// DeferCommit makes Poll leave the checkpoint store untouched until
 	// Commit is called. Call Commit after the returned events are durably
@@ -65,7 +66,8 @@ type TailerOptions struct {
 	// created on first use; without one, a key drawn once per process.
 	IdentityKey []byte
 
-	now func() time.Time // test clock
+	now        func() time.Time // test clock
+	maxArchive int64            // tests lower the bound on one archive's expanded size
 }
 
 // Problem kinds.
@@ -77,11 +79,21 @@ const (
 	ProblemSchemaDrift    = "schema_drift"
 	ProblemSymlinkRefused = "symlink_refused"
 	ProblemOwnerMismatch  = "owner_mismatch"
+	// ProblemUnknownRecord is a note, not a failure: a record of a type
+	// the format's parser does not know was read (and counted). It is
+	// reported once per type and format by a Tailer, with the type's name
+	// in Detail, so that a new release of an agent shows up long before
+	// most of a file is unknown (schema_drift).
+	ProblemUnknownRecord = "unknown_record"
+	// ProblemArchiveAbandoned: a compressed archive expanded past the
+	// bound on one archive. What was read up to there was handed on; the
+	// rest of the archive is not read.
+	ProblemArchiveAbandoned = "archive_abandoned"
 )
 
 // Problem reports something wrong with a session log.
 type Problem struct {
-	Kind      string // truncated | replaced | deleted | unreadable | schema_drift | symlink_refused | owner_mismatch
+	Kind      string // truncated | replaced | deleted | unreadable | schema_drift | symlink_refused | owner_mismatch | unknown_record | archive_abandoned
 	Path      string
 	SessionID string
 	Detail    string
@@ -103,7 +115,18 @@ const (
 	// driftMinLines is the sample size before unknown records are called
 	// schema drift.
 	driftMinLines = 20
+	// maxUnknownNotes bounds how many unknown record types one Tailer
+	// reports (ProblemUnknownRecord); the names come from the logs.
+	maxUnknownNotes = 64
 )
+
+// FormatStats counts what a Tailer read of one log format.
+type FormatStats struct {
+	Lines     uint64 // lines parsed (documents, for single-document formats)
+	Unknown   uint64 // records of a type the parser does not know
+	Malformed uint64 // lines that are not a JSON object
+	Oversize  uint64 // lines longer than MaxLine, skipped unparsed
+}
 
 // tracked is one followed file.
 type tracked struct {
@@ -131,6 +154,14 @@ type Tailer struct {
 	reported map[string]string // path -> standing problem already reported
 	dirty    bool
 	rr       int
+	// stats is what was read per format since the last TakeStats;
+	// unknownSeen is the "format\x00type" of every unknown record type
+	// already reported.
+	stats       map[string]FormatStats
+	unknownSeen map[string]struct{}
+	// arch is the compressed archive whose reading a poll's byte budget
+	// cut short; the next poll continues it (archive).
+	arch *archiveRun
 }
 
 // NewTailer returns a Tailer. Nothing is read until the first Poll, which
@@ -148,6 +179,9 @@ func NewTailer(o TailerOptions) *Tailer {
 	if o.now == nil {
 		o.now = time.Now
 	}
+	if o.maxArchive <= 0 {
+		o.maxArchive = maxArchive
+	}
 	o.IdentityKey = bytes.Clone(o.IdentityKey) // the caller's slice may change
 	return &Tailer{o: o, files: map[string]*tracked{}, reported: map[string]string{}}
 }
@@ -164,6 +198,9 @@ type pass struct {
 	budget int64
 	evs    []*event.Event
 	probs  []Problem
+	// archSeen: the archive being read across polls was found again,
+	// readable, in this pass.
+	archSeen bool
 }
 
 func (p *pass) problem(kind, path, session, detail string) {
@@ -223,6 +260,13 @@ func (t *Tailer) Poll(ctx context.Context) (evs []*event.Event, probs []Problem,
 		t.reap(p, found)
 		t.forget(listed)
 	}
+	if t.arch != nil && !p.archSeen && ctx.Err() == nil {
+		// The archive being read was not reached in a whole pass: gone,
+		// no longer listed, or no longer readable. Its file is not held
+		// open on the chance that it returns; if it does, reading
+		// resumes from its checkpoint.
+		t.closeArchive()
+	}
 
 	evs, probs = p.evs, p.probs
 	if t.dirty && !t.o.DeferCommit {
@@ -233,6 +277,17 @@ func (t *Tailer) Poll(ctx context.Context) (evs []*event.Event, probs []Problem,
 	return evs, probs, ctx.Err()
 }
 
+// Close releases what the Tailer holds between polls: the file and decoder
+// of a compressed archive whose reading was cut short by the byte budget.
+// Nothing is lost; a later Poll, of this Tailer or of another one on the
+// same checkpoint store, resumes the archive from its checkpoint. Call it
+// when a Tailer is dropped.
+func (t *Tailer) Close() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.closeArchive()
+}
+
 // Commit writes the checkpoint store. It is only needed with DeferCommit.
 func (t *Tailer) Commit() error {
 	t.mu.Lock()
@@ -241,6 +296,20 @@ func (t *Tailer) Commit() error {
 		return nil
 	}
 	return t.save()
+}
+
+// TakeStats returns, by format id (FormatClaude and the others), what the
+// polls since the previous call read, and starts counting afresh: lines,
+// and of those the records of unknown types, the malformed lines and the
+// oversize ones. Only lines read as new are counted; the head of a file
+// that is parsed to learn its session is not. A format with nothing to
+// report is absent.
+func (t *Tailer) TakeStats() map[string]FormatStats {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	out := t.stats
+	t.stats = nil
+	return out
 }
 
 // Checkpoints returns the current checkpoint of every followed file.

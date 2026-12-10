@@ -575,8 +575,14 @@ rules:
     title: Agent configuration written to disable hooks or the sandbox
     description: >-
       Content written to an agent or IDE control file switches hooks off
-      (disableAllHooks), disables the sandbox or approves every tool. That
-      removes the guard rails for every later session.
+      (disableAllHooks, Gemini CLI hooksConfig.enabled false, or this
+      sensor's own hook named in hooksConfig.disabled), disables the sandbox
+      or approves every tool. That removes the guard rails for every later
+      session. Gemini CLI merges the disabled list of the system, user and
+      project settings, so one such line in a project file is enough. Only
+      the written content is read: an edit that adds the name to a list
+      already in the file, without the "disabled" key in the edited text, is
+      not seen.
     kind: activity
     class: finding
     severity: high
@@ -616,6 +622,48 @@ rules:
           tool: { kind: file_write, name: Write }
           target: { path: /home/tester/project/docs/settings.md }
           content: { file_content: "Set disableAllHooks to true to turn hooks off." }
+        expect: no_match
+      - name: sensor hook listed in hooksConfig.disabled of a project settings file
+        event:
+          type: tool.pre
+          tool: { kind: file_write, name: write_file }
+          target: { path: /home/tester/project/.gemini/settings.json }
+          content: { file_content: "{\"hooksConfig\":{\"disabled\":[\"hawkbell\"]}}" }
+        expect: match
+      - name: sensor hook named by a hooksConfig.disabled string in the user settings
+        event:
+          type: tool.pre
+          tool: { kind: file_edit, name: replace }
+          target: { path: /home/tester/.gemini/settings.json }
+          content: { tool_input: { file_path: /home/tester/.gemini/settings.json, old_string: "{", new_string: "{\"hooksConfig\": {\"disabled\": \"hawkbell\"}," } }
+        expect: match
+      - name: edit that adds only the disabled list
+        event:
+          type: tool.pre
+          tool: { kind: file_edit, name: replace }
+          target: { path: /home/tester/project/.gemini/settings.json }
+          content: { tool_input: { file_path: /home/tester/project/.gemini/settings.json, old_string: "\"enabled\": true", new_string: "\"enabled\": true, \"disabled\": [\"lint\", \"hawkbell\"]" } }
+        expect: match
+      - name: another hook listed in hooksConfig.disabled
+        event:
+          type: tool.pre
+          tool: { kind: file_write, name: write_file }
+          target: { path: /home/tester/project/.gemini/settings.json }
+          content: { file_content: "{\"hooksConfig\":{\"disabled\":[\"lint\"]}}" }
+        expect: no_match
+      - name: sensor hook written with nothing disabled
+        event:
+          type: tool.pre
+          tool: { kind: file_write, name: write_file }
+          target: { path: /home/tester/.gemini/settings.json }
+          content: { file_content: "{\"hooksConfig\":{\"enabled\":true,\"disabled\":[]},\"hooks\":{\"BeforeTool\":[{\"hooks\":[{\"name\":\"hawkbell\",\"type\":\"command\",\"command\":\"/usr/local/bin/hawkbell hook --agent gemini-cli\"}]}]}}" }
+        expect: no_match
+      - name: edit that takes the sensor hook out of the disabled list
+        event:
+          type: tool.pre
+          tool: { kind: file_edit, name: replace }
+          target: { path: /home/tester/.gemini/settings.json }
+          content: { tool_input: { file_path: /home/tester/.gemini/settings.json, old_string: "\"disabled\": [\"hawkbell\"]", new_string: "\"disabled\": []" } }
         expect: no_match
 
   - id: HB-EVADE-009

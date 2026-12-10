@@ -252,6 +252,13 @@ func canaryCorpus() []canary {
 			return e
 		}},
 	)
+	// Credentials without a provider format or a secret name: SQL and
+	// expect literals, generated tokens, "key" names, cookies
+	// (recall_test.go).
+	cs = append(cs, recallCanaries()...)
+	// Every command above once more as text typed into a running shell,
+	// and answers typed at a prompt (typed_test.go).
+	cs = append(cs, typedCanaries(cs)...)
 	return cs
 }
 

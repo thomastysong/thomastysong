@@ -11,6 +11,10 @@ type Options struct {
 	// when unknown. On a host known not to be Windows a POSIX shell's
 	// paths are POSIX paths: "a:" is a name, not a drive.
 	OS string
+	// Stored says the text is the content of a file that is run later, by
+	// a command line this analysis does not see: what is given to it and
+	// where its output goes are not known.
+	Stored bool
 }
 
 // Analyze derives Facts from one command line. hint selects the dialect; ""
@@ -38,6 +42,7 @@ func AnalyzeWith(cmdline string, hint Dialect, o Options) *Facts {
 	}
 	f.Dialect = d
 	a := newAnalyzer(f)
+	a.stored = o.Stored
 	switch strings.ToLower(o.OS) {
 	case "", "windows", "win", "win32":
 	default:
@@ -67,6 +72,9 @@ func AnalyzeWith(cmdline string, hint Dialect, o Options) *Facts {
 // finish derives the summary facts that depend on everything else.
 func (a *analyzer) finish() {
 	f := a.f
+	a.settlePrinted()
+	a.settleShown()
+	a.settleEmptied()
 	a.classifyUses()
 	addOpaque := func(v string) { addUniq(&f.Opaque, v) }
 	if f.Eval {
@@ -483,7 +491,7 @@ func winPathCommand(w string) bool {
 // (credential read, persistence, tampering) is decided once, here, so every
 // front end and every command gets the same answer.
 func (a *analyzer) classifyUses() {
-	for _, u := range a.uses {
+	for i, u := range a.uses {
 		n := u.norm
 		if n == "" {
 			continue
@@ -521,6 +529,17 @@ func (a *analyzer) classifyUses() {
 			if isSensorPath(n) {
 				a.evasion("sensor_tamper")
 			}
+		}
+		if (u.mode == mWrite || u.mode == mAppend) && isDevicePath(n) && (!u.win || strings.HasPrefix(n, "//./")) && !a.leftEmpty(i) {
+			// Content written over a raw disk by any command ("cat img >
+			// /dev/sda", "tee /dev/sda") destroys what is on it, as dd
+			// of= does. An append counts: a block device ignores O_APPEND
+			// and is written from offset 0. A redirection that only
+			// empties its target does not: truncating a block device
+			// changes nothing on it. Under PowerShell and cmd.exe \dev is
+			// a directory on the current drive, so only the \\.\ names
+			// are devices there.
+			a.destructive("disk_wipe")
 		}
 		if u.mode == mDelete || u.mode == mWrite || u.mode == mMove {
 			// Overwriting or removing history and logs; appending is not.

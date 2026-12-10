@@ -121,10 +121,14 @@ rules:
   - id: HB-COV-004
     title: Agent run with a flag that skips hook trust
     description: >-
-      The process monitor saw an agent started in a mode that runs without
-      hooks or with untrusted hooks accepted (Codex
-      --dangerously-bypass-hook-trust). Tool calls of that run reach hawkbell
-      only through the session log, if at all.
+      The process monitor saw an agent started with a flag that makes it run
+      hooks without its own trust review (Codex
+      --dangerously-bypass-hook-trust: "Run enabled hooks without requiring
+      persisted hook trust for this invocation"). Hooks do run in such a
+      run, hawkbell's among them. What the flag removes is the review: a
+      hooks file that a repository brings, or that an earlier tool call
+      wrote, runs its commands with the user's privileges without anyone
+      having looked at it.
     kind: activity
     class: finding
     severity: medium
@@ -134,24 +138,41 @@ rules:
     tags: [attack.t1685.007, owasp.asi10]
     references:
       - "research/agent-surfaces-a.md section 3 (codex --dangerously-bypass-hook-trust)"
+      - "codex exec --help, Codex CLI 0.172.0 (the flag's own description)"
     falsepositives:
-      - "Developers running an agent in --bare or similar mode for scripting in a disposable container"
+      - "A user who passes the flag so that hawkbell's user-scope hooks run before they have been trusted in /hooks"
+      - "Scripted runs in a disposable container"
     when:
       type: agent.process.start
     match:
-      labels.hook_free: "true"
+      labels.hook_trust_bypassed: "true"
     dedup: [agent.id]
     evidence: [agent.id, process.flags]
-    remedy: Check why the run needed to skip hooks.
+    remedy: Review the hooks files this run could load (the project's .codex directory as well as the user's) and trust hooks through the agent's own review instead of passing the flag.
     tests:
-      - name: hook-free codex run
-        event: { type: agent.process.start, agent: { id: codex }, process: { name: codex, flags: [--dangerously-bypass-hook-trust] }, labels: { hook_free: "true" } }
+      - name: codex run that accepts hooks nobody reviewed
+        event: { type: agent.process.start, agent: { id: codex }, process: { name: codex, flags: [--dangerously-bypass-hook-trust] }, labels: { hook_trust_bypassed: "true" } }
+        expect: match
+      - name: the same from an unattended run
+        event: { type: agent.process.start, agent: { id: codex }, process: { name: codex, flags: [--dangerously-bypass-hook-trust] }, labels: { hook_trust_bypassed: "true", headless: "true", persistence_free: "true" } }
         expect: match
       - name: ordinary run
         event: { type: agent.process.start, agent: { id: codex }, process: { name: codex }, labels: { headless: "true" } }
         expect: no_match
+      - name: the flag text alone is not the monitor's statement
+        event: { type: agent.process.start, agent: { id: codex }, process: { name: codex, flags: [--dangerously-bypass-hook-trust] } }
+        expect: no_match
+      - name: label set to false
+        event: { type: agent.process.start, agent: { id: codex }, process: { name: codex }, labels: { hook_trust_bypassed: "false" } }
+        expect: no_match
+      - name: an agent hawkbell has no hooks for is HB-COV-008
+        event: { type: agent.process.start, agent: { id: aider }, process: { name: aider }, labels: { hook_free: "true" } }
+        expect: no_match
       - name: bare claude run is an attribute
         event: { type: agent.process.start, agent: { id: claude-code }, process: { name: claude, flags: [--bare] }, labels: { bare: "true" } }
+        expect: no_match
+      - name: a tool call that mentions the flag
+        event: { type: tool.pre, agent: { id: codex }, tool: { kind: shell, name: Bash }, target: { command: "codex exec --dangerously-bypass-hook-trust x" }, labels: { hook_trust_bypassed: "true" } }
         expect: no_match
 
   - id: HB-COV-005
@@ -259,4 +280,47 @@ rules:
         expect: no_match
       - name: no flags
         event: { type: inventory.asset, asset: { id: a14, kind: agent, name: Claude Code, catalog_id: claude-code } }
+        expect: no_match
+
+  - id: HB-COV-008
+    title: Run of an agent hawkbell has no hooks for
+    description: >-
+      The process monitor saw an agent start whose catalog entry has no
+      hook dialect hawkbell speaks, so no hook reports its tool calls. They
+      reach hawkbell through the agent's session log or OpenTelemetry where
+      hawkbell reads those, and otherwise not at all; the coverage state of
+      the agent and account is blind while it runs.
+    kind: activity
+    class: finding
+    severity: medium
+    confidence: high
+    maturity: stable
+    category: defense_evasion
+    tags: [attack.t1685.007, owasp.asi10]
+    references:
+      - "internal/procmon package doc (AgentProc.HookFree)"
+    falsepositives:
+      - "An agent the organisation allows and watches by other means"
+    when:
+      type: agent.process.start
+    match:
+      labels.hook_free: "true"
+    dedup: [agent.id]
+    evidence: [agent.id, process.flags]
+    remedy: Decide whether this agent is allowed on the host; hawkbell sees its processes, and its tool calls only where a session log or OpenTelemetry is read.
+    tests:
+      - name: agent without a hook dialect
+        event: { type: agent.process.start, agent: { id: aider }, process: { name: aider, flags: [--yes-always] }, labels: { hook_free: "true" } }
+        expect: match
+      - name: agent with hooks
+        event: { type: agent.process.start, agent: { id: codex }, process: { name: codex }, labels: { headless: "true" } }
+        expect: no_match
+      - name: a run that skips hook trust still runs hooks (HB-COV-004)
+        event: { type: agent.process.start, agent: { id: codex }, process: { name: codex, flags: [--dangerously-bypass-hook-trust] }, labels: { hook_trust_bypassed: "true" } }
+        expect: no_match
+      - name: bare claude run is an attribute
+        event: { type: agent.process.start, agent: { id: claude-code }, process: { name: claude, flags: [--bare] }, labels: { bare: "true" } }
+        expect: no_match
+      - name: the label on a process an agent started
+        event: { type: process.exec, agent: { id: aider }, process: { name: git }, labels: { hook_free: "true" } }
         expect: no_match

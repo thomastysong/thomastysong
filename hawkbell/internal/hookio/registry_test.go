@@ -89,7 +89,13 @@ func TestEventsLists(t *testing.T) {
 	asyncCapable := map[string]bool{"claude": true, "codex": true}
 	for _, d := range All() {
 		evs := d.Events()
-		if len(evs) < 8 {
+		// Gemini CLI has eleven hook events and four of them must stay
+		// unregistered (below), which leaves seven.
+		min := 8
+		if d.ID() == "gemini" {
+			min = 7
+		}
+		if len(evs) < min {
 			t.Errorf("%s: only %d events", d.ID(), len(evs))
 		}
 		seen := map[string]bool{}
@@ -151,6 +157,8 @@ func TestEventsLists(t *testing.T) {
 		switch he.Name {
 		case "AfterModel", "BeforeModel", "BeforeToolSelection":
 			t.Errorf("gemini: %s must not be registered (per-chunk, whole LLM requests)", he.Name)
+		case "PreCompress":
+			t.Errorf("gemini: %s must not be registered (runs before every model request)", he.Name)
 		}
 	}
 }
@@ -208,14 +216,14 @@ func TestAllFixturesParse(t *testing.T) {
 // an explicit mapping, so none of them falls through to "unmapped".
 func TestDocumentedEventsAreMapped(t *testing.T) {
 	documented := map[string]string{
-		"claude": "SessionStart, Setup, InstructionsLoaded, UserPromptSubmit, UserPromptExpansion, MessageDisplay, PreToolUse, PermissionRequest, PermissionDenied, PostToolUse, PostToolUseFailure, PostToolBatch, Notification, SubagentStart, SubagentStop, TaskCreated, TaskCompleted, Stop, StopFailure, TeammateIdle, ConfigChange, CwdChanged, DirectoryAdded, FileChanged, WorktreeCreate, WorktreeRemove, PreCompact, PostCompact, PreModelSwitch, PostModelSwitch, Elicitation, ElicitationResult, SessionEnd",
+		"claude": "SessionStart, Setup, InstructionsLoaded, UserPromptSubmit, UserPromptExpansion, MessageDisplay, PreToolUse, PreSkillShellCommand, PermissionRequest, PermissionDenied, PostToolUse, PostToolUseFailure, PostToolBatch, Notification, SubagentStart, SubagentStop, TaskCreated, TaskCompleted, Stop, StopFailure, TeammateIdle, ConfigChange, CwdChanged, DirectoryAdded, FileChanged, WorktreeCreate, WorktreeRemove, PreCompact, PostCompact, PreModelSwitch, PostModelSwitch, Elicitation, ElicitationResult, SessionEnd",
 		"codex":  "PreToolUse, PermissionRequest, PostToolUse, PreCompact, PostCompact, SessionStart, SessionEnd, UserPromptSubmit, Stop, SubagentStart, SubagentStop, Interrupt, PreModelRequest, PostModelRequest",
 		"copilot": "sessionStart, sessionEnd, userPromptSubmitted, userPromptTransformed, preToolUse, postToolUse, postToolUseFailure, agentStop, subagentStart, subagentStop, errorOccurred, preCompact, permissionRequest, notification, " +
 			"SessionStart, SessionEnd, UserPromptSubmit, PreToolUse, PostToolUse, PostToolUseFailure, Stop, SubagentStop, ErrorOccurred, PreCompact, PermissionRequest",
 		"gemini": "BeforeTool, AfterTool, BeforeAgent, AfterAgent, BeforeModel, AfterModel, BeforeToolSelection, SessionStart, SessionEnd, Notification, PreCompress",
 		"cursor": "beforeSubmitPrompt, beforeShellExecution, afterShellExecution, beforeMCPExecution, afterMCPExecution, beforeReadFile, afterFileEdit, afterAgentResponse, afterAgentThought, stop, preToolUse, postToolUse, postToolUseFailure, sessionStart, sessionEnd, subagentStart, subagentStop",
 	}
-	wantCount := map[string]int{"claude": 33, "codex": 14, "copilot": 25, "gemini": 11, "cursor": 17}
+	wantCount := map[string]int{"claude": 34, "codex": 14, "copilot": 25, "gemini": 11, "cursor": 17}
 	for id, list := range documented {
 		names := strings.Split(list, ", ")
 		eq(t, id+" documented event count", len(names), wantCount[id])

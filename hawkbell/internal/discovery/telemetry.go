@@ -174,6 +174,9 @@ func (s *scanner) hookStatus(p *catalog.Product, uc *userCtx, disabled bool) str
 	if p.Hooks == nil || p.Hooks.Dialect == "" {
 		return hooksUnsupported
 	}
+	if p.Hooks.Dialect == catalog.DialectGemini {
+		disabled = s.geminiHooksOff(p, uc)
+	}
 	managed, user, modified := false, false, false
 	for _, f := range s.hookFilesOf(p, event.ScopeManaged, nil, "") {
 		hs, _, ok := s.handlersIn(f, nil, "")
@@ -226,6 +229,109 @@ func (s *scanner) hookStatus(p *catalog.Product, uc *userCtx, disabled bool) str
 		return hooksUser
 	}
 	return hooksMissing
+}
+
+// geminiHooksOff reports whether Gemini CLI's own switches keep hawkbell's
+// hooks from running for this user. The catalog's hooks_disabled probes
+// say that a user's file flips a switch; whether that takes effect depends
+// on the other files:
+//
+//   - hooksConfig.enabled is decided by the highest-ranked file that sets
+//     it, and the system file outranks the user's. A system file that sets
+//     it to true (hooks install does) makes the user's false void; one
+//     that sets it to false turns every hook off.
+//   - hooksConfig.disabled is a list of hook names that merges across all
+//     settings files. A hook is known by its "name", or by its command when
+//     it has none; hawkbell's hook does not run when any list holds it.
+//
+// Project settings take part in both rules per folder; they are reported
+// on the project's own asset.
+func (s *scanner) geminiHooksOff(p *catalog.Product, uc *userCtx) bool {
+	var sysEnabled, userEnabled *bool
+	var lists []any
+	keys := map[string]bool{}
+	read := func(f hookFile, fuc *userCtx) {
+		l := s.locFor(f.path, fuc, "")
+		owner := ""
+		if f.scope != event.ScopeManaged {
+			owner = ownerFor(l, fuc)
+		}
+		d := s.doc(l, owner, f.syntax)
+		if d.err != nil || d.doc == nil {
+			return
+		}
+		if v, ok := getPath(d.doc, "hooksConfig", "enabled"); ok {
+			if b, ok := v.(bool); ok {
+				if f.scope == event.ScopeManaged {
+					sysEnabled = &b
+				} else {
+					userEnabled = &b
+				}
+			}
+		}
+		if v, ok := getPath(d.doc, "hooksConfig", "disabled"); ok {
+			lists = append(lists, v)
+		}
+		hs, _, ok := s.handlersIn(f, fuc, "")
+		if !ok {
+			return
+		}
+		for _, h := range hs {
+			if !h.hawkbell || !matchesAgent(p, h.hawkbellAgent) {
+				continue
+			}
+			if h.name != "" {
+				keys[h.name] = true
+			} else {
+				keys[h.command] = true
+			}
+		}
+	}
+	for _, f := range s.hookFilesOf(p, event.ScopeManaged, nil, "") {
+		read(f, nil)
+	}
+	for _, f := range s.hookFilesOf(p, event.ScopeUser, uc, "") {
+		read(f, uc)
+	}
+	switch {
+	case sysEnabled != nil:
+		if !*sysEnabled {
+			return true
+		}
+	case userEnabled != nil && !*userEnabled:
+		return true
+	}
+	for k := range keys {
+		for _, l := range lists {
+			if disabledHolds(l, k) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// disabledHolds reports whether a hooksConfig.disabled value switches the
+// hook known as name off. Gemini CLI calls includes on whatever the key
+// holds: an element of a list, or, when the value is one string, a part of
+// it. Any other shape names nothing. The whole list is looked at: the
+// document is already decoded within the config size cap, and stopping
+// early would let a long list hide the one entry that matters.
+func disabledHolds(v any, name string) bool {
+	if name == "" {
+		return false
+	}
+	switch t := v.(type) {
+	case string:
+		return strings.Contains(t, name)
+	case []any:
+		for _, e := range t {
+			if s, ok := e.(string); ok && s == name {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // managedHooksShadowed reports a Claude Code managed-settings file drop

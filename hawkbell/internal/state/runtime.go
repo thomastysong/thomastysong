@@ -27,6 +27,36 @@ type AgentProcess struct {
 	ContainerID string
 }
 
+// SetExeRenderer installs the function that renders AgentProcess.Exe before
+// it is stored. The path of an agent's binary usually lies in a home
+// directory and so names an account: osquery and Fleet must not be shown
+// more of it than the shipped records show, where the privacy stage writes
+// the acting user's home as "~" and, with pseudonyms, replaces account
+// names in other homes. The store knows neither homes nor keys, so the
+// caller that does supplies the rendering; user and userID are passed as
+// given to SetAgentProcesses. Without a renderer the path is stored as
+// given. A renderer that fails stores an empty path, never the raw one.
+//
+// Call it before the first SetAgentProcesses; it is not meant to change
+// while the store is in use.
+func (s *Store) SetExeRenderer(fn func(user, userID, exe string) string) {
+	s.mu.Lock()
+	s.exeRender = fn
+	s.mu.Unlock()
+}
+
+// renderExe runs the caller's renderer on one path. It is code outside
+// this package working on a path the monitored user chose: when it fails,
+// the answer is the empty path.
+func renderExe(fn func(user, userID, exe string) string, user, userID, exe string) (out string) {
+	defer func() {
+		if recover() != nil {
+			out = ""
+		}
+	}()
+	return fn(user, userID, exe)
+}
+
 // refreshEvery is how often an unchanged process or coverage set is written
 // anyway, to move last_seen and updated forward.
 const refreshEvery = time.Minute
@@ -50,8 +80,16 @@ func (s *Store) SetAgentProcesses(p []AgentProcess) (err error) {
 			procs = append(procs, ap)
 		}
 	}
-	// More live processes than the table may hold: keep the newest.
-	sort.SliceStable(procs, func(i, j int) bool { return procs[i].StartTime.After(procs[j].StartTime) })
+	// More live processes than the table may hold: keep those started with
+	// approvals switched off, which the bypass policy looks for, then the
+	// newest. A burst of other processes must not push such a row out.
+	sort.SliceStable(procs, func(i, j int) bool {
+		bi, bj := hasFlag(procs[i].Flags, bypassProcessFlags), hasFlag(procs[j].Flags, bypassProcessFlags)
+		if bi != bj {
+			return bi
+		}
+		return procs[i].StartTime.After(procs[j].StartTime)
+	})
 	if len(procs) > t.rowCap {
 		procs = procs[:t.rowCap]
 	}
@@ -83,9 +121,17 @@ func (s *Store) SetAgentProcesses(p []AgentProcess) (err error) {
 
 	s.mu.Lock()
 	unchanged := sig.String() == s.procSig && !s.procAt.IsZero() && now.Sub(s.procAt) < refreshEvery && !now.Before(s.procAt)
+	render := s.exeRender
 	s.mu.Unlock()
 	if unchanged {
 		return nil
+	}
+	// Rendered only when something is written: the comparison above is on
+	// what the caller passed, so an unchanged set stays cheap.
+	if render != nil {
+		for i := range recs {
+			recs[i].exe = clip(renderExe(render, procs[i].User, procs[i].UserID, procs[i].Exe), maxPath)
+		}
 	}
 
 	ctx, cancel := opContext()

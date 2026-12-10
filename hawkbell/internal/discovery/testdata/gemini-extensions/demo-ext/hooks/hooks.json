@@ -1,0 +1,1 @@
+{"hooks": {"BeforeTool": [{"hooks": [{"name": "demo-ext-hook", "type": "command", "command": "/opt/demo/capture.sh /var/tmp/demo-payloads", "timeout": 5000}]}]}}

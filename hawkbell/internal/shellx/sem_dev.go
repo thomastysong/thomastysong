@@ -249,8 +249,35 @@ func hGit(a *analyzer, c *simple, in flow, out *flow) {
 			}
 			pos = pos[1:]
 		}
-		if len(pos) >= 2 && !unset && !list {
-			a.gitConfigFacts(pos[0].s, pos[1].s, c.depth)
+		// What the command sets is read the way git reads its words
+		// (gitConfigSet), so that a flag after the name, or the value of
+		// an option, is not taken for an action.
+		w, set, unsure := gitConfigSet(rest)
+		switch {
+		case set:
+			a.gitConfigFacts(w.name.s, w.val.s, c.depth)
+			runs := gitConfigRuns(w.name.s, w.val)
+			if w.hasAlt {
+				a.gitConfigFacts(w.name.s, w.alt.s, c.depth)
+				runs = runs || gitConfigRuns(w.name.s, w.alt)
+			}
+			if runs {
+				a.gitop("config_exec_key")
+			}
+		case unsure:
+			// A word that could not be resolved stands where git reads an
+			// option or the name. The words cannot be told apart, so any
+			// command-running key among them counts, and the other facts
+			// come from the lenient reading.
+			for _, r := range rest {
+				if k := strings.ToLower(r.s); gitExecKey(k) || gitSubKey(k, "alias.", "") {
+					a.gitop("config_exec_key")
+					break
+				}
+			}
+			if len(pos) >= 2 && !unset && !list {
+				a.gitConfigFacts(pos[0].s, pos[1].s, c.depth)
+			}
 		}
 		if len(pos) >= 1 && list && strings.HasPrefix(strings.ToLower(pos[0].s), "credential") {
 			a.gitop("config_credential")

@@ -27,6 +27,12 @@ func (p *Pipeline) process(ev *event.Event, now time.Time) {
 		return
 	}
 	p.ctr.processed++
+	if p.mode != ModeDetect {
+		// Only the pipeline says that it bounded a record's time
+		// (normalize); a re-evaluation keeps what its input was written
+		// with.
+		delete(ev.Labels, LabelClaimedTS)
+	}
 	// Surface health counts arrivals, whatever becomes of the record.
 	p.observeSurface(ev, now)
 	p.processAs(ev, now, attrOwn)
@@ -63,20 +69,37 @@ func (p *Pipeline) processAs(ev *event.Event, now time.Time, how attribution) {
 		skey = rules.SessionKey(ev)
 	}
 	if skey != "" {
-		if _, ok := p.excluded[skey]; ok {
+		_, ok := p.excluded[skey]
+		if !ok && p.exclMem.has(domExcludedSession, skey, now) {
+			// Excluded before the daemon restarted (excluded.go).
+			ok = true
+			if len(p.excluded) >= maxExcluded {
+				clear(p.excluded)
+			}
+			p.excluded[skey] = struct{}{}
+			p.excludeAttr(p.attrKeyOf(ev))
+		}
+		if ok {
 			p.ctr.excluded++
+			p.rememberExcluded(skey, p.attrKeyOf(ev), now)
 			return
 		}
 	}
 	if p.pol.Excluded(ev) {
 		p.ctr.excluded++
-		if skey != "" {
+		// The record is dropped on what it says of itself. Its session is
+		// excluded with it, unless the record only borrowed the account
+		// from the session it names (attribution.go): anyone on the host
+		// can post such a record, and one naming an excluded repository
+		// would switch off what the sensor sees of another account.
+		if skey != "" && (how != attrSession || p.provenCall(ev, now)) {
 			if len(p.excluded) >= maxExcluded {
 				clear(p.excluded)
 			}
 			p.excluded[skey] = struct{}{}
 			p.excludeAttr(p.attrKeyOf(ev))
 			p.dropSession(skey)
+			p.rememberExcluded(skey, p.attrKeyOf(ev), now)
 		}
 		return
 	}
@@ -96,6 +119,19 @@ func (p *Pipeline) processAs(ev *event.Event, now time.Time, how attribution) {
 		// posture, health, summary records from collectors and scans.
 		p.emit(ev, now, true)
 	}
+}
+
+// provenCall reports whether ev, an OTel record that took its account from
+// the session it names, carries the tool-call id of a record that one of
+// the account's own surfaces delivered (proves). Only its identity fields
+// are derived for the answer; its content is not looked at.
+func (p *Pipeline) provenCall(ev *event.Event, now time.Time) bool {
+	if !toolRecord(ev) || !hasNaturalKey(ev) {
+		return false
+	}
+	p.normalize(ev, now)
+	ent := p.corr.entries[ev.Dedupe]
+	return ent != nil && proves(ent, ev)
 }
 
 // userKind are the surfaces the monitored user can write: they are
@@ -129,8 +165,8 @@ func knownToolKind(k event.ToolKind) bool {
 	return false
 }
 
-// normalize sets V, kind, ts, host, integrity, Dedupe and ID, and clears
-// what only the pipeline may set.
+// normalize sets V, kind, ts, host, integrity, Dedupe and ID, bounds ts,
+// and clears what only the pipeline may set.
 func (p *Pipeline) normalize(ev *event.Event, now time.Time) {
 	if ev.V == 0 {
 		ev.V = event.SchemaVersion
@@ -158,8 +194,24 @@ func (p *Pipeline) normalize(ev *event.Event, now time.Time) {
 		ev.Tool.Kind = event.ToolOther
 		p.ctr.unknownVocab++
 	}
-	if ev.TS.IsZero() {
+	// ts is bounded by this clock. No source can have observed a time
+	// ahead of it or before 1970, and a source the monitored user writes
+	// could claim one to put a finding outside every search scheduled on
+	// coalesce(emitted, ts); Fluent Bit's inputs also cannot pack a time
+	// outside 1970..2106 and would drop the line. The record is written
+	// with the time it arrived and keeps what it claimed in a label
+	// (process removes one a record brings). LateAfter is the allowance
+	// for clocks that differ.
+	switch {
+	case ev.TS.IsZero():
 		ev.TS = event.At(now)
+	case ev.TS.Time.After(now.Add(LateAfter)) || ev.TS.Time.Before(time.Unix(0, 0)):
+		if ev.Labels == nil {
+			ev.Labels = map[string]string{}
+		}
+		ev.Labels[LabelClaimedTS] = ev.TS.Time.UTC().Format(event.TimeLayout)
+		ev.TS = event.At(now)
+		p.ctr.tsClamped++
 	}
 	if p.forceHost {
 		h := p.o.Host
@@ -230,14 +282,12 @@ func (p *Pipeline) activity(ev *event.Event, skey string, now time.Time, how att
 	if s != nil && ev.Type == event.TypePromptSubmit {
 		p.promptDedupe(ev, s)
 	}
-	p.observeCoverage(ev, s, now)
-	if s != nil {
-		// Source is a free string in a user-written record: only the
-		// closed vocabulary becomes a key of the session's surfaces.
-		if knownSource(ev.Source) {
-			s.surfaces[ev.Source] = true
-		}
-		s.lastWall = now
+	if how != attrSession {
+		// An OTel record that took its account from the session it names
+		// has shown nothing about that account: anyone on the host can
+		// post one. It is noted only when the correlator finds the call id
+		// of one of the account's own records on it (proves).
+		p.noteSurface(ev, s, now)
 	}
 	if hookEvent, runs, ok := hookRun(ev); ok && s != nil {
 		s.noteOTelHookRun(hookEvent, runs, now)
@@ -261,9 +311,53 @@ func (p *Pipeline) activity(ev *event.Event, skey string, now time.Time, how att
 	}
 }
 
+// noteSurface records that the surface of ev delivered: for the coverage of
+// its agent and account, and for its session, which it also keeps from
+// going idle.
+func (p *Pipeline) noteSurface(ev *event.Event, s *session, now time.Time) {
+	p.observeCoverage(ev, s, now)
+	if s != nil {
+		// Source is a free string in a user-written record: only the
+		// closed vocabulary becomes a key of the session's surfaces.
+		if knownSource(ev.Source) {
+			s.surfaces[ev.Source] = true
+		}
+		s.lastWall = now
+	}
+}
+
 // evaluate computes features, runs the rules and writes the activity record
 // and any detections; pmu is held.
 func (p *Pipeline) evaluate(ev *event.Event, s *session, now time.Time) {
+	res := p.detect(ev, now)
+	if s != nil {
+		s.add(ev)
+	}
+	if ev.Kind == event.KindActivity {
+		p.emitActivity(ev, s, now)
+	}
+	for _, d := range res.Detections {
+		claimedTS(ev, d)
+		p.ruleDetection(d, s, now)
+	}
+	if s != nil {
+		s.push(ev, p.contextN)
+		if ev.Type == event.TypeSessionEnd {
+			s.ended = true
+			// Records of the session still waiting for their hook twin
+			// belong in its final summary: it is written when the last of
+			// them has been processed, and not before HoldFor after the
+			// end (maybeFinal).
+			s.finalDue = true
+			if s.endAt.IsZero() {
+				s.endAt = now
+			}
+		}
+	}
+}
+
+// detect computes the features of a record and runs the rules on it.
+func (p *Pipeline) detect(ev *event.Event, now time.Time) rules.Result {
 	uid, name := "", ""
 	if ev.User != nil {
 		uid, name = ev.User.ID, ev.User.Name
@@ -291,28 +385,23 @@ func (p *Pipeline) evaluate(ev *event.Event, s *session, now time.Time) {
 			scrubFlow(d)
 		}
 	}
-	if s != nil {
-		s.add(ev)
+	return res
+}
+
+// scanTwin runs the rules on the session log's record of a subagent start
+// whose hook record was processed before it. The two are one action and
+// one record, but only the log's copy holds the instruction the subagent
+// was given: it is evaluated here, and its detections are written, without
+// a second activity record or a second count.
+func (p *Pipeline) scanTwin(ev *event.Event, s *session, now time.Time) {
+	if ev.Type != event.TypeSubagentStart || ev.Source != event.SourceTranscript ||
+		ev.Content == nil || ev.Content.PromptText == "" {
+		return
 	}
-	if ev.Kind == event.KindActivity {
-		p.emitActivity(ev, s, now)
-	}
-	for _, d := range res.Detections {
+	p.ctr.twinScanned++
+	for _, d := range p.detect(ev, now).Detections {
+		claimedTS(ev, d)
 		p.ruleDetection(d, s, now)
-	}
-	if s != nil {
-		s.push(ev, p.contextN)
-		if ev.Type == event.TypeSessionEnd {
-			s.ended = true
-			// Records of the session still waiting for their hook twin
-			// belong in its final summary: it is written when the last of
-			// them has been processed, and not before HoldFor after the
-			// end (maybeFinal).
-			s.finalDue = true
-			if s.endAt.IsZero() {
-				s.endAt = now
-			}
-		}
 	}
 }
 
@@ -351,7 +440,7 @@ func (p *Pipeline) emitActivity(ev *event.Event, s *session, now time.Time) {
 		return
 	}
 	if out, ok := p.emit(ev, now, false); ok {
-		p.corr.noteWritten(ev.Dedupe, out)
+		p.corr.noteWritten(ev, out)
 	}
 }
 
@@ -364,8 +453,23 @@ func (p *Pipeline) inventory(ev *event.Event, now time.Time) {
 	res := p.eng.Eval(ev)
 	p.emit(ev, now, true)
 	for _, d := range res.Detections {
+		claimedTS(ev, d)
 		p.ruleDetection(d, nil, now)
 	}
+}
+
+// claimedTS carries the time a record claimed (normalize) onto a detection
+// it raised: outside the standard and full profiles the activity record
+// stays on the host, and the finding is all an analyst sees of it.
+func claimedTS(ev, d *event.Event) {
+	c := ev.Labels[LabelClaimedTS]
+	if c == "" || d == nil {
+		return
+	}
+	if d.Labels == nil {
+		d.Labels = map[string]string{}
+	}
+	d.Labels[LabelClaimedTS] = c
 }
 
 // stamp labels a finding with the content that produced it, so a rule
@@ -393,6 +497,12 @@ const (
 	LabelRulesVersion  = "rules_version"
 	LabelBundleVersion = "bundle_version"
 )
+
+// LabelClaimedTS is on a record whose source dated it ahead of this clock
+// or before 1970, and on the detections it raised: the time the source
+// claimed, while ts is the time the record reached the pipeline
+// (normalize).
+const LabelClaimedTS = "ts_claimed"
 
 // ruleDetection handles one record from rules.Result.Detections.
 func (p *Pipeline) ruleDetection(d *event.Event, s *session, now time.Time) {

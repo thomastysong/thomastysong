@@ -212,6 +212,9 @@ type tomlDoc struct {
 	// managedOnly is allow_managed_hooks_only at the top level.
 	managedOnly bool
 	hasOTel     bool
+	// trusted counts the hooks.state entries that carry a trusted_hash:
+	// Codex's record of the hooks a user trusted (config.toml only).
+	trusted int
 }
 
 // TOML input bounds. The decoder's time and memory grow with the size of a
@@ -366,6 +369,15 @@ func parseTOML(src []byte) (td tomlDoc, err error) {
 	}
 	_, td.hasOTel = m["otel"]
 	hooks, _ := m["hooks"].(map[string]any)
+	if st, ok := hooks["state"].(map[string]any); ok {
+		for _, e := range st {
+			if em, ok := e.(map[string]any); ok {
+				if h, ok := em["trusted_hash"].(string); ok && h != "" {
+					td.trusted++
+				}
+			}
+		}
+	}
 	events := make([]string, 0, len(hooks))
 	for ev := range hooks {
 		events = append(events, ev)

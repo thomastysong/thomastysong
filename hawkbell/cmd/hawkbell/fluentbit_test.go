@@ -268,3 +268,133 @@ func TestFluentBitMetricsNotUpYet(t *testing.T) {
 		t.Fatalf("%+v", f)
 	}
 }
+
+// The Fluent Bit configuration doctor is pointed at is read as YAML with
+// includes; whatever it holds, the read returns sections or an error. The
+// decoder panics on a merge key next to a mapping or sequence used as a
+// key, in the file itself and in a file it includes.
+func TestReadFluentBitConfigNeverPanics(t *testing.T) {
+	dir := t.TempDir()
+	for _, tc := range []struct {
+		name, body string
+		wantErr    bool
+	}{
+		{"merge key, mapping as key", "<<:\n{}:", true},
+		{"merge value, sequence as key beside it", "<<: {service: {flush: 1}}\n[a]: 1\n", true},
+		{"mapping as key in a merged input", "pipeline:\n  inputs:\n    - <<: {? {a: b} : c}\n      name: tail\n", true},
+		{"merge beside a mapping key in the service section", "service:\n  <<: {flush: 1}\n  {}: x\n", true},
+		// Ordinary merge keys are YAML an operator may write.
+		{"ordinary merge", "x-common: &c {storage.type: filesystem, db: /state/t.db}\npipeline:\n  inputs:\n    - <<: *c\n      name: tail\n      path: /outbox/*.ndjson\n", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			defer func() {
+				if r := recover(); r != nil {
+					t.Fatalf("readFluentBitConfig panicked: %v", r)
+				}
+			}()
+			leaf := filepath.Join(dir, "leaf.yaml")
+			writeTestFile(t, leaf, tc.body, 0o600)
+			secs, err := readFluentBitConfig(leaf, 0)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("err = %v, sections %+v", err, secs)
+			}
+			if !tc.wantErr {
+				if len(secs) != 1 || secs[0].kind != "input" || secs[0].props["storage.type"] != "filesystem" || secs[0].props["name"] != "tail" {
+					t.Fatalf("merged input not read: %+v", secs)
+				}
+			}
+			// The same file reached through an include.
+			main := filepath.Join(dir, "main.yaml")
+			writeTestFile(t, main, "includes:\n  - leaf.yaml\n", 0o600)
+			if _, err := readFluentBitConfig(main, 0); (err != nil) != tc.wantErr {
+				t.Fatalf("through an include: err = %v", err)
+			}
+		})
+	}
+}
+
+// fbAPIWithOutputs serves the three endpoints doctor reads, with the given
+// "output" object of /api/v1/metrics and file-system buffering in place.
+func fbAPIWithOutputs(t *testing.T, outputs string) string {
+	t.Helper()
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"fluent-bit":{"version":"5.2.0","edition":"Community","flags":[]}}`)
+	})
+	mux.HandleFunc("/api/v1/metrics", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, `{"input":{},"filter":{},"output":%s}`, outputs)
+	})
+	mux.HandleFunc("/api/v1/storage", func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"storage_layer":{"chunks":{"total_chunks":0,"mem_chunks":0,"fs_chunks":0,"fs_chunks_up":0,"fs_chunks_down":0}},"input_chunks":{"storage_backlog.2":{"status":{"overlimit":false,"mem_size":"0b","mem_limit":"0b"},"chunks":{"total":0,"up":0,"down":0,"busy":0,"busy_size":"0b"}}}}`)
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	return srv.URL
+}
+
+// An output that re-sends records without ever giving one up looks healthy
+// in the counters doctor used to read (nothing dropped, no retry given up).
+// The first case is what Fluent Bit 5.2.0's es output reported while
+// Elasticsearch 8.15.3 rejected one record of a chunk for good and the
+// chunk was sent again and again (deploy/fluent-bit/VERIFIED.md).
+func TestFluentBitAPIRetryingOutput(t *testing.T) {
+	ctx := context.Background()
+	c := loopbackClient(3 * time.Second)
+	for _, tc := range []struct {
+		name, outputs string
+		want          []string // codes, in order
+		detail        []string // words the retrying finding must carry
+	}{
+		{"records rejected for good, retried without end",
+			`{"hawkbell_es":{"proc_records":125,"proc_bytes":78181,"errors":0,"retries":15,"retries_failed":0,"dropped_records":0,"retried_records":1485}}`,
+			[]string{"shipper.retrying"}, []string{"hawkbell_es", "1485", "15", "125"}},
+		{"nothing delivered yet, retrying",
+			`{"http.0":{"proc_records":0,"proc_bytes":0,"errors":2,"retries":2,"retries_failed":0,"dropped_records":0,"retried_records":40}}`,
+			[]string{"shipper.retrying"}, []string{"http.0", "40"}},
+		{"only the retrying output is named",
+			`{"a_ok":{"proc_records":500,"proc_bytes":1,"errors":0,"retries":0,"retries_failed":0,"dropped_records":0,"retried_records":0},"b_stuck":{"proc_records":3,"proc_bytes":1,"errors":0,"retries":9,"retries_failed":0,"dropped_records":0,"retried_records":90}}`,
+			[]string{"shipper.retrying"}, []string{"b_stuck"}},
+		{"delivered after the template was installed",
+			`{"hawkbell_es":{"proc_records":367,"proc_bytes":251465,"errors":0,"retries":0,"retries_failed":0,"dropped_records":0,"retried_records":0}}`,
+			nil, nil},
+		{"a few retries that went through",
+			`{"splunk.0":{"proc_records":10,"proc_bytes":1,"errors":0,"retries":3,"retries_failed":0,"dropped_records":0,"retried_records":3}}`,
+			nil, nil},
+		{"as many re-sent as delivered",
+			`{"splunk.0":{"proc_records":50,"proc_bytes":1,"errors":1,"retries":1,"retries_failed":0,"dropped_records":0,"retried_records":50}}`,
+			nil, nil},
+		{"given up and dropped: the existing findings say so",
+			`{"http.0":{"proc_records":10,"proc_bytes":1,"errors":1,"retries":1,"retries_failed":1,"dropped_records":99,"retried_records":99}}`,
+			[]string{"shipper.dropped_records", "shipper.unsafe_config"}, nil},
+		{"counters missing from an older Fluent Bit",
+			`{"http.0":{"proc_records":10,"errors":0,"retries":4,"retries_failed":0,"dropped_records":0}}`,
+			nil, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, _ := checkFluentBitAPI(ctx, c, fbAPIWithOutputs(t, tc.outputs))
+			var codes []string
+			for _, x := range f {
+				codes = append(codes, x.Code)
+				if x.Status != "warn" {
+					t.Errorf("%s has status %q, want warn", x.Code, x.Status)
+				}
+				if x.Code != "shipper.retrying" {
+					continue
+				}
+				for _, w := range tc.detail {
+					if !strings.Contains(x.Detail, w) {
+						t.Errorf("detail lacks %q: %s", w, x.Detail)
+					}
+				}
+				for _, w := range []string{"Fluent Bit's log", "index template"} {
+					if !strings.Contains(x.Detail, w) {
+						t.Errorf("detail does not say where to look (%q): %s", w, x.Detail)
+					}
+				}
+			}
+			if strings.Join(codes, ",") != strings.Join(tc.want, ",") {
+				t.Fatalf("findings %v, want %v: %+v", codes, tc.want, f)
+			}
+		})
+	}
+}

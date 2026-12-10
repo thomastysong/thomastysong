@@ -6,6 +6,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/thomastysong/thomastysong/hawkbell/internal/state"
 )
 
 // renderMarkdown writes CONTENT.md: what each generated file holds, so a
@@ -20,6 +22,22 @@ func (c *Content) renderMarkdown() []byte {
 		"every other hawkbell policy embeds a guard of %s, so it fails closed when the sensor stops or its database "+
 		"is deleted, but not each time a laptop sleeps. Detection and bypass policies look back %s.\n\n",
 		human(c.AlertWindow), human(c.GuardWindow), human(DetectionLookback))
+	w("A heartbeat dated more than %s in the future counts in neither window: one written while the host clock was "+
+		"ahead would otherwise keep every policy green for as long as the clock was ahead, after the sensor stopped. "+
+		"A running sensor replaces such a heartbeat at its next beat.\n\n", human(state.HeartbeatMaxAhead))
+	w("Upgrade order under auto table construction: the queries in `%s` name every column of this version's tables "+
+		"(state schema %d), and osquery cannot prepare such a query against a state database that lacks one of them. "+
+		"The whole table then reads as empty and the hawkbell policies fail on that host. When a hawkbell version adds "+
+		"a column, upgrade the sensors first and apply that version's ATC fragment afterwards. The extension serves an "+
+		"older database as far as it goes (a column the file lacks reads as empty), so the extension tier needs no "+
+		"such order.\n\n", FileATC, state.SchemaVersion)
+	w("What auto table construction does not check: under ATC osquery opens the state database itself and reads " +
+		"whatever is at the path. The extension and the daemon refuse, on Linux and macOS, a database that is not a " +
+		"regular file, is not owned by the account they run as, or is writable by group or others (or lies in a " +
+		"directory like that); under the extension such a file, like a damaged one, reads as empty tables, so the " +
+		"host fails the policies and joins \"hawkbell sensor unhealthy\". Under ATC a damaged file also reads as " +
+		"empty, but a file that other accounts can write is read as it is. Where that matters, use the extension " +
+		"tier.\n\n")
 
 	w("## State database paths\n\n| OS | state database | binary |\n|---|---|---|\n")
 	for _, p := range Platforms {

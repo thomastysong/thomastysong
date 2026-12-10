@@ -5,9 +5,10 @@ import (
 )
 
 // agentTraits describes how one agent's command line and environment reveal
-// a non-interactive run, bare mode, a hook-free mode or a mode that writes
-// no transcript. The catalog records risky flags but not these modes, so the
-// table lives here; every entry names where it comes from.
+// a non-interactive run, bare mode, a run that accepts hooks without the
+// agent's trust review, or a mode that writes no transcript. The catalog
+// records risky flags but not these modes, so the table lives here; every
+// entry names where it comes from.
 type agentTraits struct {
 	headlessFlags []string            // boolean flags: exact tokens, or "--flag=<value>" unless the value is false
 	headlessValue []string            // flags that take the prompt: present with any value
@@ -15,9 +16,11 @@ type agentTraits struct {
 	headlessKV    map[string][]string // flag -> values that imply headless
 	bareFlags     []string
 	bareEnv       []string
-	hookFreeFlags []string
-	persistFlags  []string
-	persistEnv    []string
+	// hookTrustFlags make the agent run hooks it would otherwise hold back
+	// until the user has reviewed and trusted them.
+	hookTrustFlags []string
+	persistFlags   []string
+	persistEnv     []string
 	// valueFlags take a separate value; their value is not a positional.
 	valueFlags []string
 }
@@ -42,14 +45,18 @@ var traitsByAgent = map[string]agentTraits{
 	},
 	// research/agent-surfaces-a.md section 3 (openai/codex main source):
 	// headless "codex exec", --ephemeral ("Run without persisting session
-	// files to disk"), --dangerously-bypass-hook-trust. codex-rs/cli/src/
-	// main.rs (re-read 2026-11-12): Exec has `visible_alias = "e"` ("Run
-	// Codex non-interactively") and Review is "Run a code review
-	// non-interactively" (it runs through the exec path).
+	// files to disk"). codex-rs/cli/src/main.rs (re-read 2026-11-12): Exec
+	// has `visible_alias = "e"` ("Run Codex non-interactively") and Review
+	// is "Run a code review non-interactively" (it runs through the exec
+	// path). --dangerously-bypass-hook-trust, in the words of `codex exec
+	// --help` (0.172.0): "Run enabled hooks without requiring persisted
+	// hook trust for this invocation". With it hooks run, hawkbell's
+	// included, and so do hooks a repository brings that nobody reviewed;
+	// a run WITHOUT it is the one where untrusted hooks stay silent.
 	"codex": {
-		headlessSub:   []string{"exec", "e", "review"},
-		hookFreeFlags: []string{"--dangerously-bypass-hook-trust"},
-		persistFlags:  []string{"--ephemeral"},
+		headlessSub:    []string{"exec", "e", "review"},
+		hookTrustFlags: []string{"--dangerously-bypass-hook-trust"},
+		persistFlags:   []string{"--ephemeral"},
 		valueFlags: []string{"-c", "--config", "-m", "--model", "-p", "--profile", "-C", "--cd", "-s", "--sandbox",
 			"-a", "--ask-for-approval", "-i", "--image", "--enable", "--disable", "--local-provider", "--add-dir"},
 	},
@@ -191,7 +198,7 @@ func (t agentTraits) bare(ops []string, env map[string]string) bool {
 	return hasFlag(ops, t.bareFlags) || hasEnv(env, t.bareEnv)
 }
 
-func (t agentTraits) hookFree(ops []string) bool { return hasFlag(ops, t.hookFreeFlags) }
+func (t agentTraits) hookTrust(ops []string) bool { return hasFlag(ops, t.hookTrustFlags) }
 
 func (t agentTraits) persistenceFree(ops []string, env map[string]string) bool {
 	return hasFlag(ops, t.persistFlags) || hasEnv(env, t.persistEnv)

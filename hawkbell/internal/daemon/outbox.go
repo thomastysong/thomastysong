@@ -40,7 +40,11 @@ import (
 //   - The hard cap (retention.outbox_bytes) removes consumed segments first,
 //     oldest first; then segments of streams nobody reads; then unread data,
 //     activity first and detections last. Unread data removed is reported.
-//   - The newest segment of each stream is never removed: writers append to it.
+//   - The newest segment of each stream is the one writers append to. The
+//     cap never removes it. Age spares it only while its hour is the current
+//     one: the sink writes to the current hour's segment and to no other,
+//     so an older one is finished, and on a host whose agents have gone
+//     silent it would otherwise stay for as long as the silence lasts.
 
 // readPos is how far a consumer has read one segment.
 type readPos struct {
@@ -230,8 +234,10 @@ func (p *outboxPruner) prune(now time.Time) pruneResult {
 	kept := segs[:0]
 	if p.o.maxAge > 0 {
 		cutoff := now.Add(-p.o.maxAge)
+		hour := now.UTC().Truncate(time.Hour)
 		for _, s := range segs {
-			if !s.newest && !s.future && s.hour.Add(time.Hour).Before(cutoff) {
+			inUse := s.newest && s.hour.Equal(hour)
+			if !inUse && !s.future && s.hour.Add(time.Hour).Before(cutoff) {
 				if !s.covered || s.consumed {
 					if remove(s) {
 						res.removedAge++

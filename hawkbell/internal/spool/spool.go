@@ -12,6 +12,13 @@
 //   - only activity records are accepted; a line claiming to be a
 //     detection, health, inventory or posture record is counted and dropped,
 //     so a user cannot bury or forge findings;
+//   - one health line has a meaning: the hook supervisor's own failure
+//     report (health.error, mode "hook", a reason code), its only way to say
+//     that a worker crashed or timed out. It is not accepted as a record
+//     either. Only its reason code is passed on, for the daemon to count
+//     (hook_errors.<reason>, a fixed set of names). The user who owns the
+//     spool can write such lines by hand, so those counters can be raised
+//     by that user, up to the per-uid rate; they are a hint, never evidence;
 //   - user, host, integrity and writer are overwritten from the file owner
 //     and the local host; a user cannot attribute activity to someone else;
 //   - files are opened without following symlinks, non-blocking, and checked

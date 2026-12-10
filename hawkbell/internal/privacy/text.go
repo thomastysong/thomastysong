@@ -128,6 +128,18 @@ func (r *run) clean(s string) string {
 // Free-text password detection is heuristic: "password=x" is redacted,
 // "the password is x" is not; structure is used wherever it exists.
 func (r *run) textStr(s, name string, max int, headOnly bool) string {
+	return r.freeText(s, name, max, headOnly, false)
+}
+
+// contentStr is textStr for text a person, an agent or a tool wrote
+// (prompt, tool output, error messages), where a credential can stand
+// without any label: it also gets the literal pass (literals.go). Names,
+// ids and paths go through textStr, since an id is a generated token too.
+func (r *run) contentStr(s, name string, max int) string {
+	return r.freeText(s, name, max, true, true)
+}
+
+func (r *run) freeText(s, name string, max int, headOnly, literals bool) string {
 	if s == "" {
 		return s
 	}
@@ -138,6 +150,9 @@ func (r *run) textStr(s, name string, max int, headOnly bool) string {
 		pre = true
 	}
 	red := redactText(s)
+	if literals {
+		red = redactLiterals(red)
+	}
 	if pre {
 		r.note(name)
 		headOnly = true
@@ -149,16 +164,28 @@ func (r *run) textStr(s, name string, max int, headOnly bool) string {
 // most MaxField is emitted, so scanning far beyond it buys nothing.
 const maxTextScan = 64 << 10
 
-// valueStr redacts a short structured value (label, config value, check
-// result): NAME=value, flags, URLs and headers structurally, then by
-// pattern.
+// valueStr redacts a short structured value (label, flag, branch name):
+// NAME=value, flags, URLs and headers structurally, then by pattern.
 func (r *run) valueStr(s, name string, max int) string {
+	return r.structured(s, name, max, false)
+}
+
+// configStr is valueStr for values copied from configuration or written
+// by a check (an MCP server's detail, a check's subject and result): a
+// credential can stand there without a telling name, so they also get the
+// literal pass (literals.go). Labels do not: they carry request and
+// record ids, which are generated tokens too.
+func (r *run) configStr(s, name string, max int) string {
+	return r.structured(s, name, max, true)
+}
+
+func (r *run) structured(s, name string, max int, literals bool) string {
 	if s == "" {
 		return s
 	}
 	s = r.clean(s)
 	if len(s) > maxTextScan {
-		return r.textStr(s, name, max, true)
+		return r.freeText(s, name, max, true, literals)
 	}
 	red := redactArgs([]string{s})
 	v := s
@@ -166,6 +193,9 @@ func (r *run) valueStr(s, name string, max int) string {
 		v = red[0]
 	}
 	v = redactText(v)
+	if literals {
+		v = redactLiterals(v)
+	}
 	return r.finishStr(v, name, max, false)
 }
 
@@ -238,7 +268,7 @@ func (r *run) argsStr(args []string, name string, maxEach, maxN int) []string {
 	red := redactArgv(cleaned)
 	out := make([]string, len(red))
 	for i, a := range red {
-		out[i] = r.finishStr(a, name, maxEach, false)
+		out[i] = r.finishStr(redactLiterals(a), name, maxEach, false)
 	}
 	return out
 }

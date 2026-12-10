@@ -75,6 +75,53 @@ type Options struct {
 	// means the default locations under Home. It is never read from the
 	// process environment: a root process must not be steered by its own.
 	Env map[string]string
+	// Installed tells, per catalog agent id, which installations of the
+	// agent the caller found, for the agents whose registration depends on
+	// the release (ReleaseAware). An agent that is not in the map was not
+	// looked for; see Installed for what follows from each case.
+	Installed map[string]Installed
+}
+
+// Installed is what the caller found of one agent on the machine.
+//
+// What a hook file may name depends on the release that reads it: a Claude
+// Code release that does not know a hook event opens a dialog at each
+// start, and before 2.1.101 ignores the whole settings file, so an event
+// only newer releases know is registered only when every installation that
+// reads the file is known to be new enough. For a user-scope file those
+// are the machine-wide installations and the ones in that user's home; for
+// a managed or system file, every installation listed.
+//
+// Without that knowledge (the agent is not in Options.Installed, nothing
+// was found, a release could not be read, or the search was incomplete)
+// install writes the events every supported release knows and leaves an
+// event of a newer release in place where an earlier install registered
+// it; Status then says what was not checked.
+type Installed struct {
+	// Releases holds one entry per installation found.
+	Releases []Release
+	// Incomplete, when set, says why installations may have been missed
+	// (a home that could not be read, a deadline).
+	Incomplete string
+	// OtherHomes, when set, says why installations in homes other than
+	// Options.Home may have been missed (the caller may not read them, or
+	// searched one home only). It matters for a managed or system file,
+	// which every user's agent reads, not for a user's own file.
+	OtherHomes string
+}
+
+// Release is one installation of an agent.
+type Release struct {
+	// Version is the release number read from the installation ("2.1.332");
+	// empty when the installation is there but its release could not be
+	// read.
+	Version string
+	// Path is where the installation was found; it is only quoted in
+	// notes.
+	Path string
+	// Home is the home directory the installation was found in, empty for
+	// a machine-wide one.
+	Home string
 }
 
 // Plan is one file change, computed but not applied. Path is where this

@@ -28,7 +28,12 @@
 //     hashed, not only the kept prefix); hookio's salvage events for
 //     oversized and over-nested payloads are kept as well.
 //   - Payloads are decoded into maps by hookio, never into structs, and no
-//     path from a payload is ever opened.
+//     path from a payload is ever opened, with one exception that exists
+//     only while privacy.exclude names paths or repositories: the session's
+//     directories are then resolved through symbolic links, and with
+//     repositories configured the .git entry above them and that
+//     repository's config are read (see Privacy exclusions). Nothing read
+//     there is put on a record.
 //   - Every record carries Host (platform.HostInfo), User (the OS identity
 //     of the hook process, never a payload field), Integrity ("root" only
 //     when the hook runs as root, else "user"), Process (the caller chain
@@ -139,6 +144,8 @@
 //
 //	agent        deny/block                     ask                               guard timeout or crash
 //	claude-code  permissionDecision deny        permissionDecision ask (prompts)  ask (prompts)
+//	  a skill's  permissionDecision deny        permissionDecision ask; REFUSED   ask; REFUSED
+//	  command
 //	codex        JSON deny (see below)          systemMessage warning; PROCEEDS   warning; PROCEEDS
 //	copilot-cli  permissionDecision deny        permissionDecision ask            ask
 //	gemini-cli   decision deny                  systemMessage warning; PROCEEDS   warning; PROCEEDS
@@ -151,6 +158,22 @@
 // decision is a no-op. Guard is advisory: agents also fail open on their own
 // hook timeouts.
 //
+// The Gemini row describes what hawkbell sends, not all the agent can do:
+// Gemini CLI has a confirmation of its own, and hookio renders it when a
+// decision asks for it (hookio.Decision.Confirm). Nothing in this package
+// sets that, because a headless Gemini session would wait on the dialog for
+// ever; there is no setting to turn it on.
+//
+// A skill's command (Claude Code's PreSkillShellCommand, 2.1.332 and
+// later) is a shell command in the text of a skill or slash command, run
+// while the text loads and outside the tool loop. Claude Code cannot prompt
+// at that point, so it refuses the command on "ask" as it does on "deny":
+// an ask rule, a guard timeout and a crashed worker all stop the command
+// there. No allow is ever sent for it. The event is registered only for a
+// Claude Code release that knows it (hookio.EventsFor); when the hook is
+// called with it and the payload cannot be read, the name alone is enough
+// for the "ask".
+//
 // Codex blocks: hookio renders a Codex block as the JSON form Codex accepts
 // on exit 0 (PreToolUse: hookSpecificOutput.permissionDecision "deny" with
 // a reason; UserPromptSubmit: decision "block" with a reason;
@@ -160,9 +183,70 @@
 // engine/output_parser.rs, schema.rs) on 2026-11-12, and this package
 // forwards it unchanged like every other dialect's reply. A dialect reply
 // on a non-zero exit (hookio's panic fallback) is never forwarded; the
-// supervisor answers instead. UNVERIFIED: which Codex release first
-// accepted the JSON form; a Codex too old to parse it would fail open on a
-// hawkbell block.
+// supervisor answers instead. Codex CLI 0.172.0 accepts the JSON form: in
+// a session of that release (2026-11-28) a guard block on PreToolUse kept
+// the command from running and the model was told "Command blocked by
+// PreToolUse hook". UNVERIFIED: which Codex release first accepted the JSON
+// form; a Codex too old to parse it would fail open on a hawkbell block.
+//
+// # Privacy exclusions
+//
+// privacy.exclude drops a record before anything is written: nothing in the
+// spool, nothing for the daemon to see. Accounts (users) are matched on the
+// identity of the hook process. Paths and repositories are matched on where
+// the session works, and the worker adds to privacy.Policy.Excluded what
+// only a process on the machine can know:
+//
+//   - The directories of a record are its working directory and the
+//     directory the session started in (CLAUDE_PROJECT_DIR,
+//     GEMINI_PROJECT_DIR, CURSOR_PROJECT_DIR; for Cursor also the payload's
+//     workspace_roots, at most eight). Each is matched under the name the
+//     payload gives and under the name it has once symbolic links are
+//     resolved, and a path pattern is also matched under the name its
+//     leading directory resolves to (a "~/personal" that is a link to
+//     another disk; "~" also as the home the OS reports).
+//   - privacy.exclude.repos: no hook payload names a remote, so the
+//     repository is found from the directory (package gitremote): the
+//     nearest .git above it, a worktree's or submodule's "gitdir:" file
+//     followed, and the URLs of the remote named origin (of every remote
+//     when none is) read from that repository's config. No git is run.
+//     Only a .git and a config owned by the account are used. Not read:
+//     include files, url.*.insteadOf rewrites, the global and system
+//     config, and the GIT_DIR and GIT_CONFIG environment of the agent.
+//   - An excluded session stays excluded. Once one record of a session is
+//     excluded for its path or repository, every later record of that
+//     session is dropped too: after a cd out of the tree, for payloads
+//     that name no directory, and for payloads that could not be parsed
+//     but still name the session. The hook is a new process on every call,
+//     so it keeps a note per excluded session in the account's spool
+//     state: a file whose name is a hash of agent and session id and whose
+//     content is the time it was written. It is written after the reply,
+//     refreshed at most hourly while records keep coming, and deleted with
+//     the other session state retention.spool after its last write. No
+//     note is written for an account exclusion, and none is read or
+//     written while no path or repository is excluded.
+//   - An excluded record gets no guard decision, in a session that is
+//     noted as excluded as well: the reply is empty and the agent proceeds.
+//     Exclusion is a decision not to look, so a session that began in an
+//     excluded project is not gated after it leaves the project either.
+//   - The lookups run before the reply and have no time bound of their
+//     own. A session directory on a file system that does not answer costs
+//     the worker its deadline; the supervisor then answers as for any hung
+//     worker and notes the timeout, and the call itself is not recorded.
+//
+// What this does not cover: a session that starts outside an excluded tree
+// and reads or writes a file inside it by path is not excluded (only the
+// session's directories are examined, never tool targets). Two hooks of one
+// session that run at the same moment decide independently, so a record
+// from outside the tree can be written while the first record from inside
+// is still being handled. The note is a file of the account: code running
+// as that user can delete it (the session's records from outside the tree
+// are then written again) or create one for a session id it knows, which
+// hides that session's later hook records from the spool; the same user
+// can already stop the hook from running. A payload without a session id
+// is judged on its own directories only. The Windows ownership check of
+// .git (owner SID, with the Administrators and SYSTEM SIDs accepted) is
+// read from the code and has not been run on Windows.
 //
 // # Configuration
 //
@@ -247,6 +331,12 @@
 //     shape depends on the event.
 //   - On Windows the worker is not tied to its supervisor by a job object;
 //     its own watchdog ends it at most one second after the hard deadline.
+//   - Codex runs no hook for text typed into a running process
+//     (write_stdin) and none for the code-mode "exec" wrapper itself; its
+//     hooks fire for the calls the wrapper's script makes. So guard cannot
+//     stop typed text on Codex, and no hook record shows it. With direct
+//     tools the daemon learns of it from the session's rollout file, after
+//     the fact; in code mode nothing records it (package transcript).
 //
 // Measured latency is in LATENCY.md next to this file.
 package hookcmd

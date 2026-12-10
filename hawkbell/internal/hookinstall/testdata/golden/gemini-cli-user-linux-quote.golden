@@ -76,18 +76,6 @@
         ]
       }
     ],
-    "PreCompress": [
-      {
-        "hooks": [
-          {
-            "name": "hawkbell",
-            "type": "command",
-            "command": "[ -x '/opt/O'\\''Brien Tools/hawkbell' ] || exit 0; exec '/opt/O'\\''Brien Tools/hawkbell' hook --agent gemini-cli",
-            "timeout": 10000
-          }
-        ]
-      }
-    ],
     "SessionEnd": [
       {
         "hooks": [

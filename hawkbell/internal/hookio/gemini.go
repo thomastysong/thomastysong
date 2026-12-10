@@ -2,6 +2,7 @@ package hookio
 
 import (
 	"github.com/thomastysong/thomastysong/hawkbell/internal/event"
+	"github.com/thomastysong/thomastysong/hawkbell/internal/toolmap"
 )
 
 // gemini implements the Gemini CLI hook wire
@@ -92,8 +93,19 @@ func (g gemini) build(p obj, env map[string]string, raw []byte) ([]*event.Event,
 			ev.Outcome = &event.Outcome{Status: "ok"}
 		}
 	case "PreCompress":
-		label(ev, "compact_phase", "pre")
-		enumLabel(ev, "compact_trigger", p.str("trigger"))
+		// Gemini CLI runs this hook before every model request, ahead of
+		// its own check of whether the history is long enough to compress
+		// (trigger "auto"); only "manual", the /compress command, says a
+		// compression is really being attempted. Anything else is kept as
+		// a plain notification, so that an installation which still has
+		// this hook registered does not report a compaction per request.
+		trigger := p.str("trigger")
+		enumLabel(ev, "compact_trigger", trigger)
+		if trigger == "manual" {
+			label(ev, "compact_phase", "pre")
+		} else {
+			ev.Type = event.TypeNotification
+		}
 	case "Notification":
 		nt := p.str("notification_type")
 		enumLabel(ev, "notification_type", nt)
@@ -103,16 +115,50 @@ func (g gemini) build(p obj, env map[string]string, raw []byte) ([]*event.Event,
 			// answer it here ("cannot block alerts or grant permissions").
 			ev.Type = event.TypePermissionDecision
 			ev.Outcome = &event.Outcome{Decision: "ask", DecisionSource: "policy"}
-			// UNVERIFIED: the keys inside details; the reference only
-			// says it holds alert metadata such as tool name and file path.
-			d := p.sub("details")
-			if tn := d.str("tool_name", "toolName", "name"); tn != "" {
-				args, _ := d.raw("tool_input", "args", "toolInput")
-				setTool(ev, AgentGemini, tn, args, "")
-			}
+			g.permission(ev, p.sub("details"))
 		}
 	}
 	return []*event.Event{ev}, req, nil
+}
+
+// permission records what a ToolPermission notification is asking about.
+// details is not the tool call: it is the confirmation dialog the CLI is
+// about to show, and its "type" says which dialog and so which keys follow
+// (seen in Gemini CLI 0.71.1):
+//
+//	exec  command, rootCommand                     the shell tool
+//	edit  fileName, filePath, fileDiff, contents   write_file and replace
+//	mcp   serverName, toolName, toolDisplayName    an MCP tool
+//	info  prompt, urls                             web_fetch and others
+//
+// The tool is described by kind only. The dialog names neither the tool nor
+// its arguments, so no tool name and no input digest is recorded; the
+// BeforeTool event of the same call has both, and the content of an edit
+// with it. Other dialog types carry nothing a rule reads and are left as a
+// bare decision.
+func (gemini) permission(ev *event.Event, d obj) {
+	switch d.str("type") {
+	case "exec":
+		ev.Tool = &event.Tool{Kind: event.ToolShell}
+		ev.Target = toolmap.Target(AgentGemini, "", event.ToolShell, map[string]any{"command": d.str("command")})
+	case "edit":
+		// One dialog serves a new file and a change to an existing one.
+		ev.Tool = &event.Tool{Kind: event.ToolFileEdit}
+		ev.Target = toolmap.Target(AgentGemini, "", event.ToolFileEdit, map[string]any{"file_path": d.str("filePath")})
+	case "mcp":
+		t := &event.Tool{Kind: event.ToolMCP}
+		t.MCPServer, _ = cleanID(d.str("serverName"), maxName)
+		t.MCPTool, _ = cleanID(d.str("toolName"), maxName)
+		ev.Tool = t
+	case "info":
+		// Several tools raise this dialog, so no kind is claimed; the
+		// addresses are read the way a fetch's are.
+		in := map[string]any{"prompt": d.str("prompt")}
+		if urls := d.arr("urls"); len(urls) > 0 {
+			in["urls"] = urls
+		}
+		ev.Target = toolmap.Target(AgentGemini, "", event.ToolWebFetch, in)
+	}
 }
 
 func (gemini) tool(ev *event.Event, p obj) {
@@ -137,8 +183,9 @@ func (gemini) tool(ev *event.Event, p obj) {
 
 // geminiReply is Gemini's flat decision object.
 type geminiReply struct {
-	Decision string `json:"decision"`
-	Reason   string `json:"reason,omitempty"`
+	Decision      string `json:"decision"`
+	Reason        string `json:"reason,omitempty"`
+	SystemMessage string `json:"systemMessage,omitempty"`
 }
 
 func (gemini) respond(req *Request, d Decision) ([]byte, []byte, int) {
@@ -155,7 +202,20 @@ func (gemini) respond(req *Request, d Decision) ([]byte, []byte, int) {
 			// blocks"); the reason goes to the agent as a tool error.
 			return jsonLine(geminiReply{Decision: "deny", Reason: msg}), nil, 0
 		case ActionAsk:
-			// Gemini has no ask decision.
+			// The hooks reference lists allow, deny and block only, so by
+			// default an ask is a warning that lets the action go on. That
+			// is hawkbell's choice, not a limit of the agent: Gemini CLI
+			// 0.71.1 honours an undocumented decision "ask" on BeforeTool.
+			// It then shows its own confirmation dialog, even under
+			// --yolo, with systemMessage as the text. In a headless run
+			// (-p) that dialog waits for an answer nobody can give, which
+			// is why the caller has to opt in (Decision.Confirm) and must
+			// not for an ask that only stands in for a missing verdict.
+			// Such an ask names no rule, and without a rule the warning
+			// is sent whatever Confirm says. A prompt has no such dialog.
+			if d.Confirm && d.RuleID != "" && req.EventName == "BeforeTool" {
+				return jsonLine(geminiReply{Decision: "ask", SystemMessage: msg}), nil, 0
+			}
 			return warn(msg)
 		case ActionAllow:
 			if req.EventName == "BeforeTool" {
@@ -170,7 +230,11 @@ func (gemini) events() []HookEvent {
 	// Gemini runs hooks synchronously (no background option). The model
 	// hooks (BeforeModel, AfterModel, BeforeToolSelection) are left out:
 	// AfterModel fires per streamed chunk and all three carry whole LLM
-	// requests, which is cost without detection value here.
+	// requests, which is cost without detection value here. PreCompress is
+	// left out too: the CLI runs it before every model request, compressing
+	// or not (see build), so registering it costs one hook process per
+	// request to learn nothing. A compression the user asks for with
+	// /compress is therefore not reported from hooks.
 	return []HookEvent{
 		{Name: "SessionStart"},
 		{Name: "BeforeAgent", Blocking: true},
@@ -178,7 +242,6 @@ func (gemini) events() []HookEvent {
 		{Name: "AfterTool"},
 		{Name: "AfterAgent"},
 		{Name: "Notification"},
-		{Name: "PreCompress"},
 		{Name: "SessionEnd"},
 	}
 }

@@ -123,6 +123,12 @@ func TestRealTranscripts(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, p := range probs {
+			if p.Kind == ProblemUnknownRecord {
+				// A record type to look at, not a failure: the counts
+				// above say how much of the corpus it is.
+				t.Logf("note: %s (%s)", p.Detail, filepath.Base(p.Path))
+				continue
+			}
 			t.Errorf("problem: %s %s (%s)", p.Kind, filepath.Base(p.Path), p.Detail)
 		}
 		if len(evs) == 0 {

@@ -1,14 +1,18 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/thomastysong/thomastysong/hawkbell/internal/catalog"
+	"github.com/thomastysong/thomastysong/hawkbell/internal/discovery"
 	"github.com/thomastysong/thomastysong/hawkbell/internal/event"
 	"github.com/thomastysong/thomastysong/hawkbell/internal/hookinstall"
 	"github.com/thomastysong/thomastysong/hawkbell/internal/platform"
@@ -74,6 +78,26 @@ func (a *app) hookOptions(h *hookFlags, cat *catalog.Catalog, defaultScope event
 	return o, nil
 }
 
+// statusHome sets the home a managed-tier audit looks at the user settings
+// of: --home, else the caller's own, with the caller's relocation
+// variables only for the caller's own home (as hookOptions does for the
+// user tier). No home at all is not an error: the audit then says what it
+// could not check.
+func (a *app) statusHome(h *hookFlags, cat *catalog.Catalog, o *hookinstall.Options) error {
+	if h.home != "" {
+		abs, err := filepath.Abs(h.home)
+		if err != nil {
+			return err
+		}
+		o.Home = abs
+		return nil
+	}
+	if o.Home = a.homeDir(); o.Home != "" {
+		o.Env = a.relocationEnv(cat)
+	}
+	return nil
+}
+
 // homeDir is the caller's home: $HOME (USERPROFILE on Windows) when it is
 // an existing directory, else the account database's.
 func (a *app) homeDir() string {
@@ -105,6 +129,74 @@ func (a *app) relocationEnv(cat *catalog.Catalog) map[string]string {
 		return nil
 	}
 	return env
+}
+
+// installationsOf is discovery.Installations; a variable so that the tests
+// keep the search to their fixtures instead of the machine they run on.
+var installationsOf = discovery.Installations
+
+// releaseSearchTime bounds the search for installed agent releases, so a
+// slow home cannot hold an install up. What the time did not cover counts
+// as not known.
+const releaseSearchTime = 20 * time.Second
+
+// hookReleases looks up, for the agents whose hook registration depends on
+// the installed release (Claude Code: a release that does not know a hook
+// event named in a settings file rejects the file), where each is
+// installed and which release each place holds. home is the one home to
+// search for a user's own file; "" searches every home this process may
+// read, which a machine-wide file needs.
+func hookReleases(ctx context.Context, cat *catalog.Catalog, agents []string, root, home string) map[string]hookinstall.Installed {
+	ids := hookinstall.ReleaseAware(cat, agents)
+	if len(ids) == 0 {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	do := discovery.Options{Catalog: cat, HostRoot: root, Deadline: releaseSearchTime}
+	otherHomes := ""
+	switch {
+	case home != "":
+		do.Users = []platform.UserHome{userOfHome(home, root)}
+		otherHomes = "only the home " + home + " was searched"
+	case root == "" && !platform.IsPrivileged():
+		otherHomes = "the homes of other users cannot be read without privilege"
+	}
+	out := make(map[string]hookinstall.Installed, len(ids))
+	for _, id := range ids {
+		found, incomplete, err := installationsOf(ctx, do, id)
+		in := hookinstall.Installed{Incomplete: incomplete, OtherHomes: otherHomes}
+		if err != nil {
+			in.Incomplete = "the search failed"
+		}
+		for _, f := range found {
+			in.Releases = append(in.Releases, hookinstall.Release{Version: f.Version, Path: f.Path, Home: f.Home})
+		}
+		out[id] = in
+	}
+	return out
+}
+
+// userOfHome names the account a home belongs to, for the search's owner
+// checks: the account database's entry for that home, else the owner of
+// the directory. home is a path inside root when root is set.
+func userOfHome(home, root string) platform.UserHome {
+	if root == "" {
+		clean := filepath.Clean(home)
+		if users, err := platform.Users(); err == nil {
+			for _, u := range users {
+				if u.Home != "" && filepath.Clean(u.Home) == clean {
+					return u
+				}
+			}
+		}
+	}
+	u := platform.UserHome{Home: home}
+	if uid, ok := platform.PathOwner(filepath.Join(root, home)); ok {
+		u.UID = uid
+	}
+	return u
 }
 
 func defaultHookScope() event.Scope {
@@ -232,6 +324,13 @@ A file that held nothing but hawkbell's entries is removed (kept as a backup).`
 		if inTempDir(o.Binary) {
 			a.warn(name, "the hook will run %s, which is in a temporary directory; install the binary first or pass --binary", o.Binary)
 		}
+		// A user's own file is read by the machine-wide installations and
+		// the ones in that home; a machine-wide file by everyone's.
+		searchHome := ""
+		if o.Scope == event.ScopeUser {
+			searchHome = o.Home
+		}
+		o.Installed = hookReleases(a.ctx, cat, o.Agents, o.Root, searchHome)
 		if *guard {
 			ge = planGuardMode(hookConfigPath(o.Root), guardWrites(o.Scope))
 			res.Guard = &ge.guardJSON
@@ -441,20 +540,25 @@ func toHookStates(st []hookinstall.State, user, home string) []hookState {
 // where it exists, and the user tier of every account this process can see
 // (every person's home when privileged).
 func allHookStates(cat *catalog.Catalog, agents []string, root string) ([]hookState, error) {
-	st, err := hookinstall.Status(cat, hookinstall.Options{Scope: event.ScopeManaged, Agents: agents, Root: root})
-	if err != nil {
-		return nil, err
-	}
-	out := toHookStates(st, "", "")
-	out = append(out, systemHookStates(cat, agents, root)...)
+	installed := hookReleases(context.Background(), cat, agents, root, "")
 	users, uerr := platform.Users()
+	var homes []platform.UserHome
 	seen := map[string]bool{}
 	for _, u := range users {
 		if u.Home == "" || seen[u.Home] {
 			continue
 		}
 		seen[u.Home] = true
-		us, err := hookinstall.Status(cat, hookinstall.Options{Scope: event.ScopeUser, Agents: agents, Root: root, Home: u.Home})
+		homes = append(homes, u)
+	}
+	st, err := managedStatesFor(cat, agents, root, homes, installed)
+	if err != nil {
+		return nil, err
+	}
+	out := toHookStates(st, "", "")
+	out = append(out, systemHookStatesWith(cat, agents, root, installed)...)
+	for _, u := range homes {
+		us, err := hookinstall.Status(cat, hookinstall.Options{Scope: event.ScopeUser, Agents: agents, Root: root, Home: u.Home, Installed: installed})
 		if err != nil {
 			continue
 		}
@@ -463,13 +567,96 @@ func allHookStates(cat *catalog.Catalog, agents []string, root string) ([]hookSt
 	return out, uerr
 }
 
+// managedStatesFor audits the managed tier once per home and keeps, per
+// file, the worst state any of them gives. A managed file is one file, but
+// whether its hooks run can differ per user: a user's own Gemini CLI
+// settings can switch the hooks of the system settings off for that user,
+// which the audit can only see with the home at hand. The detail names the
+// accounts a state holds for when it does not hold for all.
+func managedStatesFor(cat *catalog.Catalog, agents []string, root string, homes []platform.UserHome, installed map[string]hookinstall.Installed) ([]hookinstall.State, error) {
+	base, err := hookinstall.Status(cat, hookinstall.Options{Scope: event.ScopeManaged, Agents: agents, Root: root, Installed: installed})
+	if err != nil {
+		return nil, err
+	}
+	out := append([]hookinstall.State(nil), base...)
+	who := make([][]string, len(base))
+	read := 0
+	var first []hookinstall.State
+	for _, u := range homes {
+		us, err := hookinstall.Status(cat, hookinstall.Options{Scope: event.ScopeManaged, Agents: agents, Root: root, Home: u.Home, Installed: installed})
+		if err != nil || len(us) != len(base) {
+			continue
+		}
+		read++
+		if first == nil {
+			first = us
+		}
+		for i := range us {
+			if us[i].Path != base[i].Path || us[i].AgentID != base[i].AgentID || us[i].Status == base[i].Status {
+				continue
+			}
+			name := firstNonEmpty(u.Name, u.UID, u.Home)
+			switch {
+			case hookStateRank(us[i].Status) > hookStateRank(out[i].Status):
+				out[i], who[i] = us[i], []string{name}
+			case us[i].Status == out[i].Status && len(who[i]) > 0:
+				who[i] = append(who[i], name)
+			}
+		}
+	}
+	for i := range out {
+		switch {
+		case len(who[i]) > 0:
+			out[i].Detail = "for " + someAccounts(who[i]) + " (" + strconv.Itoa(len(who[i])) + " of " + strconv.Itoa(read) + " accounts looked at): " + out[i].Detail
+		case first != nil && first[i].Path == base[i].Path && first[i].Status == base[i].Status && first[i].Detail != base[i].Detail:
+			// Nobody's own settings change the state. What was read is the
+			// same for every account, so the first one's detail stands for
+			// all of them.
+			out[i].Detail = first[i].Detail + "; the user settings of " + strconv.Itoa(read) + " accounts were looked at, with the same result"
+		}
+	}
+	return out, nil
+}
+
+// hookStateRank orders the states of an installed hook file by how much
+// they take away: a file the agent ignores is worse than one that differs
+// from what install writes.
+func hookStateRank(status string) int {
+	switch status {
+	case hookinstall.StatusManaged, hookinstall.StatusUser:
+		return 0
+	case hookinstall.StatusModified:
+		return 1
+	case hookinstall.StatusInsecure:
+		return 2
+	case hookinstall.StatusShadowed:
+		return 3
+	}
+	return 4
+}
+
+// someAccounts names the first few accounts and counts the rest.
+func someAccounts(names []string) string {
+	const max = 3
+	if len(names) <= max {
+		return strings.Join(names, ", ")
+	}
+	return strings.Join(names[:max], ", ") + " and " + strconv.Itoa(len(names)-max) + " more"
+}
+
 // systemHookStates audits the machine-wide tier that is not policy (Codex
 // reads hooks.json beside its system config.toml; `hooks install --scope
 // system` writes it). Only files that exist are returned: the tier is
 // optional and absent on most machines, and the agents without one have
 // nothing to report.
 func systemHookStates(cat *catalog.Catalog, agents []string, root string) []hookState {
-	st, err := hookinstall.Status(cat, hookinstall.Options{Scope: event.ScopeSystem, Agents: agents, Root: root})
+	return systemHookStatesWith(cat, agents, root, nil)
+}
+
+// systemHookStatesWith is systemHookStates with the installed agent
+// releases the caller already looked up (hookReleases).
+func systemHookStatesWith(cat *catalog.Catalog, agents []string, root string, installed map[string]hookinstall.Installed) []hookState {
+	st, err := hookinstall.Status(cat, hookinstall.Options{Scope: event.ScopeSystem, Agents: agents, Root: root, Installed: installed})
 	if err != nil {
 		return nil
 	}
@@ -519,13 +706,29 @@ system tier where a file exists (Codex), and the caller's user tier.`)
 		if err != nil {
 			return a.usageErr("hooks status", "%v", err)
 		}
+		if o.Scope == event.ScopeManaged {
+			// A managed file is audited as the caller's agent sees it (or
+			// the account's that --home names): a user's own settings can
+			// switch the hooks of Gemini CLI's system settings off, and
+			// without a home that shows only as "not checked".
+			if err := a.statusHome(&h, cat, &o); err != nil {
+				return a.usageErr("hooks status", "%v", err)
+			}
+		}
+		// One search serves both tiers: hookinstall counts, for a user's
+		// file, only the machine-wide installations and those in o.Home.
+		searchHome := ""
+		if o.Scope == event.ScopeUser {
+			searchHome = o.Home
+		}
+		o.Installed = hookReleases(a.ctx, cat, o.Agents, o.Root, searchHome)
 		st, err := hookinstall.Status(cat, o)
 		if err != nil {
 			return a.fail("hooks status", err)
 		}
 		states = toHookStates(st, platform.CurrentUser().Name, o.Home)
 		if o.Scope == "" {
-			states = append(states, systemHookStates(cat, h.agents, h.root)...)
+			states = append(states, systemHookStatesWith(cat, h.agents, h.root, o.Installed)...)
 		}
 	}
 	if h.asJSON {

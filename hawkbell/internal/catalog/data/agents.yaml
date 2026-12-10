@@ -232,6 +232,18 @@ products:
       - {<<: *codex_user, key: sandbox_mode, value: danger-full-access, flag: sandbox_disabled, severity: high}
       - {<<: *codex_user, key: "projects.*.trust_level", value: trusted, flag: project_trusted, severity: info}
       - {<<: *codex_user, key: history.persistence, value: none, flag: prompt_history_disabled, severity: low}
+      # Where the conversation and the credential go. User file only: the
+      # same keys in a project's .codex/config.toml are reported by the
+      # project checks (base_url_override on the project file).
+      - &codex_endpoint
+        file: ["${CODEX_HOME:-~/.codex}/config.toml"]
+        format: toml
+        key: openai_base_url
+        op: exists
+        flag: api_base_url_override
+        severity: medium
+      - {<<: *codex_endpoint, key: chatgpt_base_url}
+      - {<<: *codex_endpoint, key: "model_providers.*.base_url"}
       - file:
           posix: ["/etc/codex/requirements.toml"]
           windows: ['%ProgramData%\OpenAI\Codex\requirements.toml']
@@ -351,6 +363,9 @@ products:
         scope: managed
     skills: ["${GEMINI_CLI_HOME:-~}/.gemini/skills", "~/.agents/skills", "./.gemini/skills", "./.agents/skills"]
     rules: ["${GEMINI_CLI_HOME:-~}/.gemini/GEMINI.md", "./GEMINI.md", "${GEMINI_CLI_HOME:-~}/.gemini/policies"]
+    # One directory per installed extension (gemini-extension.json with its
+    # MCP servers, hooks/hooks.json, .gemini-extension-install.json).
+    plugins: ["${GEMINI_CLI_HOME:-~}/.gemini/extensions"]
     subagents: ["./.gemini/agents"]
     commands: ["${GEMINI_CLI_HOME:-~}/.gemini/commands"]
     transcript:
@@ -370,11 +385,30 @@ products:
         across system, user and project settings. There is no plist or
         registry policy, and GEMINI_CLI_SYSTEM_SETTINGS_PATH repoints the
         system file, so the managed tier is weaker than the others.
-        hooksConfig.enabled false turns hooks off. Timeouts are in
+        hooksConfig.enabled false turns hooks off; the system file outranks
+        the user's and the project's only when it sets the key, so a managed
+        install sets it to true there. hooksConfig.disabled lists hooks by
+        name (or by command for a hook without one) and merges across every
+        settings file: an entry in any of them, a project's included,
+        switches that hook off and no file can take it back. Hooks from
+        settings files, system and user included, do not run in a folder
+        the user marked untrusted (trustedFolders.json; folder trust is on
+        by default); only hooks brought by an extension do. Timeouts are in
         milliseconds (default 60000) and only produce a warning.
     risky_flags: [--yolo, --approval-mode yolo, --approval-mode auto_edit]
     settings:
-      - {file: ["${GEMINI_CLI_HOME:-~}/.gemini/settings.json", "./.gemini/settings.json"], format: json, key: hooksConfig.enabled, op: eq, value: "false", flag: hooks_disabled, severity: high}
+      - &gemini_hooks_off
+        file: ["${GEMINI_CLI_HOME:-~}/.gemini/settings.json", "./.gemini/settings.json"]
+        format: json
+        key: hooksConfig.enabled
+        op: eq
+        value: "false"
+        flag: hooks_disabled
+        severity: high
+      # hooksConfig.disabled lists hooks by name; hawkbell registers its
+      # handlers under the name "hawkbell". The lists of all settings files
+      # merge, so an entry in any of them switches the hook off.
+      - {<<: *gemini_hooks_off, key: hooksConfig.disabled, op: contains, value: hawkbell}
       - {file: *gemini_system, format: json, key: security.disableYoloMode, op: ne, value: "true", flag: yolo_mode_not_locked, severity: low}
       - {file: *gemini_system, format: json, key: admin.secureModeEnabled, op: ne, value: "true", flag: secure_mode_not_enforced, severity: info}
       - {format: env, key: GEMINI_CLI_SYSTEM_SETTINGS_PATH, op: exists, flag: managed_settings_path_overridden, severity: high}

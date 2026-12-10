@@ -76,18 +76,6 @@
         ]
       }
     ],
-    "PreCompress": [
-      {
-        "hooks": [
-          {
-            "name": "hawkbell",
-            "type": "command",
-            "command": "[ -x '/usr/local/bin/hawkbell' ] || exit 0; exec '/usr/local/bin/hawkbell' hook --agent gemini-cli",
-            "timeout": 10000
-          }
-        ]
-      }
-    ],
     "SessionEnd": [
       {
         "hooks": [
@@ -100,6 +88,9 @@
         ]
       }
     ]
+  },
+  "hooksConfig": {
+    "enabled": true
   }
 }
 # ----

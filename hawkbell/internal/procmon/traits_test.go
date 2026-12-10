@@ -13,8 +13,10 @@ func TestTraits(t *testing.T) {
 		env      map[string]string
 		headless bool
 		bare     bool
-		hookFree bool
-		persist  bool
+		// hookTrust: the run accepts hooks without the agent's trust
+		// review. Such a run is not hook-free: the flag makes hooks run.
+		hookTrust bool
+		persist   bool
 	}{
 		{"claude-code", []string{"claude", "-p", "hi"}, nil, true, false, false, false},
 		{"claude-code", []string{"claude", "--print"}, nil, true, false, false, false},
@@ -33,6 +35,11 @@ func TestTraits(t *testing.T) {
 		{"codex", []string{"npx", "@openai/codex", "exec"}, nil, true, false, false, false},
 		{"codex", []string{"codex", "please exec the tests"}, nil, false, false, false, false},
 		{"codex", []string{"codex", "--dangerously-bypass-hook-trust"}, nil, false, false, true, false},
+		{"codex", []string{"codex", "exec", "--dangerously-bypass-hook-trust", "fix"}, nil, true, false, true, false},
+		{"codex", []string{"codex", "--dangerously-bypass-hook-trust=false"}, nil, false, false, false, false},
+		{"codex", []string{"codex", "--", "--dangerously-bypass-hook-trust"}, nil, false, false, false, false}, // a prompt
+		{"codex", []string{"codex", "--dangerously-bypass-approvals-and-sandbox"}, nil, false, false, false, false},
+		{"claude-code", []string{"claude", "--dangerously-bypass-hook-trust"}, nil, false, false, false, false}, // not a flag of this agent
 		// codex-rs/cli/src/main.rs: Exec has visible_alias "e"; Review runs
 		// a code review non-interactively.
 		{"codex", []string{"codex", "e", "--dangerously-bypass-approvals-and-sandbox", "fix the build"}, nil, true, false, false, false},
@@ -56,8 +63,8 @@ func TestTraits(t *testing.T) {
 	for _, tc := range tests {
 		tr := traitsByAgent[tc.agent]
 		ops := operands(tc.args)
-		got := []bool{tr.headless(ops), tr.bare(ops, tc.env), tr.hookFree(ops), tr.persistenceFree(ops, tc.env)}
-		want := []bool{tc.headless, tc.bare, tc.hookFree, tc.persist}
+		got := []bool{tr.headless(ops), tr.bare(ops, tc.env), tr.hookTrust(ops), tr.persistenceFree(ops, tc.env)}
+		want := []bool{tc.headless, tc.bare, tc.hookTrust, tc.persist}
 		if !reflect.DeepEqual(got, want) {
 			t.Errorf("%s %q %v: got %v, want %v", tc.agent, tc.args, tc.env, got, want)
 		}

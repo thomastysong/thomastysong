@@ -364,7 +364,14 @@ func TestLegacyDetailNamesWhatRuns(t *testing.T) {
 						case agent == "copilot-cli" || agent == "cursor":
 							return newDocument(es, kindFlat, nil)
 						}
-						return newDocument(es, kindGroups, nil)
+						var extra jobj
+						if agent == "gemini-cli" && sc == event.ScopeManaged && !legacy {
+							// Install now also pins hooksConfig.enabled in
+							// Gemini CLI's system settings; the older
+							// release wrote the hooks alone.
+							extra = jobj{{geminiHooksConfig, jobj{{geminiEnabled, true}}}}
+						}
+						return newDocument(es, kindGroups, extra)
 					}
 					if cur := render(false); !bytes.Equal(cur, p.After) {
 						t.Fatalf("%s: the test renders another file than install:\n%s\nwant\n%s", where, cur, p.After)

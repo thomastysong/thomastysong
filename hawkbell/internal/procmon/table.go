@@ -93,6 +93,7 @@ func (r *root) absorb(p *AgentProc) {
 	r.ap.Headless = r.ap.Headless || p.Headless
 	r.ap.Bare = r.ap.Bare || p.Bare
 	r.ap.HookFree = r.ap.HookFree || p.HookFree
+	r.ap.HookTrustBypassed = r.ap.HookTrustBypassed || p.HookTrustBypassed
 	r.ap.PersistenceFree = r.ap.PersistenceFree || p.PersistenceFree
 	if r.ap.ConfigHome == "" {
 		r.ap.ConfigHome = p.ConfigHome

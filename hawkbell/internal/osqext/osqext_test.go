@@ -238,22 +238,25 @@ func TestReplacedDatabaseIsReopened(t *testing.T) {
 
 func TestGenerateReportsRealErrors(t *testing.T) {
 	dir := t.TempDir()
-	// Not a database at all.
+	prev := Logf
+	Logf = func(string, ...any) {}
+	defer func() { Logf = prev }()
+	// Not a database at all: nothing in it is served, and the table reads
+	// as empty so that the heartbeat guard fails (an error would leave
+	// Fleet without a policy result or a label for the host).
 	junk := filepath.Join(dir, "junk.db")
 	os.WriteFile(junk, []byte(strings.Repeat("this is not sqlite ", 200)), 0o600)
 	agents, _ := state.Table("agents")
 	src := newSource(junk)
 	defer src.close()
-	if rows, err := generator(src, agents)(t.Context(), table.QueryContext{}); err == nil {
-		t.Fatalf("garbage file served %d rows without error", len(rows))
-	} else if !strings.Contains(err.Error(), "hawkbell_agents") {
-		t.Errorf("error does not name the table: %v", err)
+	if rows, err := generator(src, agents)(t.Context(), table.QueryContext{}); err != nil || rows == nil || len(rows) != 0 {
+		t.Fatalf("garbage file: rows=%v err=%v, want an empty table", rows, err)
 	}
 	// A directory at the path.
 	src2 := newSource(dir)
 	defer src2.close()
-	if _, err := generator(src2, agents)(t.Context(), table.QueryContext{}); err == nil {
-		t.Fatal("a directory was accepted as the database")
+	if rows, err := generator(src2, agents)(t.Context(), table.QueryContext{}); err != nil || rows == nil || len(rows) != 0 {
+		t.Fatalf("a directory at the path: rows=%v err=%v, want an empty table", rows, err)
 	}
 	// A cancelled query context ends promptly with an error.
 	path := filepath.Join(dir, "state.db")

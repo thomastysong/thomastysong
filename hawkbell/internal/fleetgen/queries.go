@@ -82,9 +82,11 @@ func (g *gen) labelInstalled() Label {
 func (g *gen) labelUnhealthy() Label {
 	return Label{
 		Name: "hawkbell sensor unhealthy",
+		// Fleet allows 255 characters here; the README has the long form.
 		Description: "hawkbell is installed but its heartbeat is older than " + human(g.r.alert) +
-			" or missing. A host whose hawkbell tables are not loaded at all cannot answer this " +
-			"query; it appears in \"hawkbell tables unavailable\" instead.",
+			", more than " + human(state.HeartbeatMaxAhead) + " in the future, or missing (also a damaged " +
+			"or untrusted state database under the extension). Hosts without hawkbell tables are in " +
+			"\"hawkbell tables unavailable\".",
 		Query: "SELECT 1 FROM file\nWHERE " + g.installedPredicate() +
 			"\n  AND NOT " + state.HeartbeatGuard(g.r.alert) + "\nLIMIT 1;",
 	}
@@ -132,7 +134,9 @@ func (g *gen) sensorPolicy() Policy {
 		Name: "hawkbell - sensor is reporting",
 		Description: "The hawkbell sensor wrote a heartbeat to its state database in the last " + human(g.r.alert) +
 			". This is the policy to alert on: every other hawkbell policy only fails after " + human(g.r.guard) +
-			" without a heartbeat, so that a laptop waking from sleep does not turn them all red.",
+			" without a heartbeat, so that a laptop waking from sleep does not turn them all red." +
+			" A heartbeat dated more than " + human(state.HeartbeatMaxAhead) + " in the future (written while" +
+			" the host clock was ahead) does not count, here or in any other hawkbell policy.",
 		Resolution: "Check that the hawkbell service is installed and running (`hawkbell doctor`) and that the " +
 			"state database path in the agent options matches the sensor's configuration.",
 		Window: g.r.alert,

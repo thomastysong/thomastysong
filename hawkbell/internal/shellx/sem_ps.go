@@ -130,11 +130,13 @@ func psParse(args []arg) psArgs {
 	for i := 0; i < len(args); i++ {
 		s := args[i].s
 		if len(s) >= 2 && s[0] == '-' && !args[i].quoted && (s[1] >= 'a' && s[1] <= 'z' || s[1] >= 'A' && s[1] <= 'Z') {
-			name := strings.ToLower(s[1:])
-			if j := strings.IndexByte(name, ':'); j > 0 {
-				p.named = append(p.named, psParam{name: name[:j], val: arg{s: s[j+2:], dyn: args[i].dyn, t: args[i].t}, has: true})
+			// The colon is looked up before lower-casing: an offset in the
+			// lower-cased name is not one in s.
+			if j := strings.IndexByte(s, ':'); j > 1 {
+				p.named = append(p.named, psParam{name: strings.ToLower(s[1:j]), val: arg{s: s[j+1:], dyn: args[i].dyn, t: args[i].t}, has: true})
 				continue
 			}
+			name := strings.ToLower(s[1:])
 			if psIsSwitch(name) || i+1 >= len(args) || (len(args[i+1].s) >= 2 && args[i+1].s[0] == '-' && !args[i+1].quoted && !isDigits(args[i+1].s[1:])) {
 				p.named = append(p.named, psParam{name: name})
 				continue

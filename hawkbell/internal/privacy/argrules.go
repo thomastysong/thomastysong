@@ -66,11 +66,29 @@ func moreArgSecrets(in, out []string) {
 		}
 	}
 	untouched := func(i int) bool { return out[i] == in[i] && !keepRef(in[i]) }
+	// An assignment in front of the command ("STRIPE_KEY=V ./run.sh").
+	if a := in[0]; untouched(0) && a != "" && a[0] != '-' {
+		if eq := strings.IndexByte(a, '='); eq > 0 && keyName(a[:eq]) && looksGenerated(a[eq+1:], minKeyToken) {
+			out[0] = a[:eq+1] + newMarker(classify.KindGenericSecret, a[eq+1:])
+		}
+	}
 	for i := 1; i < len(in); i++ {
 		if !untouched(i) {
 			continue
 		}
 		a := in[i]
+		// A name that ends in "key" is not a secret name on its own; a
+		// generated value under it is a key (literals.go): STRIPE_KEY=V,
+		// --key V, --stripe-key=V, -k V.
+		if eq := strings.IndexByte(a, '='); eq > 0 && eq < len(a)-1 {
+			if name := strings.TrimLeft(a[:eq], "-"); keyName(name) && (a[0] != '-' || keyFlag(a[:eq])) && looksGenerated(a[eq+1:], minKeyToken) {
+				out[i] = a[:eq+1] + newMarker(classify.KindGenericSecret, a[eq+1:])
+				continue
+			}
+		} else if keyFlag(a) && i+1 < len(in) && untouched(i+1) && looksGenerated(in[i+1], minKeyToken) {
+			out[i+1] = newMarker(classify.KindGenericSecret, in[i+1])
+			continue
+		}
 		if sep, val, ok := passFlag(a); ok {
 			switch {
 			case sep && val != "" && !keepRef(val):
@@ -82,12 +100,39 @@ func moreArgSecrets(in, out []string) {
 	}
 }
 
+// cookieTools take a cookie string with -b / --cookie; jqTools bind a
+// value to a variable name with --arg NAME VALUE.
+var (
+	cookieTools = map[string]bool{"curl": true, "curlie": true}
+	jqTools     = map[string]bool{"jq": true, "gojq": true, "jaq": true, "yq": true}
+)
+
 // argTool reports a program name with tool-specific flag rules.
 func argTool(prog string) bool {
 	_, a := attachedOrNext[prog]
 	_, b := nextOnly[prog]
 	_, c := attachedOnly[prog]
-	return a || b || c || sambaTools[prog] || prog == "lftp"
+	return a || b || c || sambaTools[prog] || prog == "lftp" || cookieTools[prog] || jqTools[prog]
+}
+
+// namedSecret reports whether value, bound to name, is a credential: by
+// the name alone (token, password, api_key: classify's rules for
+// NAME=value), or as a generated value under a name ending in "key".
+func namedSecret(name, value string) (kind string, ok bool) {
+	if name == "" || value == "" || len(name) > 128 || keepRef(value) || strings.ContainsAny(name, "= \t") {
+		return "", false
+	}
+	pair := name + "=" + value
+	if red := classify.RedactArgs([]string{"", pair}); len(red) == 2 && red[1] != pair {
+		if strings.Contains(red[1], classify.KindPassword) {
+			return classify.KindPassword, true
+		}
+		return classify.KindGenericSecret, true
+	}
+	if keyName(name) && looksGenerated(value, minKeyToken) {
+		return classify.KindGenericSecret, true
+	}
+	return "", false
 }
 
 // toolArgSecrets applies the rules of the program in[0]. top is false for
@@ -130,6 +175,21 @@ func toolArgSecrets(in, out []string, top bool) {
 			after(i, len(f))
 		}
 		switch {
+		case cookieTools[prog] && (a == "-b" || a == "--cookie") && i+1 < len(in):
+			// curl -b 'name=value; name2=value2'. Without "=" the argument
+			// is the file the cookies are read from.
+			if strings.Contains(in[i+1], "=") && untouched(i+1) {
+				out[i+1] = newMarker(classify.KindCookieHeader, in[i+1])
+			}
+		case cookieTools[prog] && strings.HasPrefix(a, "--cookie=") && strings.Contains(a[9:], "="):
+			if !keepRef(a[9:]) {
+				out[i] = a[:9] + newMarker(classify.KindCookieHeader, a[9:])
+			}
+		case jqTools[prog] && (a == "--arg" || a == "--argjson") && i+2 < len(in):
+			// jq --arg NAME VALUE
+			if kind, ok := namedSecret(in[i+1], in[i+2]); ok && untouched(i+2) {
+				out[i+2] = newMarker(kind, in[i+2])
+			}
 		case prog == "lftp" && a == "-u" && i+1 < len(in):
 			// lftp -u user,password
 			if j := strings.IndexByte(in[i+1], ','); j >= 0 {

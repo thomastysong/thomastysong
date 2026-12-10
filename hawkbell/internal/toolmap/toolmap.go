@@ -5,7 +5,9 @@
 // Sources for the tables (read 2026-11-11):
 //   - Claude Code: https://code.claude.com/docs/en/tools-reference.md
 //   - Codex: openai/codex main, codex-rs/core/src/tools/handlers/*_spec.rs and
-//     codex-rs/protocol/src/models.rs (ResponseItem variants)
+//     codex-rs/protocol/src/models.rs (ResponseItem variants); the
+//     code-mode tools ("exec", "wait") and which tools get no hook from
+//     sessions of Codex CLI 0.172.0 (2026-11-27)
 //   - Gemini CLI: google-gemini/gemini-cli main,
 //     packages/core/src/tools/definitions/base-declarations.ts, tool-names.ts
 //     and mcp-tool.ts
@@ -172,6 +174,15 @@ var exact = map[string]map[string]event.ToolKind{
 	},
 }
 
+// codexWrappers are the tools Codex offers a model in code mode
+// (0.172.0: every bundled model but one): "exec" takes JavaScript that
+// calls the real tools (tools.exec_command, tools.apply_patch, MCP tools)
+// and "wait" resumes a script that yielded. Neither acts on anything by
+// itself; what ran is in the turn items the session log records. They are
+// kept out of the exact table because that table is lent to unknown
+// agents, and "exec" is what another harness would call its shell tool.
+var codexWrappers = map[string]event.ToolKind{"exec": event.ToolOther, "wait": event.ToolOther}
+
 // fallbackOrder is the table order tried for an unknown agent id. Many
 // agents and SDK harnesses reuse Claude Code's or Codex's tool names.
 var fallbackOrder = []string{AgentClaude, AgentCodex, AgentGemini, AgentCopilot, AgentCursor}
@@ -192,6 +203,11 @@ func Kind(agentID, toolName string) (kind event.ToolKind, mcpServer, mcpTool str
 		if k, ok := tbl[lower]; ok {
 			return k, "", ""
 		}
+		if agentID == AgentCodex {
+			if k, ok := codexWrappers[lower]; ok {
+				return k, "", ""
+			}
+		}
 	} else {
 		for _, id := range fallbackOrder {
 			if k, ok := exact[id][lower]; ok {
@@ -210,8 +226,48 @@ func Known(agentID, toolName string) bool {
 	if _, _, ok := SplitMCP(agentID, toolName); ok {
 		return true
 	}
-	_, ok := exact[agentID][strings.ToLower(toolName)]
-	return ok
+	lower := strings.ToLower(toolName)
+	if _, ok := exact[agentID][lower]; ok {
+		return true
+	}
+	_, ok := codexWrappers[lower]
+	return ok && agentID == AgentCodex
+}
+
+// Labels a session-log parser puts on a tool record. They are defined here
+// because what they say is a fact about an agent's tool, which is this
+// package's subject, and the engine reads them.
+const (
+	// LabelNoHook ("true") marks a record of a tool call for which the
+	// agent's hook protocol has no event (see NoHook). The record is
+	// evaluated like any other; only the absence of a hook record for it
+	// means nothing.
+	LabelNoHook = "no_hook"
+	// LabelCommandVia ("stdin") marks a record whose target.command is
+	// text written to a process that was already running (see
+	// TypedInput), not a command line the agent started.
+	LabelCommandVia = "command_via"
+)
+
+// NoHook reports whether the agent runs no hook for the tool, so that a
+// session-log record of the call can never have a hook twin: Codex's
+// code-mode wrapper ("exec", "wait"; its hooks fire for the nested calls
+// instead, under the turn item's id) and "write_stdin". Observed with Codex
+// 0.172.0, which fired PreToolUse and PostToolUse for exec_command,
+// apply_patch, view_image and MCP tools and nothing for these.
+func NoHook(agentID, toolName string) bool {
+	if Canonical(agentID) != AgentCodex {
+		return false
+	}
+	lower := strings.ToLower(toolName)
+	_, wrapper := codexWrappers[lower]
+	return wrapper || lower == "write_stdin"
+}
+
+// TypedInput reports whether the tool writes text to the standard input of
+// a process an earlier call started (Codex write_stdin {session_id, chars}).
+func TypedInput(agentID, toolName string) bool {
+	return Canonical(agentID) == AgentCodex && strings.EqualFold(toolName, "write_stdin")
 }
 
 // SplitMCP recognizes MCP tool naming conventions:

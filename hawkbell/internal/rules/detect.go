@@ -88,6 +88,52 @@ func (e *Engine) evidence(r *rule, fields map[string]any, memo evidenceMemo) map
 	return out
 }
 
+// evidenceWithheld is the privacy stage's marker for an evidence field it
+// refuses to copy (privacy.Withheld; this package cannot import privacy,
+// whose tests load the embedded rules).
+const evidenceWithheld = "[WITHHELD]"
+
+// contentEvidence reports an evidence name for content: prompt text, tool
+// input and output, written file content, web search queries. Rules match
+// on features computed from content, never on the content, so these names
+// have no value in the engine's view of an event and only the privacy
+// stage can decide whether to show them (it does in the full profile
+// only). The list is the privacy allowlist's content entries; tests in
+// both packages hold the two together.
+func contentEvidence(f string) bool {
+	switch f {
+	case "prompt.text", "tool.input", "tool.output", "target.query",
+		"content.prompt_text", "content.tool_input", "content.tool_output", "content.file_content":
+		return true
+	}
+	return strings.HasPrefix(f, "tool.input.") || strings.HasPrefix(f, "content.tool_input.")
+}
+
+// identityEvidence are the evidence names that carry an account name or
+// id: the fields the privacy stage replaces with a pseudonym when
+// pseudonymize_users is on.
+var identityEvidence = map[string]bool{"user.name": true, "user.id": true, "process.user": true, "asset.owner": true}
+
+// findingEvidence is evidence for a detection. A content field the engine
+// has no value for is still reported, as the withheld marker: without the
+// name the privacy stage never learns that the rule asked, and a finding
+// from a rule pack that tries to collect prompts or tool output would look
+// like any other. Outside the full profile the marker ships as it is; in
+// full the privacy stage shows the record's own content or drops the name.
+func (e *Engine) findingEvidence(r *rule, fields map[string]any, memo evidenceMemo) map[string]string {
+	out := e.evidence(r, fields, memo)
+	for _, f := range r.evidence {
+		if _, ok := out[f]; ok || !contentEvidence(f) {
+			continue
+		}
+		if out == nil {
+			out = make(map[string]string, len(r.evidence))
+		}
+		out[f] = evidenceWithheld
+	}
+	return out
+}
+
 // labels are the content labels of a detection; evaluate adds rules_hash
 // after the rule loop.
 func (e *Engine) labels(r *rule) map[string]string {
@@ -172,7 +218,7 @@ func (e *Engine) detection(r *rule, ev *event.Event, fields map[string]any, used
 			Maturity:   r.Maturity,
 			Category:   r.Category,
 			Tags:       tags,
-			Evidence:   e.inheritedEvidence(e.evidence(r, fields, memo), fields, memo),
+			Evidence:   e.inheritedEvidence(e.findingEvidence(r, fields, memo), fields, memo),
 			EventIDs:   ids,
 			Flags:      flagNames,
 			Response:   r.response,
@@ -228,6 +274,13 @@ func (e *Engine) posture(r *rule, ev *event.Event, fields map[string]any, now ti
 		sort.Strings(keys)
 		parts := make([]string, 0, len(keys))
 		for _, k := range keys {
+			// The owning account is in check.owner, where the privacy
+			// stage can replace it with a pseudonym. Rendered into this
+			// text it could not be replaced, and would name the account
+			// next to its pseudonym.
+			if identityEvidence[k] {
+				continue
+			}
 			parts = append(parts, k+"="+ev[k])
 		}
 		chk.Actual = cutString(strings.Join(parts, "; "), 512)

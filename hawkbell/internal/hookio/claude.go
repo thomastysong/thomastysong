@@ -30,42 +30,44 @@ func (c claudeWire) agentID() string {
 	return AgentClaude
 }
 
-// claudeTypes maps every documented Claude Code hook event (33) to an event
-// type. Events with no closer type are notifications.
+// claudeTypes maps every Claude Code hook event (34: the 33 of the hooks
+// reference as read on 2026-11-11, and PreSkillShellCommand, which 2.1.332
+// added) to an event type. Events with no closer type are notifications.
 var claudeTypes = map[string]string{
-	"SessionStart":        event.TypeSessionStart,
-	"SessionEnd":          event.TypeSessionEnd,
-	"UserPromptSubmit":    event.TypePromptSubmit,
-	"UserPromptExpansion": event.TypePromptSubmit,
-	"PreToolUse":          event.TypeToolPre,
-	"PostToolUse":         event.TypeToolPost,
-	"PostToolUseFailure":  event.TypeToolPost,
-	"PostToolBatch":       event.TypeToolPost,
-	"PermissionRequest":   event.TypePermissionDecision,
-	"PermissionDenied":    event.TypePermissionDecision,
-	"Stop":                event.TypeTurnEnd,
-	"StopFailure":         event.TypeTurnEnd,
-	"SubagentStart":       event.TypeSubagentStart,
-	"SubagentStop":        event.TypeSubagentStop,
-	"ConfigChange":        event.TypeConfigChange,
-	"PreCompact":          event.TypeCompact,
-	"PostCompact":         event.TypeCompact,
-	"Notification":        event.TypeNotification,
-	"Setup":               event.TypeNotification,
-	"InstructionsLoaded":  event.TypeNotification,
-	"MessageDisplay":      event.TypeNotification,
-	"TaskCreated":         event.TypeNotification,
-	"TaskCompleted":       event.TypeNotification,
-	"TeammateIdle":        event.TypeNotification,
-	"CwdChanged":          event.TypeNotification,
-	"DirectoryAdded":      event.TypeNotification,
-	"FileChanged":         event.TypeNotification,
-	"WorktreeCreate":      event.TypeNotification,
-	"WorktreeRemove":      event.TypeNotification,
-	"PreModelSwitch":      event.TypeNotification,
-	"PostModelSwitch":     event.TypeNotification,
-	"Elicitation":         event.TypeNotification,
-	"ElicitationResult":   event.TypeNotification,
+	"SessionStart":         event.TypeSessionStart,
+	"SessionEnd":           event.TypeSessionEnd,
+	"UserPromptSubmit":     event.TypePromptSubmit,
+	"UserPromptExpansion":  event.TypePromptSubmit,
+	"PreToolUse":           event.TypeToolPre,
+	"PreSkillShellCommand": event.TypeToolPre,
+	"PostToolUse":          event.TypeToolPost,
+	"PostToolUseFailure":   event.TypeToolPost,
+	"PostToolBatch":        event.TypeToolPost,
+	"PermissionRequest":    event.TypePermissionDecision,
+	"PermissionDenied":     event.TypePermissionDecision,
+	"Stop":                 event.TypeTurnEnd,
+	"StopFailure":          event.TypeTurnEnd,
+	"SubagentStart":        event.TypeSubagentStart,
+	"SubagentStop":         event.TypeSubagentStop,
+	"ConfigChange":         event.TypeConfigChange,
+	"PreCompact":           event.TypeCompact,
+	"PostCompact":          event.TypeCompact,
+	"Notification":         event.TypeNotification,
+	"Setup":                event.TypeNotification,
+	"InstructionsLoaded":   event.TypeNotification,
+	"MessageDisplay":       event.TypeNotification,
+	"TaskCreated":          event.TypeNotification,
+	"TaskCompleted":        event.TypeNotification,
+	"TeammateIdle":         event.TypeNotification,
+	"CwdChanged":           event.TypeNotification,
+	"DirectoryAdded":       event.TypeNotification,
+	"FileChanged":          event.TypeNotification,
+	"WorktreeCreate":       event.TypeNotification,
+	"WorktreeRemove":       event.TypeNotification,
+	"PreModelSwitch":       event.TypeNotification,
+	"PostModelSwitch":      event.TypeNotification,
+	"Elicitation":          event.TypeNotification,
+	"ElicitationResult":    event.TypeNotification,
 }
 
 // codexTypes maps the 14 Codex hook events (HooksToml keys in
@@ -136,6 +138,20 @@ func (c claudeWire) build(p obj, env map[string]string, raw []byte) ([]*event.Ev
 	case "PreToolUse":
 		c.tool(ev, p)
 		req.Blocking = true
+	case "PreSkillShellCommand":
+		// A shell command in the text of a skill or slash command
+		// ("!`cmd`"), which Claude Code runs while it loads the text, before
+		// the model sees it and outside the tool loop: no PreToolUse fires
+		// for it. The payload is a tool call's (tool_name "Bash",
+		// tool_input.command, a tool_use_id), plus the command's name,
+		// where it was defined and who invoked it ("user" for a typed
+		// slash command, "claude" for a skill the model chose).
+		c.tool(ev, p)
+		label(ev, "skill_shell", "1")
+		label(ev, "skill_name", p.str("command_name"))
+		enumLabel(ev, "command_source", p.str("command_source"))
+		enumLabel(ev, "invoked_by", p.str("invoked_by"))
+		req.Blocking = true
 	case "PermissionRequest":
 		// The agent's own rules decided to ask the user; a hook may answer
 		// in the user's place.
@@ -157,12 +173,17 @@ func (c claudeWire) build(p obj, env map[string]string, raw []byte) ([]*event.Ev
 		// Claude Code fires PostToolUse only for calls that succeeded
 		// (failures go to PostToolUseFailure). Codex has one event for
 		// both, so without a recognizable result field its outcome is
-		// unknown rather than assumed good.
+		// unknown rather than assumed good. That is the case for every
+		// shell command: Codex (0.172.0) hands the hook the command's
+		// output as a bare string and no exit status.
 		def := "ok"
 		if c.codex {
 			def = "unknown"
 		}
 		ev.Outcome = responseOutcome(resp, def)
+		if c.codex {
+			codexTextOutcome(ev, resp)
+		}
 		if ms := durationMS(p, "duration_ms"); ms > 0 {
 			ev.Outcome.DurationMS = ms
 		}
@@ -388,6 +409,21 @@ func (c claudeWire) respond(req *Request, d Decision) ([]byte, []byte, int) {
 		// for this event.
 		return jsonLine(preToolReply{hookSpecific{
 			HookEventName:            "PreToolUse",
+			PermissionDecision:       d.Action,
+			PermissionDecisionReason: msg,
+		}}), nil, 0
+	case "PreSkillShellCommand":
+		// The same reply under the event's own name. Claude Code 2.1.332
+		// keeps the command from running on "deny" and on "ask" alike (a
+		// skill that is loading cannot wait for an approval; the reason is
+		// shown with a note saying so). An allow is never sent: whether
+		// the command may run without the hook's objection is for the
+		// skill's allowed-tools and the user's permission rules.
+		if d.Action == ActionAllow {
+			return proceed()
+		}
+		return jsonLine(preToolReply{hookSpecific{
+			HookEventName:            "PreSkillShellCommand",
 			PermissionDecision:       d.Action,
 			PermissionDecisionReason: msg,
 		}}), nil, 0

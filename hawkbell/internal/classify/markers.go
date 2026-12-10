@@ -139,13 +139,14 @@ var (
 // externalMarkerKinds are the kinds other hawkbell packages write into markers
 // (classify.Marker or their own "[REDACTED:<kind>]" text), beside the kinds
 // of SecretKinds: the privacy tier's encoded_secret, unresolved_secret,
-// command and redaction_failure; the engine's secret_flow; the MCP
-// declaration reader's per-position kinds. A kind missing here only costs
-// opacity (a later pass may scan the marker's text), never a leak, so the
-// list errs towards short.
+// command, redaction_failure and high_entropy (a generated token found
+// without a label); the engine's secret_flow; the MCP declaration reader's
+// per-position kinds. A kind missing here only costs opacity (a later pass
+// may scan the marker's text), never a leak, so the list errs towards
+// short.
 var externalMarkerKinds = []string{
 	kindRedactionFailureLabel,
-	"encoded_secret", "unresolved_secret", "command", "redaction_failure",
+	"encoded_secret", "unresolved_secret", "command", "redaction_failure", "high_entropy",
 	"secret_flow",
 	"userinfo", "query", "path", "assignment", "header", "env", "arg", "opaque", "secret",
 }

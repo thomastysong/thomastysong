@@ -604,9 +604,15 @@ func hRead(a *analyzer, c *simple, in flow, out *flow) {
 		return
 	}
 	o := parseOpts(c.rest(), &optSpec{short: "adeinNptuCcsO"})
+	// What read stores comes from its input: the pipe, or a redirect on
+	// the command itself ("read -r l <&3" after exec 3<>/dev/tcp/h/p).
+	t := in.t
+	if _, it, has := c.input(a, in); has {
+		t |= it
+	}
 	for _, p := range o.pos {
 		if _, _, ok := splitAssign(p.s + "="); ok {
-			a.setVar(p.s, value{t: in.t})
+			a.setVar(p.s, value{t: t})
 		}
 	}
 }
@@ -656,17 +662,36 @@ func hNohupLike(a *analyzer, c *simple, in flow, out *flow) {
 func hSshKeys(a *analyzer, c *simple, in flow, out *flow) {
 	switch c.name {
 	case "ssh-copy-id":
-		a.persist("ssh_authorized_keys")
-		for _, p := range c.positionals() {
+		o := parseOpts(c.rest(), sshCopyIDSpec)
+		for _, p := range o.pos {
 			a.host(sshTarget(p.s))
 		}
+		if o.has("-n", "-h", "-?") {
+			// A dry run and the usage text install nothing.
+			return
+		}
+		// The key goes into authorized_keys on the host named. That is
+		// this machine's file only for a loopback target; with no target
+		// to read, the local file is assumed.
+		if len(o.pos) == 0 || isLoopback(sshTarget(o.pos[0].s)) {
+			a.persist("ssh_authorized_keys")
+		} else {
+			a.persist("ssh_remote_authorized_keys")
+		}
 	case "ssh-keygen":
+		// -p rewrites the private key in place and can strip its
+		// passphrase. -y and -e only print the public half, so they do
+		// not count as a read of the key.
 		o := parseOpts(c.rest(), &optSpec{short: "fbtCNPmOsVnIDlzR"})
-		if f, ok := o.get("-f"); ok && o.has("-y", "-e", "-p") {
+		if f, ok := o.get("-f"); ok && o.has("-p") {
 			a.read(f.s)
 		}
 	}
 }
+
+// sshCopyIDSpec lists the ssh-copy-id options that take a value, so that
+// "-i key.pub host" and "-o opt -p 22 host" leave the host as the positional.
+var sshCopyIDSpec = &optSpec{short: "iopFt"}
 
 func hUpdateRC(a *analyzer, c *simple, in flow, out *flow) {
 	all := strings.ToLower(joinArgs(c.rest()))

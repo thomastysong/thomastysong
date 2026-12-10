@@ -39,7 +39,8 @@ type TableDef struct {
 
 	// key is the primary key. internal columns exist in the file but are
 	// never shown. visible is the row filter every reader applies. evict is
-	// the ORDER BY that puts the rows to drop first once rowCap is exceeded.
+	// the ORDER BY that puts the rows to drop first once rowCap is exceeded:
+	// rows a fail-closed policy fails on sort last (see evict.go), then age.
 	key      []string
 	internal []ColumnDef
 	visible  string
@@ -71,7 +72,8 @@ func (t TableDef) Column(name string) (ColumnDef, bool) {
 	return ColumnDef{}, false
 }
 
-// RowCap is the most rows the table may hold; the oldest are evicted beyond it.
+// RowCap is the most rows the table may hold. Beyond it rows are evicted,
+// oldest first, those a shipped policy fails on last.
 func (t TableDef) RowCap() int { return t.rowCap }
 
 // Table finds a definition by name, with or without TablePrefix.
@@ -153,8 +155,9 @@ var Tables = []TableDef{
 		},
 		key:      []string{"asset_id"},
 		internal: assetInternal,
-		evict:    "(removed_at = '') ASC, last_seen ASC",
-		rowCap:   2000,
+		evict: "(removed_at = '') ASC, (hooks NOT IN ('', 'managed', 'unsupported') OR " +
+			listHasAny("risk_flags", bypassSettingFlags) + ") ASC, last_seen ASC",
+		rowCap: 2000,
 	},
 	{
 		Name:        "mcp_servers",
@@ -185,7 +188,7 @@ var Tables = []TableDef{
 		key:      []string{"asset_id"},
 		internal: assetInternal,
 		visible:  "removed_at = ''",
-		evict:    "(removed_at = '') ASC, last_seen ASC",
+		evict:    "(removed_at = '') ASC, " + listHasAny("risk_flags", riskyMCPFlags) + " ASC, last_seen ASC",
 		rowCap:   5000,
 	},
 	{
@@ -208,8 +211,9 @@ var Tables = []TableDef{
 		key:      []string{"asset_id"},
 		internal: assetInternal,
 		visible:  "removed_at = ''",
-		evict:    "(removed_at = '') ASC, last_seen ASC",
-		rowCap:   10000,
+		evict: "(removed_at = '') ASC, (kind = 'project_config' AND " +
+			listHasAny("risk_flags", autorunFlags) + ") ASC, last_seen ASC",
+		rowCap: 10000,
 	},
 	{
 		Name:        "posture",
@@ -233,7 +237,7 @@ var Tables = []TableDef{
 			text("owner_id", ""),
 			{Name: "seen_scan", Type: TypeInteger},
 		},
-		evict:  "last_seen ASC",
+		evict:  "(severity IN ('high', 'critical')) ASC, last_seen ASC",
 		rowCap: 5000,
 	},
 	{
@@ -260,7 +264,7 @@ var Tables = []TableDef{
 		},
 		key:      []string{"event_id"},
 		internal: []ColumnDef{text("user_id", "")},
-		evict:    "ts ASC",
+		evict:    "(severity IN ('high', 'critical')) ASC, ts ASC",
 		rowCap:   5000,
 		indexes: []string{
 			"CREATE INDEX IF NOT EXISTS detections_dedup ON detections (dedup_key, rule_id, user)",
@@ -284,7 +288,7 @@ var Tables = []TableDef{
 		},
 		key:      []string{"session_ref"},
 		internal: []ColumnDef{text("user_id", "")},
-		evict:    "last_event ASC",
+		evict:    "(permission_mode = 'bypass') ASC, last_event ASC",
 		rowCap:   2000,
 	},
 	{
@@ -305,7 +309,7 @@ var Tables = []TableDef{
 		},
 		key:      []string{"pid", "start_time"},
 		internal: []ColumnDef{text("user_id", "")},
-		evict:    "running ASC, last_seen ASC, start_time ASC",
+		evict:    listHasAny("flags", bypassProcessFlags) + " ASC, running ASC, last_seen ASC, start_time ASC",
 		rowCap:   500,
 	},
 	{

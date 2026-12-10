@@ -137,8 +137,11 @@ func (b *batch) applyHealth(e *event.Event, now time.Time) error {
 		lastScan:       cur.lastScan,
 		hostID:         cur.hostID,
 	}
-	if cur.heartbeat > beat {
-		next.heartbeat = cur.heartbeat // a late record never moves the beat back
+	// A late record never moves the beat back. A stored beat from the
+	// future is not such a case: the clock was ahead when it was written,
+	// and keeping it would pin the row there until real time caught up.
+	if cur.heartbeat > beat && cur.heartbeat <= FormatTime(now.Add(futureSlack)) {
+		next.heartbeat = cur.heartbeat
 	}
 	if ls := optStamp(hv.LastScan.Time, now); ls > next.lastScan {
 		next.lastScan = ls

@@ -4,6 +4,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/thomastysong/thomastysong/hawkbell/internal/hookinstall/hookline"
 )
 
 // hookHandler is one hook entry found in an agent configuration.
@@ -16,6 +18,9 @@ type hookHandler struct {
 	index               int // position within (event, matcher): part of the identity
 	hawkbell            bool
 	hawkbellAgent       string
+	// name is the handler's own "name" member, when it has one. Gemini CLI
+	// identifies a hook by it in hooksConfig.disabled.
+	name string
 }
 
 const (
@@ -185,6 +190,9 @@ func handlerOf(ev, matcher string, h map[string]any, counts map[string]int) (hoo
 	if b, ok := asBool(h["async"]); ok {
 		out.async = b
 	}
+	if n, ok := h["name"].(string); ok && len(n) <= maxCommandLen {
+		out.name = n
+	}
 	if then, ok := asMap(h["then"]); ok { // Kiro: {"then": {"type": "runCommand", "command": ...}}
 		if s, ok := then["command"].(string); ok {
 			parts = append(parts, s)
@@ -289,10 +297,11 @@ func hawkbellArgv(argv []string) (bool, string) {
 // non-blank line must be one hawkbell invocation, "<hawkbell binary> hook
 // --agent <id>", in one of the shapes hookinstall writes: a POSIX
 // single-quoted path ('/opt/O'\”Brien/hawkbell'), a double-quoted path, the
-// PowerShell call operator (& 'C:\x\hawkbell.exe'), or a bare path. Hook
-// scripts (one file per event) may add a shebang, comments and a leading
-// "exec". Words such as " hook --agent " elsewhere in a command prove
-// nothing: anything can carry them.
+// PowerShell call operator (& 'C:\x\hawkbell.exe'), a bare path, or one of
+// the two lines that first check that the binary is there (see hawkbellLine).
+// Hook scripts (one file per event) may add a shebang, comments and a
+// leading "exec". Words such as " hook --agent " elsewhere in a command
+// prove nothing: anything can carry them.
 func hawkbellHook(cmd string) (bool, string) {
 	c := hawkbellCheck{}
 	for _, line := range strings.Split(cmd, "\n") {
@@ -305,8 +314,21 @@ func hawkbellHook(cmd string) (bool, string) {
 	return c.result()
 }
 
+// hawkbellLine reads one command line. The guarded forms,
+//
+//	[ -x '<bin>' ] || exit 0; exec '<bin>' hook --agent <id>
+//	if (Test-Path -LiteralPath '<bin>' -PathType Leaf) { & '<bin>' hook --agent <id>; exit $LASTEXITCODE } else { exit 0 }
+//
+// are parsed by the package that renders them for hookinstall, so the
+// inventory cannot fall behind what install writes. They count only in
+// exactly that shape, with the checked and the run path the same file: a
+// line that checks one path and runs another never reaches hawkbell when
+// the first is missing.
 func hawkbellLine(line string) (bool, string) {
 	line = strings.TrimSpace(line)
+	if exe, args, ok := hookline.Guarded(line); ok {
+		return hawkbellArgv(append([]string{exe}, strings.Fields(args)...))
+	}
 	if rest, ok := strings.CutPrefix(line, "exec "); ok {
 		line = strings.TrimSpace(rest)
 	}

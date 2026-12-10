@@ -264,12 +264,25 @@ func devTCPHost(p string) (string, bool) {
 	return rest, rest != ""
 }
 
+// isLoopback reports a host that is this machine without asking DNS:
+// localhost and the names under .localhost (RFC 6761), the loopback and
+// unspecified literals, Docker's name for the host, and an IPv4 address
+// written from "127." (127.0.0.1, 127.1.2.3, 127.1). A DNS name that only
+// starts with "127." (127.0.0.1.nip.io, 127.exfil.example.net) is answered
+// by whoever runs its zone and can point anywhere, so it is not one.
 func isLoopback(h string) bool {
 	switch h {
 	case "localhost", "::1", "0.0.0.0", "ip6-localhost", "host.docker.internal":
 		return true
 	}
-	return strings.HasPrefix(h, "127.") || strings.HasSuffix(h, ".localhost")
+	if strings.HasSuffix(h, ".localhost") {
+		return true
+	}
+	if !strings.HasPrefix(h, "127.") {
+		return false
+	}
+	v, ok := inetAton(h)
+	return ok && v>>24 == 127
 }
 
 // mayBeThisHost reports whether a host an ssh client is given may be this

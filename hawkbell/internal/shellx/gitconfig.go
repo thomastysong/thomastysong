@@ -179,19 +179,12 @@ func gitConfigSet(rest []arg) (w gitConfigWrite, ok, unsure bool) {
 }
 
 // gitExecKey reports whether k (lower-case) is a configuration key whose
-// value git runs as a command without being asked to: on a status or diff
-// an editor or agent runs in the background, on a fetch or a checkout.
-// Aliases are judged by their value (gitAliasRuns).
+// value names a program git runs: on a status or diff an editor or agent
+// runs in the background, on a fetch, a checkout, a merge or a signed
+// commit, or when the user opens an editor, a pager or a merge tool
+// (gitProgramKey). Aliases are judged by their value (gitAliasRuns).
 func gitExecKey(k string) bool {
-	switch k {
-	case "core.fsmonitor", "core.sshcommand", "core.gitproxy", "uploadpack.packobjectshook", "diff.external":
-		return true
-	}
-	// A remote's uploadpack and receivepack run on every fetch from it
-	// and push to it.
-	return gitSubKey(k, "remote.", ".uploadpack") || gitSubKey(k, "remote.", ".receivepack") ||
-		gitSubKey(k, "diff.", ".textconv") || gitSubKey(k, "diff.", ".command") ||
-		gitSubKey(k, "filter.", ".clean") || gitSubKey(k, "filter.", ".smudge") || gitSubKey(k, "filter.", ".process")
+	return gitProgramKey(k) != gkNone
 }
 
 // gitSubKey reports a key of the form <section><something><key>.
@@ -200,27 +193,61 @@ func gitSubKey(k, section, key string) bool {
 }
 
 // gitConfigRuns reports whether setting key to val gives git a command to
-// run. A value the analysis could not resolve counts.
+// run (gitProgramRuns). A value the analysis could not resolve counts.
 func gitConfigRuns(key string, val arg) bool {
 	k := strings.ToLower(key)
 	if gitSubKey(k, "alias.", "") {
 		return val.dyn || gitAliasRuns(val.s)
 	}
-	if !gitExecKey(k) {
+	kind := gitProgramKey(k)
+	if kind == gkNone {
 		return false
 	}
 	if val.dyn {
+		// The user's own editor or pager from the environment
+		// ("git config --global core.editor "$EDITOR"", or
+		// "${EDITOR:-vim}") is the ordinary choice; a variable the command
+		// line sets is resolved and judged by its value instead, and the
+		// default of an unset one by gitSetRuns.
+		if kind == gkEditor || kind == gkPager {
+			if def, ok := gitUserProgramVar(val.s); ok {
+				return def != "" && gitProgramRuns(kind, k, def)
+			}
+		}
 		return true
 	}
+	return gitProgramRuns(kind, k, val.s)
+}
+
+// gitUserProgramVar reports a value that is only the user's editor or
+// pager variable, unresolved: $EDITOR, ${EDITOR}, or ${EDITOR:-default}
+// and ${EDITOR-default}, whose default it returns.
+func gitUserProgramVar(s string) (def string, ok bool) {
+	name := ""
 	switch {
-	case k == "core.fsmonitor":
-		// A boolean turns git's built-in file system monitor on or off;
-		// any other value is the path of a hook to run.
-		return !gitBool(val.s)
-	case strings.HasPrefix(k, "filter.lfs."):
-		return !gitLFSFilter(val.s)
+	case strings.HasPrefix(s, "${") && strings.HasSuffix(s, "}"):
+		name = s[2 : len(s)-1]
+		if i := strings.IndexByte(name, '-'); i >= 0 {
+			name, def = strings.TrimSuffix(name[:i], ":"), name[i+1:]
+		}
+	case strings.HasPrefix(s, "$"):
+		name = s[1:]
 	}
-	return true
+	switch name {
+	case "EDITOR", "VISUAL", "PAGER", "GIT_EDITOR", "GIT_PAGER":
+		return def, true
+	}
+	return "", false
+}
+
+// GitConfigRuns reports whether setting the git configuration key to value
+// makes git run a program of the writer's choosing: a hook, a driver or
+// filter, a shell alias, a credential helper, or an editor, pager, signing
+// program or password prompt that is not an ordinary one. It is the
+// judgement the shell analysis makes for "git config", for package
+// features to make on configuration files written by a file tool.
+func GitConfigRuns(key, value string) bool {
+	return gitConfigRuns(key, arg{s: value})
 }
 
 // gitBool reports a value git reads as a boolean (git_parse_maybe_bool):

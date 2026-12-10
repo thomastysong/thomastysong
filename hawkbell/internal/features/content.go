@@ -9,6 +9,7 @@ import (
 	"github.com/thomastysong/thomastysong/hawkbell/internal/classify"
 	"github.com/thomastysong/thomastysong/hawkbell/internal/event"
 	"github.com/thomastysong/thomastysong/hawkbell/internal/mcpconf"
+	"github.com/thomastysong/thomastysong/hawkbell/internal/shellx"
 )
 
 func (c *computer) content() {
@@ -455,18 +456,27 @@ var GitExecKeyVocabulary = []string{
 	"filter.smudge", "filter.process", "merge.driver", "credential.helper.shell",
 	"include.path", "includeif.path", "sequence.editor", "gpg.program", "uploadpack.packobjectshook",
 	"credential.helper", "core.askpass",
+	"diff.external", "remote.uploadpack", "remote.receivepack", "core.alternaterefscommand",
+	"gpg.ssh.defaultkeycommand", "sendemail.cmd", "trailer.cmd", "browser.cmd", "man.cmd", "guitool.cmd",
+	"mergetool.cmd", "difftool.cmd", "pager.cmd", "interactive.difffilter", "submodule.update",
 }
 
 const maxGitLines = 20000
 
-// GitExecKeys parses git-config syntax and returns the keys whose value git
-// runs as a command (or that pull in more config): core.fsmonitor other
-// than a boolean, core.sshCommand, core.askPass, aliases starting with "!",
-// diff drivers, clean/smudge filters, merge drivers, credential helpers
-// that are shell snippets ("!...": credential.helper.shell) or absolute
-// program paths (git-credential(1) runs those as given:
-// credential.helper), and includes. A repository-local .git/config with one of these runs code the
-// moment an agent or IDE calls git (research/threats.md section 3, R14).
+// GitExecKeys parses git-config syntax and returns the keys whose value
+// makes git run a program of the writer's choosing, judged as the shell
+// analysis judges "git config" (shellx.GitConfigRuns): hooks such as
+// core.fsmonitor (other than a boolean), core.sshCommand and
+// uploadpack.packObjectsHook; diff, merge and filter drivers (not the
+// filters git lfs writes, nor a merge driver of true); shell aliases;
+// credential helpers that are shell snippets ("!...":
+// credential.helper.shell) or program paths outside where programs are
+// installed (credential.helper); and editors, pagers, merge tools, signing
+// programs and password prompts other than ordinary ones. Also returned,
+// whatever their value: core.hooksPath and includes, which pull in hooks or
+// more configuration. A repository-local .git/config with one of these
+// runs code the moment an agent or IDE calls git (research/threats.md
+// section 3, R14).
 func GitExecKeys(text string) []string {
 	text = headTail(text)
 	var out []string
@@ -509,94 +519,84 @@ func GitExecKeys(text string) []string {
 			}
 			line = rest // "[core] editor = x" on one line
 		}
-		key, val, hasVal := strings.Cut(line, "=")
+		key, val, _ := strings.Cut(line, "=")
 		key = strings.ToLower(strings.TrimSpace(key))
-		val = strings.Trim(strings.TrimSpace(val), `"`)
-		lval := strings.ToLower(val)
+		switch {
+		case section == "core" && key == "hookspath":
+			add("core.hookspath")
+			continue
+		case (section == "include" || section == "includeif") && key == "path":
+			add(section + ".path")
+			continue
+		}
+		full := section + "." + key
+		if sub != "" {
+			full = section + "." + sub + "." + key
+		}
+		val = gitConfigValue(val)
+		if !shellx.GitConfigRuns(full, val) {
+			continue
+		}
 		switch section {
-		case "core":
-			switch key {
-			case "fsmonitor":
-				if hasVal && lval != "true" && lval != "false" && lval != "" && lval != "yes" && lval != "no" && lval != "on" && lval != "off" && lval != "0" && lval != "1" {
-					add("core.fsmonitor")
-				}
-			case "sshcommand":
-				add("core.sshcommand")
-			case "pager":
-				add("core.pager")
-			case "editor":
-				add("core.editor")
-			case "hookspath":
-				add("core.hookspath")
-			case "gitproxy":
-				add("core.gitproxy")
-			case "askpass":
-				add("core.askpass")
-			}
 		case "alias":
-			if strings.HasPrefix(val, "!") {
-				add("alias.shell")
-			}
-		case "diff":
-			if sub != "" && key == "textconv" {
-				add("diff.textconv")
-			}
-			if sub != "" && key == "command" {
-				add("diff.command")
-			}
-		case "filter":
-			switch key {
-			case "clean", "smudge", "process":
-				add("filter." + key)
-			}
-		case "merge":
-			if sub != "" && key == "driver" {
-				add("merge.driver")
-			}
+			add("alias.shell")
 		case "credential":
-			if key == "helper" {
-				switch {
-				case strings.HasPrefix(val, "!"):
-					add("credential.helper.shell")
-				case isAbsProgram(val):
-					add("credential.helper")
-				}
-			}
-		case "include":
-			if key == "path" {
-				add("include.path")
-			}
-		case "includeif":
-			if key == "path" {
-				add("includeif.path")
-			}
-		case "sequence":
-			if key == "editor" {
-				add("sequence.editor")
+			if strings.HasPrefix(val, "!") {
+				add("credential.helper.shell")
+			} else {
+				add("credential.helper")
 			}
 		case "gpg":
 			if key == "program" {
 				add("gpg.program")
+			} else {
+				add("gpg.ssh.defaultkeycommand")
 			}
-		case "uploadpack":
-			if key == "packobjectshook" {
-				add("uploadpack.packobjectshook")
-			}
+		case "sendemail", "trailer", "browser", "man", "guitool", "mergetool", "difftool", "pager":
+			add(section + ".cmd")
+		default:
+			add(section + "." + key)
 		}
 	}
 	return out
 }
 
-// isAbsProgram reports a value git treats as an absolute program path: a
-// path rooted at a slash or backslash, or a drive path (git's
-// is_absolute_path on Windows).
-func isAbsProgram(v string) bool {
-	switch {
-	case strings.HasPrefix(v, "/"), strings.HasPrefix(v, `\`):
-		return true
-	case len(v) >= 3 && v[1] == ':' && (v[2] == '\\' || v[2] == '/'):
-		c := v[0] | 0x20
-		return c >= 'a' && c <= 'z'
+// gitConfigValue decodes a value the way git reads it from a configuration
+// file: spaces around it are dropped, double quotes are removed and keep
+// the spaces and comment characters inside them, a backslash escapes ", \,
+// n, t and b, and # or ; outside quotes starts a comment. An escape git
+// rejects is kept as written.
+func gitConfigValue(raw string) string {
+	raw = strings.TrimSpace(raw)
+	var b strings.Builder
+	quoted := false
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		switch {
+		case c == '"':
+			quoted = !quoted
+		case c == '\\' && i+1 < len(raw):
+			i++
+			switch raw[i] {
+			case 'n':
+				b.WriteByte('\n')
+			case 't':
+				b.WriteByte('\t')
+			case 'b':
+				b.WriteByte('\b')
+			case '"', '\\':
+				b.WriteByte(raw[i])
+			default:
+				b.WriteByte('\\')
+				b.WriteByte(raw[i])
+			}
+		case !quoted && (c == '#' || c == ';'):
+			return strings.TrimRight(b.String(), " \t")
+		case !quoted && c == '\t':
+			b.WriteByte(' ')
+		default:
+			b.WriteByte(c)
+		}
 	}
-	return false
+	return strings.TrimRight(b.String(), " \t")
 }

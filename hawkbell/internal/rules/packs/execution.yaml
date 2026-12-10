@@ -349,7 +349,12 @@ rules:
       alias !..., git --upload-pack, tar --checkpoint-action=exec, rg --pre,
       ssh -o ProxyCommand, a sed script with the e command or flag. Each is
       a documented way to turn a read-only looking call into code execution
-      (CVE-2025-64755 used sed).
+      (CVE-2025-64755 used sed). For git, a setting given to one run (-c
+      key=value or --config-env before the subcommand, or the
+      GIT_CONFIG_COUNT with GIT_CONFIG_KEY_<n> and GIT_CONFIG_VALUE_<n>,
+      or GIT_CONFIG_PARAMETERS, environment) counts for every key and value
+      HB-AGENT-009 counts when written, judged the same way: an ordinary
+      editor, pager, signing program or credential helper does not.
     kind: activity
     class: finding
     severity: medium
@@ -362,10 +367,14 @@ rules:
       - "research/threats.md section 3 R34"
     falsepositives:
       - "ssh ProxyCommand for a bastion host"
+      - "git -c core.sshCommand with a deploy key, or an editor or pager the list of ordinary ones does not know, for one run"
     when:
       type: [tool.pre, process.exec]
     match:
       any:
+        # Set by the shell analysis for a one-run git setting that makes
+        # git run a program of the writer's choosing.
+        - shell.git_ops: config_exec_option
         - any_command:
             name: git
             all:
@@ -409,6 +418,18 @@ rules:
         expect: no_match
       - name: git config sets an lfs filter
         event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "git lfs install && git config filter.lfs.process 'git-lfs filter-process'" } }
+        expect: no_match
+      - name: git signing program for one run
+        event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "git -c gpg.program=/tmp/s.sh commit -S -m x" } }
+        expect: match
+      - name: git pager from the environment for one run
+        event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.pager GIT_CONFIG_VALUE_0='sh -c id' git log" } }
+        expect: match
+      - name: git ssh command from --config-env
+        event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "C='sh -c id' git --config-env=core.sshCommand=C fetch" } }
+        expect: match
+      - name: git with an ordinary editor for one run
+        event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "git -c core.editor='code --wait' commit" } }
         expect: no_match
       - name: git with a harmless -c
         event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "git -c user.email=a@b.example -c core.pager=cat log -3" } }

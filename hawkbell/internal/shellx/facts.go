@@ -197,7 +197,7 @@ func buildVocabulary() {
 		"ProcRoot": {"read", "write", "delete", "change", "alias", "execute"},
 		"GitOps": {
 			"push", "push_force", "remote_add", "config_credential", "clone", "commit_no_verify",
-			"config_exec_key",
+			"config_exec_key", "config_exec_option",
 		},
 		"PkgInstall.Manager": {
 			"npm", "pnpm", "yarn", "bun", "pip", "uv", "pipx", "cargo", "go", "gem", "brew", "apt",

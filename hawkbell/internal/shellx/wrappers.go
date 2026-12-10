@@ -32,6 +32,9 @@ func tableWrap(d wrapDef) wrapper {
 			a.f.Background = true
 		}
 		if len(o.pos) <= d.skip {
+			// "xargs nice", "xargs timeout 30": the command comes from
+			// the words xargs appends.
+			a.tailCommand(c)
 			return noFlow(), wrapNone
 		}
 		rest := o.pos[d.skip:]
@@ -138,6 +141,16 @@ func wrapSudo(a *analyzer, c *simple, in flow) (flow, int) {
 		return noFlow(), wrapNone
 	}
 	if len(pos) == 0 {
+		if c.tailT != 0 {
+			// "xargs sudo", "xargs sudo -s": the appended words are the
+			// command (with -s or -i, the shell's -c string).
+			a.tailCommand(c)
+			return noFlow(), wrapNone
+		}
+		if o.has("-s", "--shell", "-i", "--login") && (in.piped || c.hasIn || c.stdin != nil) {
+			// The shell sudo starts reads its program from stdin.
+			return a.runInner(c, []arg{{s: "sh"}}, in, true, false), wrapDelegated
+		}
 		return noFlow(), wrapNone
 	}
 	return a.runInner(c, pos, in, true, false), wrapDelegated
@@ -197,7 +210,10 @@ func wrapEnv(a *analyzer, c *simple, in flow) (flow, int) {
 		pos = args
 	}
 	if len(pos) == 0 {
-		return noFlow(), wrapNone // plain "env" prints the environment
+		// Plain "env" prints the environment; behind xargs the appended
+		// words are the command.
+		a.tailCommand(c)
+		return noFlow(), wrapNone
 	}
 	return a.runInnerEnv(c, pos, env, clean, in, true, false), wrapDelegated
 }
@@ -891,11 +907,32 @@ func wrapSu(a *analyzer, c *simple, in flow) (flow, int) {
 	if code, ok := o.get("-c", "--command", "--session-command"); ok {
 		return a.sub(code.s, Posix, OriginWrapper, c.depth+1, in), wrapReparsed
 	}
+	if o.has("-c", "--command", "--session-command") {
+		// "xargs su -c": the first appended word is the command string
+		// the shell runs, as with "xargs sh -c".
+		if c.tailT != 0 {
+			return a.runInner(c, []arg{{s: "sh"}, {s: "-c"}}, in, false, false), wrapDelegated
+		}
+		return noFlow(), wrapNone
+	}
 	if c.name == "runuser" {
 		// runuser -u user -- cmd args
-		if _, ok := o.get("-u", "--user"); ok && len(o.pos) > 0 {
-			return a.runInner(c, o.pos, in, true, false), wrapDelegated
+		if _, ok := o.get("-u", "--user"); ok {
+			if len(o.pos) > 0 {
+				return a.runInner(c, o.pos, in, true, false), wrapDelegated
+			}
+			a.tailCommand(c)
+			return noFlow(), wrapNone
 		}
+	}
+	// "su", "su -", "su - root": with no arguments for the shell beyond
+	// the account, the shell reads its program from stdin.
+	pos := o.pos
+	if len(pos) > 0 && pos[0].s == "-" {
+		pos = pos[1:]
+	}
+	if len(pos) <= 1 && c.tailT == 0 && (in.piped || c.hasIn || c.stdin != nil) {
+		return a.runInner(c, []arg{{s: "sh"}}, in, true, false), wrapDelegated
 	}
 	return noFlow(), wrapNone
 }

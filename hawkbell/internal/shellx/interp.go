@@ -150,15 +150,21 @@ func (a *analyzer) interp(c *simple, d *interpDef, in flow, out *flow) (flow, bo
 	case kindMshta:
 		a.mshta(c, d)
 	case kindWSH:
+		script := false
 		for _, p := range c.rest() {
 			if strings.HasPrefix(p.s, "//") || strings.HasPrefix(p.s, "/") && len(p.s) < 12 {
 				continue
 			}
+			script = true
 			a.ranFile(p.s)
 			if strings.Contains(p.s, "://") {
 				a.f.Downloads, a.f.DownloadAndExecute = true, true
 			}
 			break
+		}
+		if !script {
+			// "xargs wscript //B": the first appended word is the script.
+			a.tailCode(c)
 		}
 	default:
 		return a.scriptInterp(c, d, in)
@@ -175,6 +181,20 @@ func (a *analyzer) tailCode(c *simple) {
 		return
 	}
 	a.interpreter(c.name)
+	if c.tailT&tDownload != 0 {
+		a.f.DownloadAndExecute = true
+	}
+	a.obfTaint(c.tailT)
+}
+
+// tailCommand records a wrapper left without a command of its own while
+// xargs appends its input ("curl u | xargs env", "xargs sudo", "xargs
+// timeout 30"): the first input word is the program that runs and the
+// others its arguments, so the input decides what runs.
+func (a *analyzer) tailCommand(c *simple) {
+	if c.tailT == 0 {
+		return
+	}
 	if c.tailT&tDownload != 0 {
 		a.f.DownloadAndExecute = true
 	}
@@ -659,6 +679,12 @@ func (a *analyzer) denoInterp(c *simple, d *interpDef, in flow) {
 }
 
 func (a *analyzer) mshta(c *simple, d *interpDef) {
+	if len(c.rest()) == 0 {
+		// "xargs mshta": the first appended word is the application, a
+		// URL or a vbscript: or javascript: line.
+		a.tailCode(c)
+		return
+	}
 	rest := joinArgs(c.rest())
 	l := strings.ToLower(rest)
 	switch {

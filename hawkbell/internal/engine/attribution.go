@@ -269,6 +269,10 @@ func (p *Pipeline) unpend(r *pendingRec) {
 
 // resolvePending attributes a waiting record again and processes it.
 func (p *Pipeline) resolvePending(r *pendingRec, now time.Time, final bool) {
+	if p.overrun(r.ev) {
+		p.ctr.overrunDropped++
+		return
+	}
 	how, ok := p.attribute(r.ev, now, final)
 	if ok {
 		p.processAsSafe(r.ev, now, how)

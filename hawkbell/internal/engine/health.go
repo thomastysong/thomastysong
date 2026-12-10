@@ -23,7 +23,7 @@ type counters struct {
 	localWritten, localDropped, localDiscarded, localErrors      uint64
 	stateApplied, stateErrors, baselineErrors                    uint64
 	bypassFindings, bypassSignals, ruleTimeouts, flowScrubbed    uint64
-	panics, errors                                               uint64
+	panics, errors, staleDropped, overrunDropped                 uint64
 	sessEvictedAcct, sessEvictedFull                             uint64
 	otelAttributed, otelUnattributed, otelAmbiguous, otelPending uint64
 	otelUnmatched, otelPeerMismatch                              uint64
@@ -97,7 +97,7 @@ func (p *Pipeline) totals() map[string]uint64 {
 	m := map[string]uint64{
 		state.CounterEventsIn:   p.ingested.Load(),
 		state.CounterEventsOut:  c.eventsOut,
-		state.CounterDropped:    qd + dd + cd + c.writeDropped + c.lineDrops,
+		state.CounterDropped:    qd + dd + cd + c.staleDropped + c.overrunDropped + c.writeDropped + c.lineDrops,
 		state.CounterDetections: c.detections,
 		state.CounterErrors:     c.errors,
 
@@ -105,6 +105,7 @@ func (p *Pipeline) totals() map[string]uint64 {
 		"ingest.queue_dropped":               qd,
 		"ingest.disabled_dropped":            dd,
 		"ingest.closed_dropped":              cd,
+		"ingest.stale_dropped":               c.staleDropped,
 		"ingest.excluded":                    c.excluded,
 		"ingest.malformed":                   c.malformed,
 		"correlate.held":                     c.held,
@@ -113,6 +114,7 @@ func (p *Pipeline) totals() map[string]uint64 {
 		"correlate.duplicates":               c.duplicates,
 		"correlate.late_hook":                c.lateHook,
 		"correlate.held_overflow":            c.heldOverflow,
+		"correlate.overrun_dropped":          c.overrunDropped,
 		"correlate.uncorrelatable":           c.uncorrelatable,
 		"correlate.corroborated":             c.corroborated,
 		"correlate.corroborated_after_write": c.corroboratedLate,

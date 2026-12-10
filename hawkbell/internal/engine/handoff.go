@@ -28,6 +28,16 @@ const (
 	// session logs does not make the pipeline drop process or telemetry
 	// records.
 	waitShare = 2
+	// waitReserveShare sets the places kept for the collectors that wait
+	// (a sixteenth of the queue, at least one): while fewer of their
+	// records than that are queued, IngestWait takes records in even when
+	// the queue is fuller than waitShare allows, and when it is full, in
+	// the places of the newest records of the collectors that cannot
+	// wait, which are dropped and counted as a full queue drops them
+	// anyway. Any local process can post to the OTLP receiver faster than
+	// the worker processes, and without these places such a flood keeps
+	// the queue above half and the hook spools out.
+	waitReserveShare = 16
 	// handoffPoll is how often a waiting hand-off looks at the queue
 	// again. The worker empties the queue in one step, so there is no
 	// partial progress to wait on more finely.
@@ -37,7 +47,9 @@ const (
 // IngestWait hands evs to the pipeline in order, waiting for room in the
 // daemon's queue instead of dropping what does not fit, and returns how
 // many it handed over: all of them, unless ctx ended or the pipeline was
-// closed first. It fills at most half of the queue. Outside daemon mode
+// closed first. It fills at most half of the queue, except for the places
+// kept for it (waitReserveShare), which records of the collectors that
+// cannot wait do not hold against it. Outside daemon mode
 // there is no queue and it is Ingest. While the kill switch is on the
 // records are taken and dropped, counted like any other input.
 func (p *Pipeline) IngestWait(ctx context.Context, evs ...*event.Event) int {
@@ -63,7 +75,7 @@ func (p *Pipeline) IngestWait(ctx context.Context, evs ...*event.Event) int {
 			p.disabledDropped.Add(n)
 			return len(evs)
 		}
-		n, open := p.enqueue(evs[done:], limit)
+		n, open := p.enqueue(evs[done:], limit, true)
 		if !open {
 			break
 		}
@@ -101,15 +113,16 @@ func (p *Pipeline) IngestNow(evs ...*event.Event) int {
 		p.disabledDropped.Add(uint64(len(evs)))
 		return len(evs)
 	}
-	n, _ := p.enqueue(evs, p.qcap)
+	n, _ := p.enqueue(evs, p.qcap, false)
 	return n
 }
 
 // enqueue appends as many of evs as the queue holds below limit, in one
-// step, and wakes the worker. open is false once Close has taken the queue
-// for the last time.
-func (p *Pipeline) enqueue(evs []*event.Event, limit int) (n int, open bool) {
-	at := p.o.Now()
+// step, and wakes the worker. With reserve it also uses the places kept
+// for the collectors that wait (waitReserveShare). open is false once
+// Close has taken the queue for the last time.
+func (p *Pipeline) enqueue(evs []*event.Event, limit int, reserve bool) (n int, open bool) {
+	at, in := p.o.Now(), time.Now()
 	p.qmu.Lock()
 	if p.qclosed {
 		p.qmu.Unlock()
@@ -119,9 +132,23 @@ func (p *Pipeline) enqueue(evs []*event.Event, limit int) (n int, open bool) {
 	if n < 0 {
 		n = 0
 	}
-	for _, ev := range evs[:n] {
-		p.queue = append(p.queue, queued{ev: ev, at: at})
+	if reserve {
+		if extra := min(max(p.qcap/waitReserveShare, 1)-p.qwait-n, len(evs)-n); extra > 0 {
+			// The queue never holds more than qcap: what does not fit
+			// takes the places of the newest records that cannot wait.
+			// There are always enough of them, because the records of
+			// the collectors that wait stay within the reserve here.
+			if over := len(p.queue) + n + extra - p.qcap; over > 0 {
+				p.queueDropped.Add(uint64(p.dropNewestUnwaited(over)))
+			}
+			n += extra
+		}
 	}
+	for _, ev := range evs[:n] {
+		p.qseq++
+		p.queue = append(p.queue, queued{ev: ev, at: at, in: in, seq: p.qseq, wait: true})
+	}
+	p.qwait += n
 	p.qmu.Unlock()
 	if n > 0 {
 		p.ingested.Add(uint64(n))
@@ -131,6 +158,31 @@ func (p *Pipeline) enqueue(evs []*event.Event, limit int) (n int, open bool) {
 		}
 	}
 	return n, true
+}
+
+// dropNewestUnwaited removes up to k of the newest queued records of the
+// collectors that cannot wait, keeping the order of the rest, and returns
+// how many it removed; qmu must be held. It looks at no more of the queue's
+// tail than those k records and the waiting records among them.
+func (p *Pipeline) dropNewestUnwaited(k int) int {
+	q := p.queue
+	keep := len(q) // q[keep:] holds the waiting records passed so far
+	i := len(q) - 1
+	removed := 0
+	for ; i >= 0 && removed < k; i-- {
+		if q[i].wait {
+			keep--
+			q[keep] = q[i]
+			continue
+		}
+		removed++
+	}
+	n := copy(q[i+1:], q[keep:])
+	for j := i + 1 + n; j < len(q); j++ {
+		q[j] = queued{} // let the dropped records go
+	}
+	p.queue = q[:i+1+n]
+	return removed
 }
 
 // Processed waits until every record handed over before the call has been
@@ -148,39 +200,21 @@ func (p *Pipeline) Processed(ctx context.Context) bool {
 		return true
 	}
 	p.qmu.Lock()
-	var last *event.Event
-	if n := len(p.queue); n > 0 {
-		last = p.queue[n-1].ev
-	}
+	last := p.qseq
 	p.qmu.Unlock()
 	for {
-		// The worker takes the queue with pmu held and keeps pmu until the
-		// round's writes are done: with pmu in hand, a record that is no
-		// longer queued has been processed and written. pmu is only tried,
-		// never waited for: a round can stand behind a slow disk for as
-		// long as it likes, and the caller's context must still end the
-		// wait.
-		if p.pmu.TryLock() {
-			waiting := false
-			if last != nil {
-				p.qmu.Lock()
-				for i := len(p.queue) - 1; i >= 0; i-- {
-					if p.queue[i].ev == last {
-						waiting = true
-						break
-					}
-				}
-				p.qmu.Unlock()
-			}
-			p.pmu.Unlock()
-			if !waiting {
-				return true
-			}
-			if p.closed.Load() {
-				// Close processes what is queued; nobody is left to wait
-				// for.
-				return false
-			}
+		// Every record carries the number it was queued under, and a round
+		// marks the numbers it took as written once its writes are done
+		// (or the records were dropped). The mark is read, not pmu: under
+		// a flood the worker holds pmu nearly all the time, and a round
+		// can stand behind a slow disk for as long as it likes, while the
+		// caller's context must still end the wait.
+		if p.written.Load() >= last {
+			return true
+		}
+		if p.closed.Load() {
+			// Close processes what is queued; nobody is left to wait for.
+			return false
 		}
 		select {
 		case p.wake <- struct{}{}:

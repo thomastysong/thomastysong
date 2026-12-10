@@ -226,6 +226,17 @@
 // Processed to learn that what they handed over was processed and
 // written: handoff.go) and a worker processes it; Tick drains the
 // queue first, so everything ingested before a Tick is processed by it.
+// The worker takes one batch (what is queued) per round and writes the
+// round's output before it takes the next, so input that arrives faster
+// than it is processed does not hold back output, Tick or the heartbeat.
+// A sixteenth of the queue is kept for IngestWait: when the queue is full
+// its records take the places of the newest records of the collectors
+// that cannot wait, which are dropped (ingest.queue_dropped). Records of
+// the OTLP receiver, which any local process can post to, are dropped
+// unprocessed when they have waited in the queue longer than
+// otelQueueWait (5 s), and so are those Tick reaches, in the queue or at
+// the end of a wait for an account or a hook twin, after it has spent 5 s
+// on such records (ingest.stale_dropped, correlate.overrun_dropped).
 // In scan, detect and hook modes Ingest processes synchronously. Ingest,
 // Tick, Coverage, Stats, SetRules and Close are safe for concurrent use.
 // The kill switch (platform.Disabled, or Options.Disabled) makes Ingest

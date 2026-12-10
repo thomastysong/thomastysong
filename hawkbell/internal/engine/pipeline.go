@@ -47,7 +47,10 @@ type Pipeline struct {
 	qmu      sync.Mutex
 	queue    []queued
 	qcap     int
-	qclosed  bool // set under qmu by Close before its final drain
+	qclosed  bool   // set under qmu by Close before its final drain
+	qseq     uint64 // hand-off number of the last record queued (queued.seq)
+	qwait    int    // records in the queue from collectors that wait (handoff.go)
+	written  atomic.Uint64
 	wake     chan struct{}
 	done     chan struct{}
 	wg       sync.WaitGroup
@@ -61,12 +64,18 @@ type Pipeline struct {
 	ingested, queueDropped, disabledDropped, closedDropped atomic.Uint64
 
 	// processing side, guarded by pmu
-	pmu       sync.Mutex
-	set       *rules.Set
-	eng       *rules.Engine
-	rulesVer  string
-	rulesHash string
-	bundleVer string
+	pmu   sync.Mutex
+	taken uint64 // qseq when the queue was last taken; written follows it once the round's output is written
+	// tickBy is set while Tick evaluates the queue and the records whose
+	// wait has ended (evaluateDue): from then on, it drops OTLP records
+	// instead (overrun).
+	tickBy     time.Time
+	tickBudget time.Duration
+	set        *rules.Set
+	eng        *rules.Engine
+	rulesVer   string
+	rulesHash  string
+	bundleVer  string
 
 	sessions   map[string]*list.Element // of *session, in its account's list
 	accts      map[string]*list.List    // account -> its sessions, most recently used first; sessionSeq orders use across them (session.go)
@@ -225,6 +234,7 @@ func New(o Options) (*Pipeline, error) {
 	if p.qcap <= 0 {
 		p.qcap = DefaultQueueSize
 	}
+	p.tickBudget = otelQueueWait
 	p.writer = randomWriter(o.Mode)
 	p.salt = make([]byte, 32)
 	_, _ = rand.Read(p.salt)
@@ -387,6 +397,7 @@ func (p *Pipeline) Ingest(evs ...*event.Event) {
 		p.closedDropped.Add(n)
 		return
 	}
+	in := time.Now()
 	room := p.qcap - len(p.queue)
 	if room < len(evs) {
 		if room < 0 {
@@ -396,7 +407,8 @@ func (p *Pipeline) Ingest(evs ...*event.Event) {
 		evs = evs[:room]
 	}
 	for _, ev := range evs {
-		p.queue = append(p.queue, queued{ev, at})
+		p.qseq++
+		p.queue = append(p.queue, queued{ev: ev, at: at, in: in, seq: p.qseq})
 	}
 	p.qmu.Unlock()
 	select {
@@ -435,6 +447,10 @@ func (p *Pipeline) worker() {
 			// counted like any input that arrives while the switch is on.
 			p.dropQueued()
 		} else {
+			// One batch per round, however fast records keep arriving:
+			// what came in meanwhile waits for the next round, after this
+			// round's output is written and a Tick waiting for pmu has run.
+			// The queue's wake-up for those records is still pending.
 			p.drainLocked()
 		}
 		p.flushWrites()
@@ -450,42 +466,71 @@ func (p *Pipeline) worker() {
 			// for the same reason.
 			p.saveExcluded(p.o.Now(), false)
 		}
+		p.written.Store(p.taken)
 		p.pmu.Unlock()
 	}
 }
 
-// dropQueued discards the queue and counts it (kill switch).
+// dropQueued discards the queue and counts it (kill switch); pmu must be
+// held.
 func (p *Pipeline) dropQueued() {
 	p.qmu.Lock()
 	n := len(p.queue)
 	p.queue = nil
+	p.qwait = 0
+	p.taken = p.qseq
 	p.qmu.Unlock()
 	p.disabledDropped.Add(uint64(n))
 }
 
-// drainLocked processes everything queued; pmu must be held.
+// drainLocked processes what is queued when it is called, one batch of at
+// most the queue's size; pmu must be held. It does not come back for what
+// arrives meanwhile: a source that hands records over faster than they are
+// processed would otherwise keep the round from ever ending, and nothing
+// would be written, no Tick would run and the memory the round buffers
+// would grow for as long as the flood lasts.
 func (p *Pipeline) drainLocked() {
-	for {
-		p.qmu.Lock()
-		batch := p.queue
-		p.queue = nil
-		p.qmu.Unlock()
-		if len(batch) == 0 {
-			return
+	p.qmu.Lock()
+	batch := p.queue
+	p.queue = nil
+	p.qwait = 0
+	p.taken = p.qseq
+	p.qmu.Unlock()
+	for _, q := range batch {
+		if q.stale() || (!q.wait && p.overrun(q.ev)) {
+			p.ctr.staleDropped++
+			continue
 		}
-		for _, q := range batch {
-			p.processSafe(q.ev, q.at)
-		}
+		p.processSafe(q.ev, q.at)
 	}
 }
 
+// otelQueueWait is how long a record of the OTLP receiver may wait in the
+// queue before the worker drops it unprocessed (ingest.stale_dropped). Any
+// local process can post records there, as many and as costly to process
+// as it likes; without this bound a flood of such records, each a few
+// milliseconds of rule work, keeps every batch busy for minutes, and the
+// hook records queued behind them wait as long. Records of the other
+// sources are always processed: the daemon itself bounds how many it makes.
+const otelQueueWait = 5 * time.Second
+
 // queued is one record waiting for the daemon worker.
 type queued struct {
-	ev *event.Event
-	at time.Time
+	ev   *event.Event
+	at   time.Time // arrival, on the pipeline's clock (Options.Now)
+	in   time.Time // arrival, on the real clock (otelQueueWait)
+	seq  uint64    // hand-off number, increasing in queue order (Processed)
+	wait bool      // from a collector that waits (IngestWait, IngestNow)
 }
 
-// Tick runs the timers: it first processes everything queued, then
+// stale reports whether q is a record of the OTLP receiver that has waited
+// longer than otelQueueWait.
+func (q *queued) stale() bool {
+	return !q.wait && q.ev != nil && q.ev.Source == event.SourceOTel && time.Since(q.in) > otelQueueWait
+}
+
+// Tick runs the timers: it first processes what is queued when it starts
+// (what arrives meanwhile is the worker's), then
 // releases transcript and OTel tool events whose hook never came, checks
 // sessions for hook bypass, emits rolling and idle session summaries, writes
 // the heartbeat when it is due (config heartbeat, default 5 min; the first
@@ -527,12 +572,10 @@ func (p *Pipeline) tickLocked(now time.Time, closing bool) {
 			p.heartbeat(now, true)
 		}
 		p.flushWrites()
+		p.written.Store(p.taken)
 		return
 	}
-	p.drainLocked()
-	p.releasePending(now, closing)
-	p.adoptPending(now)
-	p.releaseHeld(now, closing)
+	p.evaluateDue(now, closing)
 	p.checkBypass(now)
 	p.pruneProcs(now)
 	p.sweepSessions(now, closing)
@@ -549,6 +592,19 @@ func (p *Pipeline) tickLocked(now time.Time, closing bool) {
 		}
 		p.lastBLSave = now
 	}
+	p.written.Store(p.taken)
+}
+
+// evaluateDue processes the queue, then the records whose wait for an
+// account or for their twin has ended, spending at most tickBudget on
+// those of the OTLP receiver (overrun).
+func (p *Pipeline) evaluateDue(now time.Time, closing bool) {
+	p.tickBy = time.Now().Add(p.tickBudget)
+	defer func() { p.tickBy = time.Time{} }()
+	p.drainLocked()
+	p.releasePending(now, closing)
+	p.adoptPending(now)
+	p.releaseHeld(now, closing)
 }
 
 func (p *Pipeline) heartbeatDue(now time.Time) bool {

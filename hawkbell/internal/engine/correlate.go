@@ -636,15 +636,33 @@ func (p *Pipeline) releaseOne(h *held, now time.Time, unmatched bool) {
 			}
 		}
 	}
-	if h.noBypass {
+	switch {
+	case p.overrun(h.ev):
+		// The bookkeeping above still counts; only the rule work is not
+		// done.
+		p.ctr.overrunDropped++
+	case h.noBypass:
 		// An attributed OTel record without its twin (attribution.go).
 		p.withoutAccount(h.ev, now)
-	} else {
+	default:
 		p.processHeld(h.ev, s, now)
 	}
 	if s != nil {
 		p.maybeFinal(s, now)
 	}
+}
+
+// overrun reports whether ev, taken from the queue by Tick or released
+// from its wait, is dropped rather than evaluated: it is a record of the
+// OTLP receiver and the Tick has already spent tickBudget evaluating
+// (ingest.stale_dropped from the queue, correlate.overrun_dropped after a
+// wait). Tick evaluates what is queued and what has waited long enough in
+// bulk, and a flood of OTLP records that are costly to evaluate would
+// otherwise keep it, and with it the heartbeat, the timers and a stop,
+// busy for as long as thousands of them take. Records of the other
+// sources, and every record outside Tick, are always evaluated.
+func (p *Pipeline) overrun(ev *event.Event) bool {
+	return ev != nil && ev.Source == event.SourceOTel && !p.tickBy.IsZero() && time.Now().After(p.tickBy)
 }
 
 // processHeld evaluates a released record. Its session may have been

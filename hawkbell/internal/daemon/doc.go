@@ -5,9 +5,11 @@
 // # Contract
 //
 // Run blocks until its context is cancelled, then stops the collectors,
-// closes the pipeline (which processes what is queued, releases held records
-// and writes a last heartbeat), flushes and closes the sinks and the state
-// database, and returns. Status reads the same installation from disk for
+// reads the hook spools one last time (at most two seconds), closes the
+// pipeline (which processes what is queued, releases held records and
+// writes a last heartbeat), flushes and closes the sinks and the state
+// database, and returns. It stops the same way, and starts again in the
+// same process, when it moves a damaged state database aside (see State). Status reads the same installation from disk for
 // `hawkbell doctor` without talking to a running daemon.
 //
 // # What runs
@@ -25,7 +27,10 @@
 //     processed the lines of a poll and written what they produced
 //     (Pipeline.Processed), so a kill in between makes the next start read
 //     those lines again; a hand-off that waits for room in the queue
-//     (Pipeline.IngestWait) loses nothing to a full queue.
+//     (Pipeline.IngestWait) loses nothing to a full queue. At a stop the
+//     spools are read once more after the collectors stop, so hook errors
+//     recorded since the last poll are in the last heartbeat rather than
+//     the first one after the next start.
 //   - Transcripts: transcript.Tailer with transcript.HomeRoots for every user
 //     plus transcript.ConfigRoots for configuration homes the process monitor
 //     sees in agents' environments (CLAUDE_CONFIG_DIR, CODEX_HOME, ...).
@@ -149,6 +154,25 @@
 //     keeps purged accounts' lines). A replayed finding lacks the
 //     deduplication key the pipeline stores, so it does not fold into an
 //     earlier row of the same group.
+//     A damaged file (SQLite quick_check, state.Store.QuickCheck) is looked
+//     for at start, every 15 minutes, and about a minute after a write to
+//     it failed (statedamage.go), on a fresh read-only handle because the
+//     writer's page cache hides damage on disk. Osquery's auto table
+//     construction reads the tables of a damaged file as fewer
+//     rows or none, so a detections policy could pass on it. The file and
+//     its -wal and -shm are renamed to state.db.damaged (one copy kept, the
+//     previous one replaced) and a new database is made: at start before
+//     anything is written, while running by stopping the daemon in order
+//     and starting it again in the same process. Counted as state.damaged
+//     (carried over that restart) with a health.error of reason
+//     state.damaged; a check that could not run counts state.check_errors.
+//     The new database is filled from the outbox: the whole retained stream
+//     (the newest 16 MiB) when no account was ever purged, the findings
+//     after the mark otherwise (the mark remembers a purge once it has seen
+//     one). A file that cannot be moved aside (on Windows, read from the
+//     code, while another process holds it open) is left alone; the daemon
+//     runs without a state database, so every Fleet policy fails closed on
+//     a heartbeat that ages, and retries on every maintenance pass.
 //   - Pipeline: engine.New in daemon mode, Tick about every second.
 //   - Memory: in a control group with a memory limit (cgroup v2 memory.max
 //     or v1 memory.limit_in_bytes, the lowest along the group's path) the

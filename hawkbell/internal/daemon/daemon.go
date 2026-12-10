@@ -69,6 +69,9 @@ type runEnv struct {
 	// perms judges who can change the data directory and the
 	// configuration files (permhealth.go); nil judges nothing.
 	perms func(cfg *config.Config) []DirStatus
+	// stateCheck is how often the state database is checked for damage
+	// (statedamage.go).
+	stateCheck time.Duration
 
 	// Test hooks; nil in production.
 	onTranscriptPrimed func()
@@ -88,6 +91,7 @@ func defaultEnv() runEnv {
 		tick:          tickEvery,
 		maint:         maintenanceEvery,
 		perms:         permStatuses,
+		stateCheck:    stateCheckEvery,
 	}
 }
 
@@ -96,6 +100,9 @@ func defaultEnv() runEnv {
 // processes what is queued and writes a last heartbeat), flushes and closes
 // the sinks and the state database, and returns. Under the Windows service
 // control manager it runs as the service and also stops on its requests.
+// A state database found damaged while it runs is replaced, and the daemon
+// stops in the same order and starts again on the new file
+// (statedamage.go).
 func Run(ctx context.Context, cfg *config.Config, log *slog.Logger) error {
 	applyMemoryLimit(log)
 	if handled, err := runService(ctx, cfg, log); handled {
@@ -117,11 +124,31 @@ func run(ctx context.Context, cfg *config.Config, log *slog.Logger, env runEnv) 
 	if cfg.DataDir == "" {
 		return errors.New("daemon: data_dir is not set")
 	}
-	d, err := newDaemon(cfg, log, env)
-	if err != nil {
-		return err
+	var carry stateCarry
+	for {
+		d, err := newDaemon(cfg, log, env)
+		if err != nil {
+			return err
+		}
+		// What the run before found: the count goes on, and a database
+		// made anew because of damage may be filled from the outbox.
+		if carry.damaged > 0 {
+			d.board.add("state.damaged", carry.damaged)
+		}
+		if carry.recreated && !d.carry.recreated {
+			d.carry.recreated, d.carry.oldPurges = true, carry.oldPurges
+		}
+		err = d.serve(ctx)
+		if ctx.Err() != nil || !d.restarting() {
+			return err
+		}
+		if err != nil {
+			log.Error("hawkbell daemon stopped with errors before its restart", "error", err)
+		}
+		carry = d.carry
+		carry.damaged = d.board.get("state.damaged")
+		log.Warn("hawkbell daemon restarting on a new state database")
 	}
-	return d.serve(ctx)
 }
 
 // daemon is one running sensor.
@@ -161,8 +188,9 @@ type daemon struct {
 	// the refresh keeps its failed surface instead of the receiver's own.
 	otelFailed atomic.Bool
 
-	markMu   sync.Mutex
-	lastMark *outboxMark // the outbox mark last written (replay.go)
+	markMu     sync.Mutex
+	lastMark   *outboxMark // the outbox mark last written (replay.go)
+	markPurged bool        // a database this outbox fed was purged (outboxMark.Purged)
 
 	gate *killGate
 
@@ -172,6 +200,18 @@ type daemon struct {
 	// permProblems: the permission problems last logged, by name and
 	// path (reportPermissions), so that each is logged once.
 	permProblems map[string]string
+
+	// The state database's damage check (statedamage.go). stateAside is
+	// the path of a damaged file that could not be moved aside yet;
+	// stateChecked, stateErrs and stateAside belong to the maintenance
+	// loop once serve runs.
+	stateChecked time.Time
+	stateErrs    uint64 // the pipeline's state.errors at the last look
+	stateSuspect atomic.Bool
+	stateAside   string
+	carry        stateCarry
+	restart      chan struct{} // closed to restart on a new state database
+	restartOnce  sync.Once
 
 	wg sync.WaitGroup
 }
@@ -202,7 +242,9 @@ func newDaemon(cfg *config.Config, log *slog.Logger, env runEnv) (_ *daemon, err
 		hooks:   newHookView(),
 		board:   newBoard(),
 		gate:    newKillGate(env.disabled, env.now),
+		restart: make(chan struct{}),
 	}
+	d.stateChecked = d.started // openState checks the file
 	d.notes = newExclusionNotes(d)
 	// Anything opened before a later step fails is closed again.
 	defer func() {
@@ -244,7 +286,7 @@ func newDaemon(cfg *config.Config, log *slog.Logger, env runEnv) (_ *daemon, err
 	if err := d.openSinks(); err != nil {
 		return nil, err
 	}
-	if st, serr := state.Open(cfg.StateDB()); serr != nil {
+	if st, serr := d.openState(cfg.StateDB()); serr != nil {
 		// The sensor keeps collecting and shipping without its state
 		// database; Fleet's freshness policy fails, which is the signal.
 		log.Error("state database unavailable; Fleet tables will not be updated", "path", cfg.StateDB(), "error", serr)
@@ -442,8 +484,12 @@ func (d *daemon) serve(ctx context.Context) error {
 		}()
 	}
 
-	<-ctx.Done()
-	d.log.Info("hawkbell daemon stopping")
+	select {
+	case <-ctx.Done():
+		d.log.Info("hawkbell daemon stopping")
+	case <-d.restart:
+		d.log.Info("hawkbell daemon stopping for a restart on a new state database")
+	}
 	stopCollectors()
 	done := make(chan struct{})
 	go func() { d.wg.Wait(); close(done) }()
@@ -455,6 +501,10 @@ func (d *daemon) serve(ctx context.Context) error {
 		d.log.Error("collectors did not stop in time; flushing anyway")
 	}
 
+	// Hook records appended since the spool reader's last poll are read
+	// once more, so that the heartbeat written at shutdown counts them
+	// and the next start does not read them again.
+	spoolR.final()
 	// The heartbeat written at shutdown carries the receiver's final counts.
 	d.refreshOTel()
 	var errs []error
@@ -597,7 +647,11 @@ func (d *daemon) maintenanceLoop(ctx context.Context) error {
 			}); err != nil {
 				d.board.add("state.prune_errors", 1)
 				d.log.Warn("state prune failed", "error", err)
+				d.noteStateErr(err)
 			}
+		}
+		if d.watchState(ctx, now) {
+			continue // restarting: this run writes nothing more
 		}
 		d.reportEvictions()
 		d.reportTornTails()

@@ -31,7 +31,8 @@ the kill switch, directories and their modes (on Windows the owner and
 access list of the data directory, hawkbell.yaml and the kill switch),
 host identity and its source, hook registrations per agent and user
 (shadowed and insecure included),
-rules and bundle versions, the last heartbeat in the state database, what
+rules and bundle versions, the last heartbeat in the state database and
+whether SQLite finds that file damaged, what
 the daemon's last heartbeat in the outbox says about the session-log
 reader, hook errors and the OTLP receiver, the
 outbox (and whether --as-user can read it, e.g. the Fluent Bit account),
@@ -451,7 +452,9 @@ func (a *app) doctorHooks(r *doctorReport, cfg *config.Config, home string) {
 	default:
 		var st []hookinstall.State
 		h := a.homeDir()
-		installed := hookReleases(a.ctx, cat, nil, "", h)
+		// The caller's own home, as hooks install and status search it:
+		// the agent the caller starts by name is one on its PATH.
+		installed := hookReleasesWith(a.ctx, cat, nil, "", h, filepath.SplitList(a.getenv("PATH")))
 		st, err = hookinstall.Status(cat, hookinstall.Options{Home: h, Env: a.relocationEnv(cat), Installed: installed})
 		states = toHookStates(st, currentUser().Name, h)
 		states = append(states, systemHookStatesWith(cat, nil, "", installed)...)
@@ -562,6 +565,15 @@ func (a *app) doctorHeartbeat(r *doctorReport, cfg *config.Config) {
 		r.add("heartbeat", "warn", "no state database yet", cfg.StateDB()+": the daemon (or `hawkbell scan --state`) has not run; Fleet policies fail closed until it does")
 		return
 	}
+	a.doctorStateCopy(r, cfg)
+	// A damaged file can still hold a fresh heartbeat while a table
+	// osquery reads is unreadable (auto table construction then reads
+	// it as fewer rows or none).
+	if damaged, err := daemon.StateFileDamaged(a.ctx, cfg.StateDB()); damaged {
+		r.add("heartbeat", "fail", "the state database is damaged", err.Error()+
+			"; the daemon moves it aside and makes a new one at its next check (within 15 minutes) or start; restart it to do that now")
+		return
+	}
 	st, err := state.OpenReadOnly(cfg.StateDB())
 	if err != nil {
 		r.add("heartbeat", "fail", "the state database cannot be opened", err.Error())
@@ -602,6 +614,18 @@ func (a *app) doctorHeartbeat(r *doctorReport, cfg *config.Config) {
 	default:
 		r.add("heartbeat", "ok", fmt.Sprintf("last heartbeat %s ago (%s, sensor %s)", age.Round(time.Second), hb.Mode, hb.Version), "")
 	}
+}
+
+// doctorStateCopy warns about a damaged state database the daemon moved
+// aside (statedamage.go): it is kept for a look and replaced by the next.
+func (a *app) doctorStateCopy(r *doctorReport, cfg *config.Config) {
+	p := cfg.StateDB() + ".damaged"
+	fi, err := os.Lstat(p)
+	if err != nil {
+		return
+	}
+	r.add("state_db", "warn", "a damaged state database was moved aside on "+fi.ModTime().UTC().Format(time.RFC3339),
+		p+": the daemon found it damaged and made a new one (state.damaged in its heartbeat); check the disk, then remove the copy")
 }
 
 // doctorTranscripts reports the session-log reader as the daemon's last

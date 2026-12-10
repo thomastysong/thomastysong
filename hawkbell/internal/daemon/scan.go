@@ -604,6 +604,7 @@ func (s *scanner) scan(ctx context.Context, full bool) {
 		}
 		if err != nil {
 			d.board.add("scan.mark_errors", 1)
+			d.noteStateErr(err)
 		}
 	}
 	d.board.set("scan.assets_reported", uint64(len(res.Events)))
@@ -713,13 +714,17 @@ func (s *scanner) installedReleases(ctx context.Context, users []platform.UserHo
 	out := make(map[string]hookinstall.Installed, len(ids))
 	for _, id := range ids {
 		found, incomplete, err := d.env.installations(ctx, o, id)
-		in := hookinstall.Installed{Incomplete: incomplete, OtherHomes: otherHomes}
+		// The same view as hooks install and status build (cmd/hawkbell
+		// hookReleasesWith), less the caller's PATH, which a service has
+		// none of worth searching.
+		in := hookinstall.Installed{Incomplete: incomplete, OtherHomes: otherHomes, Searched: discovery.SearchedLayouts(false)}
 		if err != nil {
 			in.Incomplete = "the search failed"
 			d.board.add("hooks.release_search_errors", 1)
 		}
 		for _, f := range found {
-			in.Releases = append(in.Releases, hookinstall.Release{Version: f.Version, Path: f.Path, Home: f.Home})
+			in.Releases = append(in.Releases, hookinstall.Release{Version: f.Version, Path: f.Path, Home: f.Home, AdminOnly: f.AdminOnly,
+				Launched: f.Launched, Elsewhere: f.Elsewhere})
 		}
 		out[id] = in
 	}

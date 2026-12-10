@@ -129,6 +129,25 @@ func (r *spoolRunner) run(ctx context.Context) error {
 	}
 }
 
+// finalPoll bounds the read at shutdown.
+const finalPoll = 2 * time.Second
+
+// final reads, once and within finalPoll, what hooks appended since the
+// last poll (up to one poll interval). It runs at shutdown after the
+// collectors stopped and before the pipeline closes, so that the heartbeat
+// written then counts the hook errors among them and the checkpoints
+// committed after it do not leave them to be read, and counted, by the
+// next start.
+func (r *spoolRunner) final() {
+	d := r.d
+	if !config.On(d.cfg.Sources.Hooks.Enabled, true) || d.cfg.HostRoot != "" || d.gate.idle() {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), finalPoll)
+	defer cancel()
+	r.pollOnce(ctx)
+}
+
 func (r *spoolRunner) pollOnce(ctx context.Context) {
 	d := r.d
 	failed := false
@@ -207,7 +226,8 @@ func (r *spoolRunner) commit() bool {
 // were counted. Hook supervisor failures (worker crash, timeout, bad
 // reply) are hook_errors.<reason>; a line claiming a kind other than
 // activity is spool.forged_kind, counted on its own because it is an
-// attempt to inject findings.
+// attempt to inject findings, and one claiming a source other than hook
+// (read as hook) is spool.forged_source.
 func (r *spoolRunner) count(probs []spool.Problem) uint64 {
 	now := r.d.env.now()
 	var n uint64
@@ -262,7 +282,7 @@ func hookReasonKey(reason string) string {
 // safeKind keeps counter names inside the reader's closed vocabulary.
 func safeKind(k string) string {
 	switch k {
-	case "forged_kind", "oversize_line", "rate_limited", "malformed", "truncated":
+	case "forged_kind", "forged_source", "oversize_line", "rate_limited", "malformed", "truncated":
 		return k
 	}
 	return "other"

@@ -38,6 +38,15 @@ import (
 // bring them back. The mark notes the database's purge count, and nothing
 // is replayed when it changed since. With the kill switch on, the state
 // database is left alone, as the pipeline does.
+//
+// A database made anew because the old one was damaged (statedamage.go)
+// gets every finding the stream still holds, within the same bounds, not
+// only those after the mark, so that a finding of the last day still fails
+// Fleet's detections policy. That needs certainty that no purge removed
+// any of them: the damaged file's own purge count read as zero, and the
+// mark says no database before it was ever purged (Purged stays set once a
+// mark saw a purge). Otherwise only what follows the mark is written, as
+// after a kill.
 
 // outboxMark is where the detection stream stood when the state database
 // was known to hold all of it.
@@ -45,6 +54,9 @@ type outboxMark struct {
 	Segment string `json:"segment"`
 	Offset  int64  `json:"offset"`
 	Purges  int64  `json:"purges"`
+	// Purged: a database this outbox fed was purged at some point, so the
+	// stream may hold lines of an account that was removed.
+	Purged bool `json:"purged,omitempty"`
 }
 
 const (
@@ -114,9 +126,10 @@ func (d *daemon) markOutbox(ctx context.Context, wait bool) {
 			return // behind: the old mark stays, the next pass tries again
 		}
 	}
-	m := outboxMark{Segment: seg, Offset: off, Purges: purges}
 	d.markMu.Lock()
 	defer d.markMu.Unlock()
+	d.markPurged = d.markPurged || purges > 0
+	m := outboxMark{Segment: seg, Offset: off, Purges: purges, Purged: d.markPurged}
 	if d.lastMark != nil && *d.lastMark == m {
 		return // nothing new: no write every maintenance pass of an idle host
 	}
@@ -205,12 +218,24 @@ type replayStats struct {
 // replayOutbox writes the findings the outbox holds after the mark that
 // the state database lacks. It runs at start, before the collectors.
 func (d *daemon) replayOutbox(ctx context.Context) {
-	if !d.replayable() || d.env.disabled() {
+	if !d.replayable() {
 		return
 	}
 	m, ok := readOutboxMark(d.outboxMarkPath())
-	if !ok {
+	if ok && (m.Purged || m.Purges > 0) {
+		d.markMu.Lock()
+		d.markPurged = true
+		d.markMu.Unlock()
+	}
+	if !ok || d.env.disabled() {
 		return
+	}
+	if d.carry.recreated && d.carry.oldPurges == 0 && !m.Purged && m.Purges == 0 {
+		// A new database after damage: everything the detection stream
+		// still holds (the newest replayBytes), not only what follows
+		// the mark.
+		m = outboxMark{}
+		d.log.Info("writing the findings the outbox holds into the new state database")
 	}
 	purges, err := d.store.Purges()
 	if err != nil {

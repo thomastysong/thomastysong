@@ -192,6 +192,23 @@ func (a *analyzer) runSimple(c *simple, in flow) flow {
 	return out
 }
 
+// catsItself reports a cat whose every operand is the file it appends to.
+func (a *analyzer) catsItself(c *simple, target string) bool {
+	if c.name != "cat" || len(c.args) < 2 {
+		return false
+	}
+	to, _ := a.canon(target)
+	for _, w := range c.args[1:] {
+		if w.dyn || strings.HasPrefix(w.s, "-") {
+			return false
+		}
+		if p, _ := a.canon(w.s); p != to {
+			return false
+		}
+	}
+	return true
+}
+
 // tail applies the command's stdout redirect to what the handlers decided
 // the command writes.
 func (a *analyzer) tail(c *simple, out *flow) {
@@ -212,6 +229,11 @@ func (a *analyzer) tail(c *simple, out *flow) {
 	if out.static != nil && *out.static == "" && !c.outAppend && !pseudoPath(target) {
 		// ": > file", "cat /dev/null > file", "echo -n > file".
 		a.emptiedBy(used)
+	}
+	if out.static != nil && *out.static == "" && c.outAppend || c.outAppend && a.catsItself(c, target) {
+		// "true >> file" adds nothing to it, nor does "cat file >> file"
+		// (cat refuses, or copies what is there: nothing once emptied).
+		a.addsNothing(used)
 	}
 	if h, ok := devTCPHost(target); ok {
 		if !isLoopback(cleanHost(h)) {

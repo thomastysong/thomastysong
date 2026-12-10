@@ -223,6 +223,9 @@ type encoded struct {
 	// shown: the code only prints the decoded value, as far as the code
 	// itself tells (printedOnly).
 	shown bool
+	// cut: the scan stopped on its budget with occurrences of a decoder
+	// left unread, so the literal that runs may be among them.
+	cut bool
 }
 
 // codedLit is an encoded literal with the place it was found.
@@ -244,6 +247,12 @@ type codedLit struct {
 // value (printedOnly): print(b64decode('...')) next to an unrelated
 // subprocess call. Such a literal is returned as shown, and only when the
 // code holds no other.
+//
+// A literal the decoder does not accept ('!!!!!!!!', or the text after a
+// "b64decode(" inside a string) is skipped, not taken as the payload. The
+// scan looks at maxDecoderSites occurrences of each decoder; when more are
+// left, it fails closed with a cut result, which counts as decode-and-run
+// with nothing to analyse.
 //
 // The other shapes are held to the stricter test that the decoder call
 // sits inside the call that runs the result (inExecCall): a hex decoder, a
@@ -281,46 +290,61 @@ func encodedExec(lang, code, lower string) (encoded, bool) {
 		return plain && printedOnly(code, pos)
 	}
 	// The decoders are looked up in code itself: an offset in lower is not
-	// one in code.
+	// one in code. A literal the decoder would not accept is a decoy, not
+	// the payload: the scan goes on past it. When the scan stops on its
+	// budget with occurrences left unread, the code fails closed (cut).
+	cut := false
 	for _, d := range decoders {
-		if decoderSites(code, d, func(pos int, args string) bool {
+		found, more := decoderSites(code, d, func(pos int, args string) bool {
 			s, direct := firstStringArg("(" + args)
-			switch {
-			case direct && len(s) >= 8 && printed(pos):
+			if !direct {
+				var bound bool
+				if s, bound = boundLiteral(code, args); !bound || !inExecCall(lang, code, pos) {
+					return false
+				}
+			}
+			if len(s) < 8 {
+				return false
+			}
+			if _, ok := decodeBase64(s); !ok {
+				return false
+			}
+			if direct && printed(pos) {
 				if shown.lit == "" {
 					shown = encoded{lit: s, shown: true}
 				}
-			case direct && len(s) >= 8:
-				e.lit = s
-			case !direct:
-				if s, bound := boundLiteral(code, args); bound && len(s) >= 8 && inExecCall(lang, code, pos) {
-					e.lit = s
-				}
+				return false
 			}
-			return e.lit != ""
-		}) {
+			e.lit = s
+			return true
+		})
+		if found {
 			return e, true
 		}
+		cut = cut || more
 	}
+	hexCut := false
 	for _, d := range hexDecoders {
-		if decoderSites(code, d, func(pos int, args string) bool {
+		found, more := decoderSites(code, d, func(pos int, args string) bool {
 			s, direct := firstStringArg("(" + args)
 			if !direct {
 				s, _ = boundLiteral(code, args)
 			}
-			if hexLiteral(s) && inExecCall(lang, code, pos) {
+			if _, ok := decodeHex(s); ok && hexLiteral(s) && inExecCall(lang, code, pos) {
 				e = encoded{lit: s, hex: true}
 			}
 			return e.lit != ""
-		}) {
+		})
+		if found {
 			return e, true
 		}
+		hexCut = hexCut || more
 	}
 	if lang == "ruby" {
 		// The literal stands in front of the call and the format is the
 		// argument: "m" is base64, "H" and "h" are hex.
 		for _, d := range []string{".unpack(", ".unpack1(", ".pack("} {
-			if decoderSites(code, d, func(pos int, args string) bool {
+			if found, _ := decoderSites(code, d, func(pos int, args string) bool {
 				format, _ := firstStringArg("(" + args)
 				s, found := literalBefore(code, pos)
 				if !found || !inExecCall(lang, code, pos) {
@@ -328,15 +352,21 @@ func encodedExec(lang, code, lower string) (encoded, bool) {
 				}
 				switch {
 				case d != ".pack(" && strings.HasPrefix(format, "m") && len(s) >= 8:
-					e = encoded{lit: s}
+					if _, ok := decodeBase64(s); ok {
+						e = encoded{lit: s}
+					}
 				case d == ".pack(" && (strings.HasPrefix(format, "H") || strings.HasPrefix(format, "h")) && hexLiteral(s):
 					e = encoded{lit: s, hex: true}
 				}
 				return e.lit != ""
-			}) {
+			}); found {
 				return e, true
 			}
 		}
+	}
+	if cut || hexCut {
+		// Occurrences of a decoder were left unread: fail closed.
+		return encoded{hex: !cut, cut: true}, true
 	}
 	return shown, shown.lit != ""
 }
@@ -344,6 +374,14 @@ func encodedExec(lang, code, lower string) (encoded, bool) {
 // runsDecoded records a literal that code decodes and runs, and analyses
 // the decoded text as code of the same language.
 func (a *analyzer) runsDecoded(l codedLit) {
+	if l.cut {
+		if l.hex {
+			a.obf("hex_escape")
+		} else {
+			a.obf("base64_decode_exec")
+		}
+		return
+	}
 	var text string
 	if l.hex {
 		raw, ok := decodeHex(l.lit)

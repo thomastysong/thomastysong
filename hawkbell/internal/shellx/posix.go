@@ -315,6 +315,8 @@ func (w *walker) stmtKeep(s *syntax.Stmt, in flow) flow {
 func (w *walker) andOr(s *syntax.Stmt, in flow) flow {
 	a := w.a
 	var chain []*syntax.Stmt
+	// ops[i] joins chain[i] to what stands left of it.
+	var ops []syntax.BinCmdOperator
 	cur := s
 	for {
 		b, ok := cur.Cmd.(*syntax.BinaryCmd)
@@ -323,6 +325,7 @@ func (w *walker) andOr(s *syntax.Stmt, in flow) flow {
 			break
 		}
 		chain = append(chain, b.Y)
+		ops = append(ops, b.Op)
 		cur = b.X
 		// As in pipeline: a cut here would drop the first commands.
 		if len(chain) > maxWork {
@@ -331,9 +334,24 @@ func (w *walker) andOr(s *syntax.Stmt, in flow) flow {
 		}
 	}
 	out := noFlow()
+	// fails: what ran so far always fails ("false"), so a command joined
+	// with && never runs. Its uses are kept, but a write there adds
+	// nothing to a file emptied on the line (settleEmptied).
+	fails := false
 	for i := len(chain) - 1; i >= 0; i-- {
 		w.reserve(chain[i])
+		used := len(a.uses)
 		fl := w.stmtKeep(chain[i], in)
+		switch {
+		case i == len(chain)-1:
+			fails = alwaysFails(chain[i])
+		case i < len(ops) && ops[i] == syntax.AndStmt && fails:
+			a.addsNothing(used)
+		case i < len(ops) && ops[i] == syntax.OrStmt && !fails:
+			// Runs only when what stands left failed, which is not known.
+		default:
+			fails = alwaysFails(chain[i])
+		}
 		if i == len(chain)-1 {
 			out.rep = fl.rep
 		}
@@ -343,6 +361,21 @@ func (w *walker) andOr(s *syntax.Stmt, in flow) flow {
 		}
 	}
 	return out
+}
+
+// alwaysFails reports a statement that is the builtin false, or "! true".
+func alwaysFails(s *syntax.Stmt) bool {
+	c, ok := s.Cmd.(*syntax.CallExpr)
+	if !ok || len(c.Args) != 1 || len(c.Assigns) != 0 || len(s.Redirs) != 0 || s.Background || s.Coprocess {
+		return false
+	}
+	switch c.Args[0].Lit() {
+	case "false":
+		return !s.Negated
+	case "true", ":":
+		return s.Negated
+	}
+	return false
 }
 
 func (w *walker) loopVars(l syntax.Loop) {
@@ -550,6 +583,22 @@ func (w *walker) redirs(list []*syntax.Redirect, sc *simple, bare bool) {
 			if sc != nil && (r.N == nil || r.N.Value == "0") {
 				sc.inFile, sc.hasIn = t, true
 			}
+			if _, tcp := devTCPHost(t.s); r.Op == syntax.RdrInOut && !t.proc && !tcp {
+				// "N<>file" opens the file for writing as well, creating it
+				// and not truncating it: on 1 or 2 the command's output
+				// lands at its start, and "exec 3<>file" hands later
+				// commands a writable descriptor. On 0 the file is at least
+				// created, as touch does. A /dev/tcp descriptor is a
+				// connection, handled below.
+				if r.N != nil && r.N.Value != "0" {
+					w.outRedir(t, true, r.N.Value == "1", sc, bare)
+					if bareExec(sc) {
+						a.openFileFD(r.N.Value, t.s)
+					}
+				} else {
+					a.attr(t.s)
+				}
+			}
 			if r.N != nil && r.N.Value != "0" {
 				// "exec 3<>/dev/tcp/host/port": remember the descriptor
 				// for a later "<&3". Opened on anything else, it is no
@@ -586,6 +635,13 @@ func (w *walker) redirs(list []*syntax.Redirect, sc *simple, bare bool) {
 			}
 			t := w.single(r.Word)
 			a.outProc = a.outProc || t.proc
+			if t.s == "-" && r.N != nil {
+				delete(a.fileFDs, r.N.Value)
+			}
+			if p, ok := a.fileFDs[t.s]; ok && (r.N == nil || r.N.Value == "1" || r.N.Value == "2") {
+				// ">&3" after "exec 3>>file": the output goes into the file.
+				a.appendTo(p)
+			}
 			if isDigits(t.s) || t.s == "-" || t.proc {
 				continue
 			}
@@ -604,6 +660,9 @@ func (w *walker) redirs(list []*syntax.Redirect, sc *simple, bare bool) {
 			all := r.Op == syntax.RdrAll || r.Op == syntax.AppAll || r.Op == syntax.RdrAllClob || r.Op == syntax.AppAllClob
 			stdout := all || r.N == nil || r.N.Value == "1"
 			w.outRedir(t, app, stdout, sc, bare)
+			if !stdout && r.N != nil && bareExec(sc) {
+				a.openFileFD(r.N.Value, t.s)
+			}
 		}
 	}
 }
@@ -669,6 +728,27 @@ func unescapeHeredoc(s string) string {
 	return sb.String()
 }
 
+// bareExec reports exec with no command: its redirections stay open for
+// the rest of the shell.
+func bareExec(sc *simple) bool {
+	return sc != nil && len(sc.args) == 1 && commandName(sc.args[0]) == "exec"
+}
+
+// openFileFD remembers that "exec N>file" opened descriptor n on file.
+func (a *analyzer) openFileFD(n, file string) {
+	if _, tcp := devTCPHost(file); tcp || pseudoPath(file) {
+		delete(a.fileFDs, n)
+		return
+	}
+	if _, ok := a.fileFDs[n]; !ok && len(a.fileFDs) >= maxNetFDs {
+		return
+	}
+	if a.fileFDs == nil {
+		a.fileFDs = make(map[string]string)
+	}
+	a.fileFDs[n] = file
+}
+
 func (w *walker) outRedir(t arg, app, stdout bool, sc *simple, bare bool) {
 	a := w.a
 	if sc != nil && stdout {
@@ -684,6 +764,11 @@ func (w *walker) outRedir(t arg, app, stdout bool, sc *simple, bare bool) {
 	a.use(t.s, mode)
 	if bare && !app && !pseudoPath(t.s) {
 		a.emptiedBy(used)
+	}
+	if bare && app || bareExec(sc) {
+		// ">> file" alone, "exec 3>>file": the file is opened and nothing
+		// is put into it yet.
+		a.addsNothing(used)
 	}
 	if h, ok := devTCPHost(t.s); ok && !isLoopback(cleanHost(h)) {
 		a.exfil("netcat_out")

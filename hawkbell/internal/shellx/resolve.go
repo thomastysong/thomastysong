@@ -475,10 +475,24 @@ func (w *walker) param(b *fieldBuilder, p *syntax.ParamExp, quoted bool) {
 		return
 	}
 	v, known := w.a.getVar(name)
+	// unset notes what the expansion reads as when the variable is unset
+	// or empty, for an operand it starts (unsetLandings).
+	unset := func(val string) {
+		if c := name[0]; !known && isIdentByte(c) && (c < '0' || c > '9') {
+			w.a.noteUnset("$"+name, val)
+		}
+	}
 	if p.Slice != nil {
 		if known && v.static {
 			if s, ok := sliceValue(v.s, p.Slice); ok {
 				b.expand(s, quoted, v.t)
+				return
+			}
+		}
+		if sl := p.Slice.Length; sl != nil {
+			if wd, ok := sl.(*syntax.Word); ok && wd.Lit() == "0" {
+				// ${X:n:0} is empty whatever X holds.
+				b.expand("", quoted, v.t)
 				return
 			}
 		}
@@ -490,6 +504,7 @@ func (w *walker) param(b *fieldBuilder, p *syntax.ParamExp, quoted bool) {
 			b.expand(v.s, quoted, v.t)
 			return
 		}
+		unset("")
 		b.dynamic("$"+name, v.t)
 		return
 	}
@@ -509,12 +524,30 @@ func (w *walker) param(b *fieldBuilder, p *syntax.ParamExp, quoted bool) {
 			b.expand(alt.s, quoted, alt.t)
 			return
 		}
+		if !alt.dyn {
+			unset(alt.s)
+		}
 		b.dynamic("$"+name, v.t|alt.t)
 	case syntax.AlternateUnset, syntax.AlternateUnsetOrNull:
 		if known && v.static && v.s != "" && !alt.dyn {
 			b.expand(alt.s, quoted, alt.t)
 			return
 		}
+		if alt.s == "" && !alt.dyn {
+			// ${X:+} is empty whatever X holds.
+			b.expand("", quoted, alt.t)
+			return
+		}
+		unset("")
+		b.dynamic("$"+name, v.t|alt.t)
+	case syntax.RemSmallSuffix, syntax.RemLargeSuffix, syntax.RemSmallPrefix, syntax.RemLargePrefix:
+		if trimsToEmpty(p.Exp.Op, p.Exp.Word, alt, name, v, known) {
+			// "${X##*}", "${X%%*}" and "${HOME%%/*}" are empty: a way to
+			// write nothing in front of an absolute path.
+			b.expand("", quoted, v.t|alt.t)
+			return
+		}
+		unset("")
 		b.dynamic("$"+name, v.t|alt.t)
 	case syntax.ErrorUnset, syntax.ErrorUnsetOrNull:
 		if known && v.static && v.s != "" {
@@ -557,6 +590,34 @@ func sliceValue(s string, sl *syntax.Slice) (string, bool) {
 		n = len(s) - off
 	}
 	return s[off : off+n], true
+}
+
+// trimsToEmpty reports whether a prefix or suffix removal leaves nothing
+// whatever the variable holds: "${X##*}" and "${X%%*}" always, and
+// "${X%%/*}" when X is an absolute path (HOME, PWD and OLDPWD always are).
+// Only an unquoted, literal pattern counts.
+func trimsToEmpty(op syntax.ParExpOperator, pat *syntax.Word, alt arg, name string, v value, known bool) bool {
+	if pat == nil || alt.dyn || op != syntax.RemLargeSuffix && op != syntax.RemLargePrefix {
+		return false
+	}
+	lit := pat.Lit()
+	if lit == "" || len(pat.Parts) != 1 {
+		return false
+	}
+	if strings.Trim(lit, "*") == "" {
+		return true
+	}
+	if lit != "/*" || op != syntax.RemLargeSuffix {
+		return false
+	}
+	if known {
+		return v.static && strings.HasPrefix(v.s, "/")
+	}
+	switch name {
+	case "HOME", "PWD", "OLDPWD":
+		return true
+	}
+	return false
 }
 
 // cmdSubst analyses $(...) and substitutes its output when it is static.

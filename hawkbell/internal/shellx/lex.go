@@ -153,19 +153,30 @@ func (a *analyzer) lexRedirect(r lexRedir, sc *simple) {
 			sc.hasOut, sc.outFile, sc.outAppend = true, r.target, r.op == ">>"
 			return
 		}
+		used := len(a.uses)
 		if r.op == ">>" {
 			a.appendTo(r.target.s)
+			// ">> file" alone opens the file and puts nothing in it.
+			a.addsNothing(used)
 		} else {
 			a.write(r.target.s)
 		}
-	case "2>", "2>>":
-		if r.op == "2>>" {
+	case "2>", "2>>", "n>", "n>>":
+		used := len(a.uses)
+		if r.op == "2>>" || r.op == "n>>" {
 			a.appendTo(r.target.s)
 		} else {
 			a.write(r.target.s)
 		}
-	case "<":
+		if bareExec(sc) {
+			// "exec 3>>file": opened, nothing written yet.
+			a.addsNothing(used)
+		}
+	case "<", "<>":
 		a.read(r.target.s)
+		if r.op == "<>" {
+			a.attr(r.target.s)
+		}
 		if sc != nil {
 			sc.hasIn, sc.inFile = true, r.target
 		}
@@ -481,7 +492,13 @@ func (lx *shLexer) redirect() {
 	case "&>>":
 		op = ">>"
 	case "<>":
-		op = "<"
+		// Read and write: the file is created when missing and is not
+		// truncated. On a descriptor other than 0 it is written, as by an
+		// append; on 0 it is read and at least created.
+		op = "<>"
+		if fd != "" && fd != "0" {
+			op = ">>"
+		}
 	}
 	if fd == "2" {
 		op = "2" + op
@@ -491,7 +508,13 @@ func (lx *shLexer) redirect() {
 	}
 	t := lx.word()
 	if fd != "" && fd != "1" && fd != "2" && fd != "0" {
-		return
+		// "exec 3>file", "3<>file": a descriptor of its own. The file is
+		// opened for writing all the same; what the command prints does
+		// not go there.
+		if op != ">" && op != ">>" {
+			return
+		}
+		op = "n" + op
 	}
 	lx.b.cur.redirs = append(lx.b.cur.redirs, lexRedir{op: op, target: t})
 }
@@ -751,6 +774,17 @@ func (lx *shLexer) dollar(b *strings.Builder, w *arg) bool {
 				return false
 			}
 		}
+		if name, val, empty, ok := lexUnsetValue(inner); name != "" {
+			if _, set := lx.a.getVar(name); !set {
+				if empty {
+					// "${X##*}", "${HOME%%/*}": nothing.
+					return false
+				}
+				if ok && len(inner) <= 64 {
+					lx.a.noteUnset("${"+inner+"}", val)
+				}
+			}
+		}
 		b.WriteString("${" + clip(inner, 64) + "}")
 		w.dyn = true
 	case isIdentByte(n) && !(n >= '0' && n <= '9'):
@@ -764,10 +798,14 @@ func (lx *shLexer) dollar(b *strings.Builder, w *arg) bool {
 		if name == "IFS" {
 			return true
 		}
-		if v, ok := lx.a.getVar(name); ok && v.static {
+		v, ok := lx.a.getVar(name)
+		if ok && v.static {
 			b.WriteString(v.s)
 			w.t |= v.t
 			return false
+		}
+		if !ok {
+			lx.a.noteUnset("$"+name, "")
 		}
 		b.WriteString("$" + name)
 		w.dyn = true
@@ -801,6 +839,45 @@ func (lx *shLexer) backtick(b *strings.Builder, w *arg) {
 	b.WriteString("$(...)")
 	w.dyn, w.exp = true, true
 	w.t |= fl.t
+}
+
+// lexUnsetValue reads a "${...}" body the tokeniser could not resolve: the
+// variable's name, what the expansion gives when the variable is unset or
+// empty (ok false when that is not known, or the shell stops), and whether
+// it is empty whatever the variable holds.
+func lexUnsetValue(inner string) (name, val string, empty, ok bool) {
+	j := 0
+	for j < len(inner) && isIdentByte(inner[j]) {
+		j++
+	}
+	name = inner[:j]
+	if name == "" || name[0] >= '0' && name[0] <= '9' {
+		return "", "", false, false
+	}
+	op := inner[j:]
+	switch {
+	case op == "":
+		return name, "", false, true
+	case strings.HasPrefix(op, ":-"), strings.HasPrefix(op, ":="):
+		val = op[2:]
+	case op[0] == '-', op[0] == '=':
+		val = op[1:]
+	case strings.HasPrefix(op, ":+"), op[0] == '+':
+		return name, "", strings.TrimLeft(op, ":+") == "", true
+	case strings.HasPrefix(op, "##"), strings.HasPrefix(op, "%%"):
+		pat := op[2:]
+		empty = pat != "" && strings.Trim(pat, "*") == "" ||
+			op == "%%/*" && (name == "HOME" || name == "PWD" || name == "OLDPWD")
+		return name, "", empty, true
+	case op[0] == '#', op[0] == '%':
+		return name, "", false, true
+	default:
+		return name, "", false, false
+	}
+	if strings.ContainsAny(val, "\"'$`\\{}") {
+		return name, "", false, false
+	}
+	return name, val, false, true
 }
 
 func isName(s string) bool {

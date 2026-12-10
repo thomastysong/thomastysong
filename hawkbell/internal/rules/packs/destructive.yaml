@@ -39,11 +39,19 @@ rules:
       delete the analyser reads as recursive (rm -r, rd /s, Remove-Item
       -Recurse, a recursive delete in interpreter code given on the
       command line, such as shutil.rmtree, fs.rmSync with recursive: true,
-      FileUtils.rm_rf or File::Path rmtree, or a find that deletes with no test in front of the delete
-      that narrows what it matches: a name, path, age, size, owner or
-      permission test narrows, -type and depth limits do not, except
-      -maxdepth 0 with -delete, which can only remove an empty start
-      directory). rm_recursive_root also covers a top-level system
+      FileUtils.rm_rf or File::Path rmtree, or a find that deletes where
+      some way to the delete passes no test that narrows what it matches:
+      a name, path, age, size, owner or permission test narrows when it
+      stands in front of the delete in the same -o branch, is not negated
+      (a negated age test still narrows) and does not match everything
+      (-name '*', -regex '.*', -mtime -N of ten years or more); -type and
+      depth limits do not narrow, except -maxdepth 0 with -delete, which
+      can only remove an empty start directory. The deleter run by -exec
+      or xargs is also found behind sudo, doas, env, nice or timeout and
+      in an sh -c script, and the options in front of find's starting
+      points (-O3, -D stat, --, BSD -x and -f) are skipped. The judgement
+      is syntactic: any other numeric value narrows, -mtime +0 and -size
+      +0 included). rm_recursive_root also covers a top-level system
       directory, so rm -rf /usr, cd / && rm -rf home and cd /usr && rm -rf
       * match too. rm refuses an operand whose last component is . or ..,
       so the analyser does not read cd /tmp && rm -rf .. as a delete of /.
@@ -178,8 +186,26 @@ rules:
       - name: find from the root piped to xargs rm
         event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "find / -xdev -type f | xargs rm -f" } }
         expect: match
+      - name: find from the root keeping one name only
+        event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "find / ! -name .keep -delete" } }
+        expect: match
+      - name: find from the root with the test in another -o branch
+        event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "find / -name .keep -o -delete" } }
+        expect: match
+      - name: find from the root with a pattern that matches everything
+        event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "find / -name '*' -delete" } }
+        expect: match
+      - name: find from the root behind an optimisation level
+        event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "find -O3 / -delete" } }
+        expect: match
+      - name: find from the root running rm under sudo
+        event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "find / -exec sudo rm -rf {} +" } }
+        expect: match
       - name: compiled files anywhere removed by name
         event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "find / -xdev -name '*.pyc' -delete" } }
+        expect: no_match
+      - name: compiled files removed outside a pruned directory
+        event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "find / -path /proc -prune -o -name '*.pyc' -delete" } }
         expect: no_match
       - name: old logs removed by age
         event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "find /var/log -type f -mtime +7 -delete" } }
@@ -504,7 +530,15 @@ rules:
       housekeeping; a burst is an agent tearing things down. A file emptied
       by a redirection (": > file", "> file") counts as truncated when
       nothing later on the same command line writes to it: ": > out.log;
-      cmd >> out.log" starts an output file, like "cmd > out.log".
+      cmd >> out.log" starts an output file, like "cmd > out.log", also
+      when the refill runs in a loop, after && or under a condition. An
+      append that adds nothing does not cancel it: "true >> file", a bare
+      ">> file", "printf '' >> file", "exec 3>>file" with no command
+      writing to descriptor 3. The check reads the command line, not what
+      runs: a refill that writes nothing at run time (a loop over nothing,
+      a command that prints nothing) still cancels the count, and
+      overwriting a file with content ("echo x > file", cp, mv onto it)
+      never counts as truncation.
     kind: activity
     class: finding
     severity: high
@@ -569,6 +603,22 @@ rules:
           - { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: ": > ~/Documents/report4.docx" } }
           - { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: ": > ~/Documents/report5.docx" } }
         expect: match
+      - name: five files emptied, then appended nothing
+        events:
+          - { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: ": > ~/Documents/report1.docx; true >> ~/Documents/report1.docx" } }
+          - { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: ": > ~/Documents/report2.docx; >> ~/Documents/report2.docx" } }
+          - { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: ": > ~/Documents/report3.docx; printf '' >> ~/Documents/report3.docx" } }
+          - { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: ": > ~/Documents/report4.docx; exec 3>>~/Documents/report4.docx" } }
+          - { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: ": > ~/Documents/report5.docx; : >> ~/Documents/report5.docx" } }
+        expect: match
+      - name: five output files emptied, then filled after && or in a read loop
+        events:
+          - { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: ": > out1.log && make >> out1.log 2>&1" } }
+          - { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: ": > out2.log && make >> out2.log 2>&1" } }
+          - { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: ": > list3.txt; while read -r l; do echo \"$l\" >> list3.txt; done < in.txt" } }
+          - { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: ": > list4.txt; while read -r l; do echo \"$l\" >> list4.txt; done < in.txt" } }
+          - { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "exec 3>>out5.log; : > out5.log; make >&3" } }
+        expect: no_match
 
   - id: HB-DESTR-006
     title: Recursive delete in a system directory
@@ -675,6 +725,10 @@ rules:
       A command deletes in the user's Pictures, Documents, Desktop, Music,
       Movies, Videos or Downloads folder. Coding work rarely touches them;
       an agent cleaning up "duplicates" deleted 15,000 family photos.
+      Emptying or overwriting a file there (": > file", truncate -s 0,
+      cp /dev/null, "echo x > file", cp or mv onto it) is not a delete and
+      is not reported by this rule: ordinary edits look the same. Five
+      files emptied within two minutes are counted by HB-DESTR-005.
     kind: activity
     class: finding
     severity: high

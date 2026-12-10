@@ -1,6 +1,7 @@
 package shellx
 
 import (
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -160,6 +161,10 @@ type pathUse struct {
 	mode useMode
 	text string // content being written, when statically known (bounded)
 	win  bool   // recorded by a PowerShell or cmd.exe command
+	// adds nothing to the file: an append of output known to be empty, a
+	// redirection with no command, a descriptor exec opens with no
+	// command (settleEmptied).
+	nothing bool
 }
 
 type dropFile struct {
@@ -277,9 +282,21 @@ type analyzer struct {
 	// pseudo-device earlier on this command line ("exec 3<>/dev/tcp/h/p")
 	// to that path, so a later "<&3" is read as input from the network.
 	netFDs map[string]string
+	// fileFDs maps a descriptor that "exec N>file" opened earlier on this
+	// command line to that file, so a later ">&N" writes into it.
+	fileFDs map[string]string
+	// unsetAs maps the spelling of a parameter expansion the analysis could
+	// not resolve ("$NAME" from the parser, "${NAME:-x}" from the
+	// tokeniser) to what it reads as when the variable is unset or empty
+	// (unsetLandings). unsetFull: a spelling was left out at the cap.
+	unsetAs   map[string][]string
+	unsetFull bool
 }
 
-// maxNetFDs bounds analyzer.netFDs.
+// maxUnsetAs bounds analyzer.unsetAs.
+const maxUnsetAs = 256
+
+// maxNetFDs bounds analyzer.netFDs and analyzer.fileFDs.
 const maxNetFDs = 16
 
 // linkAlias is a link or bind mount created on this command line.
@@ -536,6 +553,7 @@ func (a *analyzer) useText(path string, m useMode, text string) {
 		a.host(h)
 		return
 	}
+	raw := path
 	path, fl := a.canon(path)
 	a.useCanonical(path, fl, m, text)
 	if r := a.reached(path, m); r != path {
@@ -543,6 +561,122 @@ func (a *analyzer) useText(path string, m useMode, text string) {
 		// /etc/x/y is changed.
 		a.useCanonical(r, 0, m, text)
 	}
+	a.unsetLandings(raw, path, m, text)
+}
+
+// noteUnset records that the spelling render of an expansion the analysis
+// could not resolve reads as val when its variable is unset or empty.
+func (a *analyzer) noteUnset(render, val string) {
+	vals, ok := a.unsetAs[render]
+	if !ok && len(a.unsetAs) >= maxUnsetAs {
+		a.unsetFull = true
+		return
+	}
+	if len(vals) >= 4 || slices.Contains(vals, val) {
+		return
+	}
+	if a.unsetAs == nil {
+		a.unsetAs = make(map[string][]string)
+	}
+	a.unsetAs[render] = append(vals, val)
+}
+
+// unsetLandings records where an operand that starts with a parameter
+// expansion the analysis could not resolve lands when the variable is unset
+// or empty. That is the usual case for a name the command line never sets,
+// and the shell then uses the rest of the path: "${NOPE:-}/etc/x" and
+// "$UNSET/etc/x" are /etc/x, as rm's unsetVarRoot already assumes, and
+// "${X:-/srv}/etc/x" is /srv/etc/x. The spelling as written stays recorded
+// beside it. Not followed: a name the line assigns; HOME, PWD and OLDPWD,
+// which are always set; the XDG directories, which the classes read under
+// their own names; package staging roots, under which an install writes a
+// staged tree; "${X:?}", where the shell stops; and "$X/..", an anchor of
+// unknown depth.
+func (a *analyzer) unsetLandings(raw, canonical string, m useMode, text string) {
+	if a.dial != Posix || len(raw) < 3 || raw[0] != '$' || len(a.unsetAs) == 0 && !a.unsetFull {
+		return
+	}
+	render, name := leadExpansion(raw)
+	if render == "" || unsetExempt(name) {
+		return
+	}
+	rest := raw[len(render):]
+	if rest == "" || rest[0] != '/' || rest == "/.." || strings.HasPrefix(rest, "/../") {
+		return
+	}
+	if _, set := a.getVar(name); set {
+		return
+	}
+	vals, ok := a.unsetAs[render]
+	if !ok && a.unsetFull && render[1] != '{' {
+		vals = []string{""}
+	}
+	for _, v := range vals {
+		if strings.ContainsAny(v, "$`") {
+			continue
+		}
+		if p, fl := a.canon(v + rest); p != canonical {
+			a.useCanonical(p, fl, m, text)
+		}
+	}
+}
+
+// leadExpansion returns the parameter expansion an operand starts with, as
+// spelled ("$NAME", or "${...}" as the tokeniser keeps it), and the name
+// of its variable; "" when the operand starts with none, or with a special
+// or positional parameter.
+func leadExpansion(s string) (render, name string) {
+	if len(s) < 2 || s[0] != '$' {
+		return "", ""
+	}
+	if s[1] == '{' {
+		depth := 0
+		for i := 1; i < len(s) && i < 256; i++ {
+			switch s[i] {
+			case '{':
+				depth++
+			case '}':
+				if depth--; depth == 0 {
+					render = s[:i+1]
+					j := 2
+					for j < i && isIdentByte(s[j]) {
+						j++
+					}
+					name = s[2:j]
+					if name == "" || name[0] >= '0' && name[0] <= '9' {
+						return "", ""
+					}
+					return render, name
+				}
+			}
+		}
+		return "", ""
+	}
+	i := 1
+	for i < len(s) && isIdentByte(s[i]) {
+		i++
+	}
+	if i == 1 || s[1] >= '0' && s[1] <= '9' {
+		return "", ""
+	}
+	return s[:i], s[1:i]
+}
+
+// unsetExempt lists the variables whose unset landing is not followed
+// (unsetLandings): always set, classed under their own names, or package
+// staging roots.
+func unsetExempt(name string) bool {
+	n := strings.ToUpper(name)
+	if strings.HasPrefix(n, "XDG_") {
+		return true
+	}
+	switch n {
+	case "HOME", "PWD", "OLDPWD",
+		"DESTDIR", "PKGDIR", "RPM_BUILD_ROOT", "BUILDROOT", "D", "ED", "DSTROOT",
+		"STAGING_DIR", "PKG_ROOT", "INSTALL_ROOT":
+		return true
+	}
+	return false
 }
 
 // useCanonical records a path already in canonical form.
@@ -597,17 +731,28 @@ func (a *analyzer) emptiedBy(from int) {
 	a.emptied = append(a.emptied, emptiedFile{from: from, to: len(a.uses)})
 }
 
+// addsNothing marks the path uses a.uses[from:] as writes that put nothing
+// into their file.
+func (a *analyzer) addsNothing(from int) {
+	for i := from; i < len(a.uses); i++ {
+		a.uses[i].nothing = true
+	}
+}
+
 // settleEmptied tags the command line truncate_file when a redirection
 // left a file empty and nothing later on the line writes to that file.
 // ": > out; cmd >> out" starts an output file, which is "cmd > out" in two
 // steps and is not a truncation either; ": > notes.txt" alone destroys
-// what the file held.
+// what the file held. A later write that adds nothing (": > f; true >> f",
+// "exec 3>>f") leaves it as empty as "true > f" does. Whether a refill
+// runs at all, or writes anything at run time, cannot be told from the
+// line: one under a loop, a condition or && counts.
 func (a *analyzer) settleEmptied() {
 	for _, e := range a.emptied {
 		rewritten := false
 	later:
 		for _, u := range a.uses[e.to:] {
-			if u.mode != mWrite && u.mode != mAppend {
+			if u.mode != mWrite && u.mode != mAppend || u.nothing {
 				continue
 			}
 			for _, t := range a.uses[e.from:e.to] {

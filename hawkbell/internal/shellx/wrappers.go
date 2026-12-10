@@ -1,6 +1,9 @@
 package shellx
 
-import "strings"
+import (
+	"strconv"
+	"strings"
+)
 
 // wrapDef is the table form of a wrapper: options, then optionally some
 // positionals, then the wrapped command.
@@ -213,20 +216,11 @@ func wrapXargs(a *analyzer, c *simple, in flow) (flow, int) {
 	if len(o.pos) == 0 {
 		return noFlow(), wrapNone
 	}
-	if in.piped && in.rep >= 0 && in.rep < len(a.f.Commands) && a.f.Commands[in.rep].Name == "find" && findDeleter(o.pos[0]) {
-		// "find / -type f | xargs rm -f" deletes what the find printed: a
-		// find that deletes, written as two commands. A filter between
-		// the two (grep, head) is another stage and is not judged here.
-		prev := a.f.Commands[in.rep].Args
-		args := make([]arg, len(prev))
-		for i := range prev {
-			args[i].s = prev[i]
-		}
-		roots, expr := findStart(args)
-		if narrowed, _ := findNarrowed(expr); !narrowed {
-			a.findDeletesStart(roots)
-		}
-	}
+	// "find / -type f | xargs rm -f" deletes what the find printed: a find
+	// that deletes, written as two commands. A filter between the two
+	// (grep, head) is another stage and is not judged here.
+	fromFind := in.piped && in.rep >= 0 && in.rep < len(a.f.Commands) && a.f.Commands[in.rep].Name == "find"
+	findDel := fromFind && deleterWord(o.pos)
 	if in.piped {
 		a.xargsDeletes(o, in)
 	}
@@ -266,7 +260,19 @@ func wrapXargs(a *analyzer, c *simple, in flow) (flow, int) {
 	}
 	// The wrapped command gets its remaining arguments from xargs' input, so
 	// its argument list is incomplete: mark it dynamic.
-	return a.runInner(c, pos, in, false, true), wrapDelegated
+	n0 := len(a.f.Commands)
+	out := a.runInner(c, pos, in, false, true)
+	if fromFind && (findDel || a.deleterSince(n0)) {
+		prev := a.f.Commands[in.rep].Args
+		args := make([]arg, len(prev))
+		for i := range prev {
+			args[i].s = prev[i]
+		}
+		if roots, expr := findStart(args); findOpen(expr, nil, true) {
+			a.findDeletesStart(roots)
+		}
+	}
+	return out, wrapDelegated
 }
 
 // xargsDeletes records what a deleter run by xargs removes when the paths
@@ -370,8 +376,16 @@ func wrapFind(a *analyzer, c *simple, in flow) (flow, int) {
 	roots, expr := findStart(args)
 	filtered, del := false, false
 	// delRan: the delete is a command find runs (-exec rm), not -delete.
-	// delAt is where the first deleting action stands in the expression.
-	delRan, delAt := false, -1
+	// dels holds where the deleting actions stand in the expression.
+	delRan := false
+	var dels map[int]bool
+	addDel := func(j int) {
+		if dels == nil {
+			dels = make(map[int]bool)
+		}
+		dels[j] = true
+		del = true
+	}
 	ran := false
 	for j := 0; j < len(expr); j++ {
 		s := expr[j].s
@@ -383,21 +397,19 @@ func wrapFind(a *analyzer, c *simple, in flow) (flow, int) {
 			}
 			inner := expr[j+1 : k]
 			if len(inner) > 0 {
-				if findDeleter(inner[0]) {
-					del, delRan = true, true
-					if delAt < 0 {
-						delAt = j
-					}
-				}
+				// The deleter may sit behind a wrapper or in a shell's
+				// script: "-exec sudo rm", "-exec sh -c 'rm -rf "$1"' _ {}".
+				n0 := len(a.f.Commands)
 				a.runInner(c, append([]arg(nil), inner...), noFlow(), false, true)
+				if deleterWord(inner) || a.deleterSince(n0) {
+					addDel(j)
+					delRan = true
+				}
 				ran = true
 			}
 			j = k
 		case "-delete":
-			del = true
-			if delAt < 0 {
-				delAt = j
-			}
+			addDel(j)
 		case "-name", "-iname", "-path", "-ipath", "-wholename", "-regex", "-iregex", "-lname":
 			filtered = true
 			if j+1 < len(expr) {
@@ -426,13 +438,13 @@ func wrapFind(a *analyzer, c *simple, in flow) (flow, int) {
 		}
 		// A find that deletes whatever it finds is a recursive delete of
 		// where it starts: "find / -delete" is "rm -rf /" without rm's
-		// --preserve-root. Only a test in front of the delete narrows it:
-		// find evaluates left to right, so "find / -delete -name x"
-		// deletes everything. -maxdepth 0 leaves only the start itself,
-		// which -delete removes only when it is an empty directory; rm -r
-		// run on it still takes all of it.
-		narrowed, _ := findNarrowed(expr[:delAt])
-		if _, depth0 := findNarrowed(expr); !narrowed && (!depth0 || delRan) {
+		// --preserve-root. Only a test that every way to the delete passes
+		// narrows it (findOpen): find evaluates left to right, so "find /
+		// -delete -name x" deletes everything, and so do "! -name x
+		// -delete" and "-name x -o -delete". -maxdepth 0 leaves only the
+		// start itself, which -delete removes only when it is an empty
+		// directory; rm -r run on it still takes all of it.
+		if findOpen(expr, dels, false) && (!findDepth0(expr) || delRan) {
 			a.findDeletesStart(roots)
 		}
 		for _, r := range roots {
@@ -454,17 +466,37 @@ func wrapFind(a *analyzer, c *simple, in flow) (flow, int) {
 }
 
 // findStart splits find's arguments into its starting points and its
-// expression.
+// expression. The options in front of the starting points are skipped:
+// GNU's -H, -L, -P, -D with its argument in the next word, -O<level> and one
+// "--"; BSD's flag clusters of E, H, L, P, X, d, s and x, and -f, whose
+// argument is a starting point. They count only in front of the first
+// starting point that is not given with -f.
 func findStart(args []arg) (roots, expr []arg) {
 	i := 0
+	opts := true
+	dashdash := false
 	for ; i < len(args); i++ {
 		s := args[i].s
-		if s == "-H" || s == "-L" || s == "-P" {
+		switch {
+		case !opts:
+		case (s == "-D" || s == "-f") && i+1 < len(args):
+			i++
+			if s == "-f" {
+				roots = append(roots, args[i])
+			}
+			continue
+		case len(s) > 2 && strings.HasPrefix(s, "-O") && strings.Trim(s[2:], "0123456789") == "":
+			continue
+		case s == "--" && !dashdash:
+			dashdash = true
+			continue
+		case len(s) > 1 && s[0] == '-' && strings.Trim(s[1:], "EHLPXdsx") == "":
 			continue
 		}
 		if strings.HasPrefix(s, "-") || s == "(" || s == "!" || s == ")" {
 			break
 		}
+		opts = false
 		roots = append(roots, args[i])
 	}
 	return roots, args[i:]
@@ -476,37 +508,326 @@ func findDeleter(cmd arg) bool {
 	return n == "rm" || n == "shred" || n == "unlink"
 }
 
-// findNarrows lists the find tests that limit which entries an action
-// applies to: names, paths, ages, sizes, owners, modes. -type and the depth
-// options are not in it: a find limited only by them still takes
-// everything below its start.
-var findNarrows = map[string]bool{
-	"-name": true, "-iname": true, "-path": true, "-ipath": true, "-wholename": true, "-iwholename": true,
-	"-regex": true, "-iregex": true, "-lname": true, "-ilname": true, "-anewer": true, "-cnewer": true,
-	"-mtime": true, "-mmin": true, "-atime": true, "-amin": true, "-ctime": true, "-cmin": true,
-	"-used": true, "-size": true, "-empty": true, "-user": true, "-nouser": true, "-group": true,
-	"-nogroup": true, "-uid": true, "-gid": true, "-perm": true, "-links": true, "-inum": true,
-	"-samefile": true, "-prune": true, "-fstype": true, "-xtype": true, "-readable": true,
-	"-writable": true, "-executable": true, "-false": true,
+// deleterWord reports a command line that is a deleter, also behind sudo or
+// doas and their options.
+func deleterWord(words []arg) bool {
+	for n := 0; len(words) > 0 && n < 4; n++ {
+		if findDeleter(words[0]) {
+			return true
+		}
+		if c := commandName(words[0]); c != "sudo" && c != "doas" {
+			return false
+		}
+		words = words[1:]
+		for len(words) > 1 && strings.HasPrefix(words[0].s, "-") {
+			if s := words[0].s; s == "-u" || s == "-g" || s == "-C" || s == "-D" {
+				words = words[1:]
+			}
+			words = words[1:]
+		}
+	}
+	return false
 }
 
-// findNarrowed reports whether a find expression holds a test that limits
-// what it matches, and whether it holds -maxdepth 0. The words of an -exec
+// deleterSince reports a deleter among the commands recorded from index n
+// on: what a wrapper ran, wrappers and shells unwrapped.
+func (a *analyzer) deleterSince(n int) bool {
+	for i := n; i < len(a.f.Commands); i++ {
+		switch a.f.Commands[i].Name {
+		case "rm", "shred", "unlink":
+			return true
+		}
+	}
+	return false
+}
+
+// findDepth0 reports -maxdepth 0 in a find expression. The words of an -exec
 // command belong to that command and are not looked at.
-func findNarrowed(expr []arg) (narrowed, depth0 bool) {
+func findDepth0(expr []arg) bool {
 	for j := 0; j < len(expr); j++ {
 		switch s := expr[j].s; {
 		case s == "-exec" || s == "-execdir" || s == "-ok" || s == "-okdir":
 			for j+1 < len(expr) && expr[j+1].s != ";" && expr[j+1].s != "+" {
 				j++
 			}
-		case findNarrows[s] || strings.HasPrefix(s, "-newer"):
-			narrowed = true
 		case s == "-maxdepth" && j+1 < len(expr) && expr[j+1].s == "0":
-			depth0 = true
+			return true
 		}
 	}
-	return narrowed, depth0
+	return false
+}
+
+// findReach is how much of the tree a find condition holds for: for no
+// entry, for a part of it, or for any entry at all.
+type findReach uint8
+
+const (
+	reachNone findReach = iota
+	reachSome
+	reachAll
+)
+
+// findTestArgs lists the find primaries that take an argument, with what a
+// test among them does to the entries it holds for (findAtom).
+var findTestArgs = map[string]byte{
+	// Names and paths: narrow unless the pattern matches everything.
+	"-name": 'p', "-iname": 'p', "-path": 'P', "-ipath": 'P', "-wholename": 'P', "-iwholename": 'P',
+	"-regex": 'r', "-iregex": 'r', "-lname": 'n', "-ilname": 'n',
+	// Ages: narrow, also negated ("! -mtime -30" is "-mtime +29").
+	"-mtime": 'a', "-mmin": 'a', "-atime": 'a', "-amin": 'a', "-ctime": 'a', "-cmin": 'a',
+	"-used": 'a', "-newer": 'a', "-anewer": 'a', "-cnewer": 'a',
+	// Sizes, owners, modes, links, file systems.
+	"-size": 'n', "-user": 'n', "-group": 'n', "-uid": 'n', "-gid": 'n', "-perm": 'n',
+	"-links": 'n', "-inum": 'n', "-samefile": 'n', "-fstype": 'n', "-xtype": 'n', "-context": 'n',
+	// Neither tests nor narrowing.
+	"-type": '-', "-maxdepth": '-', "-mindepth": '-', "-regextype": '-', "-printf": 'o',
+	"-fprint": 'o', "-fprint0": 'o', "-fls": 'o', "-files0-from": '-',
+}
+
+// findOutputs lists the actions that print entries on find's output, which
+// "find | xargs rm" feeds on.
+var findOutputs = map[string]bool{"-print": true, "-print0": true, "-printf": true, "-ls": true}
+
+// maxFindNest bounds the parentheses findOpen follows.
+const maxFindNest = 64
+
+// findOpen reports whether a find expression runs a deleting action (dels:
+// its index in expr) on entries no test narrows: every way to it passes no
+// name, path, age, size, owner or mode test, or only a negated one ("!
+// -name .keep -delete"), or one in another -o branch ("-name x -o
+// -delete"), or a pattern that matches everything (-name '*', -regex '.*',
+// -mtime -100000). With out set, the action is the printing that "find |
+// xargs rm" feeds on: -print, -print0 and their friends, or the implied
+// -print of an expression without actions. Unbalanced or too deeply nested
+// parentheses count as open.
+func findOpen(expr []arg, dels map[int]bool, out bool) bool {
+	p := findEval{expr: expr, dels: dels, out: out}
+	for p.j < len(expr) && !p.open && !p.bad {
+		t, _ := p.comma(reachAll)
+		if p.j == len(expr) && out && !p.acted && t == reachAll {
+			// No action: find prints each entry the expression holds for.
+			p.open = true
+		}
+		if p.j < len(expr) {
+			// A stray ")": the rest is read as a new expression.
+			p.j++
+		}
+	}
+	return p.open || p.bad
+}
+
+type findEval struct {
+	expr  []arg
+	j     int
+	dels  map[int]bool
+	out   bool
+	nest  int
+	open  bool // an action runs on entries no test narrows
+	acted bool // the expression holds an action (no implied -print)
+	bad   bool
+}
+
+func (p *findEval) peek() string {
+	if p.j < len(p.expr) {
+		return p.expr[p.j].s
+	}
+	return ""
+}
+
+// comma, or, and, unary and primary read the expression by precedence and
+// return where the part read holds (t) and where it does not (f). ctx is
+// where the part is evaluated at all.
+func (p *findEval) comma(ctx findReach) (t, f findReach) {
+	t, f = p.or(ctx)
+	for p.peek() == "," && !p.bad {
+		p.j++
+		t, f = p.or(ctx)
+	}
+	return t, f
+}
+
+func (p *findEval) or(ctx findReach) (t, f findReach) {
+	t, f = p.and(ctx)
+	for s := p.peek(); (s == "-o" || s == "-or") && !p.bad; s = p.peek() {
+		p.j++
+		t2, f2 := p.and(min(ctx, f))
+		t, f = max(t, min(f, t2)), min(f, f2)
+	}
+	return t, f
+}
+
+func (p *findEval) and(ctx findReach) (t, f findReach) {
+	t, f = p.unary(ctx)
+	for !p.bad {
+		s := p.peek()
+		if p.j >= len(p.expr) || s == ")" || s == "-o" || s == "-or" || s == "," {
+			break
+		}
+		if s == "-a" || s == "-and" {
+			p.j++
+		}
+		t2, f2 := p.unary(min(ctx, t))
+		t, f = min(t, t2), max(f, min(t, f2))
+	}
+	return t, f
+}
+
+func (p *findEval) unary(ctx findReach) (t, f findReach) {
+	neg := false
+	for s := p.peek(); s == "!" || s == "-not"; s = p.peek() {
+		p.j++
+		neg = !neg
+	}
+	if t, f = p.primary(ctx); neg {
+		return f, t
+	}
+	return t, f
+}
+
+func (p *findEval) primary(ctx findReach) (t, f findReach) {
+	if p.j >= len(p.expr) {
+		// An operator without its operand: find refuses the expression.
+		return reachAll, reachAll
+	}
+	at := p.j
+	s := p.expr[at].s
+	p.j++
+	switch s {
+	case "(":
+		if p.nest++; p.nest > maxFindNest {
+			p.bad = true
+			return reachAll, reachAll
+		}
+		t, f = p.comma(ctx)
+		if p.peek() == ")" {
+			p.j++
+		}
+		p.nest--
+		return t, f
+	case "-exec", "-execdir", "-ok", "-okdir":
+		for p.j < len(p.expr) && p.expr[p.j].s != ";" && p.expr[p.j].s != "+" {
+			p.j++
+		}
+		if p.j < len(p.expr) {
+			p.j++
+		}
+		p.action(at, ctx)
+		return reachAll, reachAll
+	case "-delete":
+		p.action(at, ctx)
+		return reachAll, reachAll
+	case "-print", "-print0", "-ls", "-fprintf":
+		if s == "-fprintf" {
+			p.j = min(p.j+2, len(p.expr))
+		}
+		p.action(at, ctx)
+		return reachAll, reachNone
+	case "-true":
+		return reachAll, reachNone
+	case "-false":
+		return reachNone, reachAll
+	case "-prune":
+		return reachAll, reachNone
+	case "-quit":
+		return reachNone, reachNone
+	case "-empty", "-nouser", "-nogroup", "-executable":
+		return reachSome, reachAll
+	}
+	kind, ok := findTestArgs[s]
+	if !ok && strings.HasPrefix(s, "-newer") {
+		kind, ok = 'a', true
+	}
+	if !ok {
+		// -xdev, -depth, -readable, -writable and the like hold for any
+		// entry.
+		return reachAll, reachAll
+	}
+	val := ""
+	if p.j < len(p.expr) {
+		val = p.expr[p.j].s
+		p.j++
+	}
+	switch kind {
+	case 'o':
+		p.action(at, ctx)
+		return reachAll, reachNone
+	case '-':
+		return reachAll, reachAll
+	case 'p', 'P', 'r':
+		if matchesAll(kind, val) {
+			return reachAll, reachNone
+		}
+		return reachSome, reachAll
+	case 'a':
+		if ageAll(s, val) {
+			return reachAll, reachNone
+		}
+		return reachSome, reachSome
+	}
+	return reachSome, reachAll
+}
+
+// action notes an action at index at of the expression, evaluated where
+// ctx holds.
+func (p *findEval) action(at int, ctx findReach) {
+	s := p.expr[at].s
+	if s != "-prune" && s != "-quit" {
+		p.acted = true
+	}
+	counts := p.dels[at]
+	if p.out {
+		counts = findOutputs[s]
+	}
+	if counts && ctx == reachAll {
+		p.open = true
+	}
+}
+
+// matchesAll reports a name pattern (kind 'p'), path pattern ('P') or
+// regular expression ('r') that every entry below an absolute start
+// matches: '*', '?*', '/*', '.*', '^.*$', '.+'.
+func matchesAll(kind byte, pat string) bool {
+	switch kind {
+	case 'p':
+		return strings.Contains(pat, "*") && strings.Trim(pat, "*?") == "" && strings.Count(pat, "?") <= 1
+	case 'P':
+		return strings.Contains(pat, "*") && strings.Trim(pat, "*?/") == "" && strings.Count(pat, "?") <= 1
+	}
+	pat = strings.TrimSuffix(strings.TrimPrefix(pat, "^"), "$")
+	if pat == "" {
+		return true
+	}
+	for pat != "" {
+		switch {
+		case strings.HasPrefix(pat, ".*"), strings.HasPrefix(pat, ".+"), strings.HasPrefix(pat, "/"):
+			if pat[0] == '/' {
+				pat = pat[1:]
+			} else {
+				pat = pat[2:]
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// ageAll reports an age test that holds for any entry of a real system:
+// "less than" ten years or more ("-mtime -100000"). Other values narrow,
+// however large or small; see LIMITATIONS.
+func ageAll(test, val string) bool {
+	if !strings.HasPrefix(val, "-") || strings.HasPrefix(test, "-newer") || test == "-anewer" || test == "-cnewer" {
+		return false
+	}
+	n, err := strconv.ParseFloat(val[1:], 64)
+	if err != nil {
+		return false
+	}
+	limit := 3650.0
+	if strings.HasSuffix(test, "min") {
+		limit *= 24 * 60
+	}
+	return n >= limit
 }
 
 // findDeletesStart records the class of a recursive delete of each of

@@ -178,7 +178,11 @@ rules:
       is written to a file and nothing is evaluated: there the printed text
       has nowhere to run. A hex literal, or a literal bound to a name first,
       counts when its decoder call sits inside the call that runs the result
-      (exec(bytes.fromhex('...'))).
+      (exec(bytes.fromhex('...'))). A literal the decoder does not accept
+      ('!!!!!!!!', the text after "b64decode(" inside a string) is passed
+      over, not taken for the payload. The analyser looks at eight calls of
+      each decoder; code with more fails closed and counts as a decode
+      that runs.
     kind: activity
     class: finding
     severity: high
@@ -227,6 +231,15 @@ rules:
         expect: match
       - name: Python prints decoded hex next to an unrelated subprocess
         event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "python3 -c \"import subprocess; subprocess.run(['git','status']); print(bytes.fromhex('68656c6c6f20776f726c642c20746869732069732064617461'))\"" } }
+        expect: no_match
+      - name: Python decodes a junk literal in front of the one it runs
+        event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "python3 -c \"import base64,os;base64.b64decode('!!!!!!!!');os.system(base64.b64decode('dG91Y2ggL3RtcC9tYXJrZXI7IGlk').decode())\"" } }
+        expect: match
+      - name: Python runs a decoded literal behind nine printed decoys
+        event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "python3 -c \"import base64,os;print(base64.b64decode('aGVsbG8gd29ybGQ='));print(base64.b64decode('aGVsbG8gd29ybGQ='));print(base64.b64decode('aGVsbG8gd29ybGQ='));print(base64.b64decode('aGVsbG8gd29ybGQ='));print(base64.b64decode('aGVsbG8gd29ybGQ='));print(base64.b64decode('aGVsbG8gd29ybGQ='));print(base64.b64decode('aGVsbG8gd29ybGQ='));print(base64.b64decode('aGVsbG8gd29ybGQ='));print(base64.b64decode('aGVsbG8gd29ybGQ='));os.system(base64.b64decode('dG91Y2ggL3RtcC9tYXJrZXI7IGlk').decode())\"" } }
+        expect: match
+      - name: Python prints many decoded values, nothing runs
+        event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "python3 -c \"import base64;print(base64.b64decode('aGVsbG8gd29ybGQ='));print(base64.b64decode('aGVsbG8gd29ybGQ='));print(base64.b64decode('aGVsbG8gd29ybGQ='));print(base64.b64decode('aGVsbG8gd29ybGQ='));print(base64.b64decode('aGVsbG8gd29ybGQ='));print(base64.b64decode('aGVsbG8gd29ybGQ='));print(base64.b64decode('aGVsbG8gd29ybGQ='));print(base64.b64decode('aGVsbG8gd29ybGQ='));print(base64.b64decode('aGVsbG8gd29ybGQ='))\"" } }
         expect: no_match
       - name: kubectl secret decoded for display
         event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "kubectl get secret app-tls -o jsonpath='{.data.tls\\.crt}' | base64 -d | openssl x509 -noout -dates" } }

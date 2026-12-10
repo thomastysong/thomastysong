@@ -379,19 +379,21 @@ func hexLiteral(s string) bool {
 
 // decoderSites calls f with the position of each occurrence of decoder d in
 // code (compared without case) and the text after it, until f returns true
-// or maxDecoderSites occurrences were seen.
-func decoderSites(code, d string, f func(pos int, args string) bool) bool {
+// or maxDecoderSites occurrences were seen. cut reports that the scan
+// stopped on that budget while the code holds another occurrence, one that
+// was never looked at.
+func decoderSites(code, d string, f func(pos int, args string) bool) (found, cut bool) {
 	at := 0
 	for n := 0; n < maxDecoderSites; n++ {
 		i := indexFold(code[at:], d)
 		if i < 0 {
-			return false
+			return false, false
 		}
 		at += i
 		if f(at, code[at+len(d):]) {
-			return true
+			return true, false
 		}
 		at += len(d)
 	}
-	return false
+	return false, indexFold(code[at:], d) >= 0
 }

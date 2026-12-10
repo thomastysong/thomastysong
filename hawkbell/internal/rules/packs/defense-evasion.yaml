@@ -84,6 +84,13 @@ rules:
       through the new name changes them without naming them; a link to the
       binary or the logs does not. A write through a link made earlier on
       the same command line is also recorded under the path it reaches.
+      An operand that starts with a variable the command line never sets
+      is also recorded where it lands with the variable unset or empty
+      ("${NOPE:-}/etc/hawkbell/disabled" and "$UNSET/etc/hawkbell/disabled"
+      are /etc/hawkbell/disabled), except for HOME, PWD, OLDPWD, the XDG
+      directories and package staging roots ($DESTDIR, $pkgdir,
+      $RPM_BUILD_ROOT and the like), and a read-write redirection ("1<>
+      file", "exec 3<>file") is a write.
       The path list is
       explicit and anchored because the analyser's sensor_tamper fact
       matches any path that merely contains a directory from its own list

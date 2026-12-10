@@ -765,6 +765,21 @@ func (a *app) doctorOTLP(r *doctorReport, cfg *config.Config, snap daemon.Snapsh
 			details = append(details, "records with event names the receiver does not know (a new agent release?) are not converted")
 		}
 	}
+	if len(o.Flooded) > 0 {
+		// Only OTLP records are dropped these ways: a local process posted
+		// records faster or larger than the daemon processes them, and the
+		// telemetry of that window is lost, counted.
+		var total uint64
+		var named []string
+		for _, k := range daemon.FloodCounters() {
+			if v := o.Flooded[k]; v > 0 {
+				total += v
+				named = append(named, fmt.Sprintf("%s %d", k, v))
+			}
+		}
+		warns = append(warns, fmt.Sprintf("%d record(s) dropped unprocessed while the receiver was flooded (%s)", total, strings.Join(named, ", ")))
+		details = append(details, "a local process posted OTLP records faster or larger than the daemon processes them; hook spools, session logs and the process monitor are not dropped this way")
+	}
 	if snap.OS == "linux" {
 		if o.PeerUnknown > 0 {
 			warns = append(warns, fmt.Sprintf("%d of %d OTel export request(s) came from a sender whose account could not be established; %s", o.PeerUnknown, o.Requests, unauth))

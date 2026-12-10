@@ -61,7 +61,12 @@ type Pipeline struct {
 	disAt  atomic.Int64 // unix nanos of the cached kill-switch reading
 	disVal atomic.Bool
 
-	ingested, queueDropped, disabledDropped, closedDropped atomic.Uint64
+	ingested, queueDropped, disabledDropped, closedDropped, bytesDropped atomic.Uint64
+
+	// ubytes and wbytes are what the records of the collectors that cannot
+	// wait and of those that wait hold from being queued until processed
+	// (maxQueueBytes); added under qmu, released by the worker.
+	ubytes, wbytes atomic.Int64
 
 	// processing side, guarded by pmu
 	pmu   sync.Mutex
@@ -71,6 +76,9 @@ type Pipeline struct {
 	// instead (overrun).
 	tickBy     time.Time
 	tickBudget time.Duration
+	// flushEvery is how long a round processes records before it writes
+	// what they produced (roundFlushEvery).
+	flushEvery time.Duration
 	set        *rules.Set
 	eng        *rules.Engine
 	rulesVer   string
@@ -235,6 +243,7 @@ func New(o Options) (*Pipeline, error) {
 		p.qcap = DefaultQueueSize
 	}
 	p.tickBudget = otelQueueWait
+	p.flushEvery = roundFlushEvery
 	p.writer = randomWriter(o.Mode)
 	p.salt = make([]byte, 32)
 	_, _ = rand.Read(p.salt)
@@ -354,7 +363,9 @@ func (p *Pipeline) SetRules(s *rules.Set, bundleVersion string) error {
 // Ingest hands events to the pipeline. It is safe for concurrent use. In
 // daemon mode it only appends to a bounded queue and returns; when the queue
 // is full the events are dropped and counted (ingest.queue_dropped), never
-// silently. While the kill switch is on, input is dropped and counted
+// silently, and so are records of the OTLP receiver while the queue holds
+// its byte budget of such input (ingest.bytes_dropped, maxQueueBytes).
+// While the kill switch is on, input is dropped and counted
 // (ingest.disabled_dropped).
 func (p *Pipeline) Ingest(evs ...*event.Event) {
 	n := uint64(len(evs))
@@ -389,6 +400,7 @@ func (p *Pipeline) Ingest(evs ...*event.Event) {
 	// counterpart and the session clocks count from when the record
 	// reached the pipeline, not from when the worker got to it.
 	at := p.o.Now()
+	sizes := recordSizes(evs)
 	p.qmu.Lock()
 	if p.qclosed {
 		// Close has drained the queue for the last time: this call passed
@@ -399,18 +411,28 @@ func (p *Pipeline) Ingest(evs ...*event.Event) {
 	}
 	in := time.Now()
 	room := p.qcap - len(p.queue)
-	if room < len(evs) {
-		if room < 0 {
-			room = 0
+	var heavy uint64
+	for i, ev := range evs {
+		if room <= 0 {
+			p.queueDropped.Add(uint64(len(evs) - i))
+			break
 		}
-		p.queueDropped.Add(uint64(len(evs) - room))
-		evs = evs[:room]
-	}
-	for _, ev := range evs {
+		if ev != nil && ev.Source == event.SourceOTel && p.ubytes.Load() >= maxQueueBytes {
+			// Any local account can post these, each as large as the
+			// receiver's body cap: past the budget they would hold the
+			// daemon's memory, however few places the queue has left.
+			heavy++
+			continue
+		}
+		p.ubytes.Add(int64(sizes[i]))
 		p.qseq++
-		p.queue = append(p.queue, queued{ev: ev, at: at, in: in, seq: p.qseq})
+		p.queue = append(p.queue, queued{ev: ev, at: at, in: in, seq: p.qseq, size: sizes[i]})
+		room--
 	}
 	p.qmu.Unlock()
+	if heavy > 0 {
+		p.bytesDropped.Add(heavy)
+	}
 	select {
 	case p.wake <- struct{}{}:
 	default:
@@ -476,6 +498,9 @@ func (p *Pipeline) worker() {
 func (p *Pipeline) dropQueued() {
 	p.qmu.Lock()
 	n := len(p.queue)
+	for i := range p.queue {
+		p.unqueue(&p.queue[i])
+	}
 	p.queue = nil
 	p.qwait = 0
 	p.taken = p.qseq
@@ -488,7 +513,8 @@ func (p *Pipeline) dropQueued() {
 // arrives meanwhile: a source that hands records over faster than they are
 // processed would otherwise keep the round from ever ending, and nothing
 // would be written, no Tick would run and the memory the round buffers
-// would grow for as long as the flood lasts.
+// would grow for as long as the flood lasts. A batch that takes longer
+// than flushEvery has its output written as it goes (flushRound).
 func (p *Pipeline) drainLocked() {
 	p.qmu.Lock()
 	batch := p.queue
@@ -496,13 +522,52 @@ func (p *Pipeline) drainLocked() {
 	p.qwait = 0
 	p.taken = p.qseq
 	p.qmu.Unlock()
-	for _, q := range batch {
+	last := time.Now()
+	for i := range batch {
+		q := &batch[i]
 		if q.stale() || (!q.wait && p.overrun(q.ev)) {
 			p.ctr.staleDropped++
-			continue
+		} else {
+			p.processSafe(q.ev, q.at)
 		}
-		p.processSafe(q.ev, q.at)
+		// Its bytes leave the budget once it is processed, and the batch
+		// lets it go: what it still holds is counted where it is kept
+		// (held, pending, context ring).
+		p.unqueue(q)
+		*q = queued{}
+		if i+1 < len(batch) && time.Since(last) >= p.flushEvery {
+			p.flushRound()
+			last = time.Now()
+		}
 	}
+}
+
+// flushRound writes what the round has produced so far, and the state
+// records that go with it, as the end of a round does. What the collectors
+// learn through Processed still moves only when the round ends.
+func (p *Pipeline) flushRound() {
+	p.flushWrites()
+	p.applyState()
+	p.saveExcluded(p.o.Now(), false)
+}
+
+// unqueue releases what q held from its lane's byte budget.
+func (p *Pipeline) unqueue(q *queued) {
+	if q.wait {
+		p.wbytes.Add(-int64(q.size))
+	} else {
+		p.ubytes.Add(-int64(q.size))
+	}
+}
+
+// recordSizes is queuedSize of every record of evs, computed before the
+// queue's lock is taken.
+func recordSizes(evs []*event.Event) []int {
+	sizes := make([]int, len(evs))
+	for i, ev := range evs {
+		sizes[i] = queuedSize(ev)
+	}
+	return sizes
 }
 
 // otelQueueWait is how long a record of the OTLP receiver may wait in the
@@ -514,12 +579,20 @@ func (p *Pipeline) drainLocked() {
 // sources are always processed: the daemon itself bounds how many it makes.
 const otelQueueWait = 5 * time.Second
 
+// roundFlushEvery is how long a round processes records before it writes
+// the output of those it has processed so far, as at the end of a round.
+// Under a flood of costly OTLP records a round runs until they go stale
+// (otelQueueWait), and a finding would otherwise wait for every record
+// queued after it in the same round.
+const roundFlushEvery = time.Second
+
 // queued is one record waiting for the daemon worker.
 type queued struct {
 	ev   *event.Event
 	at   time.Time // arrival, on the pipeline's clock (Options.Now)
 	in   time.Time // arrival, on the real clock (otelQueueWait)
 	seq  uint64    // hand-off number, increasing in queue order (Processed)
+	size int       // queuedSize, counted in its lane until processed (maxQueueBytes)
 	wait bool      // from a collector that waits (IngestWait, IngestNow)
 }
 

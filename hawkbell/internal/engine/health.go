@@ -93,11 +93,11 @@ func (p *Pipeline) observeSurface(ev *event.Event, now time.Time) {
 // and the state mapping (state.Counter*) read them.
 func (p *Pipeline) totals() map[string]uint64 {
 	c := p.ctr
-	qd, dd, cd := p.queueDropped.Load(), p.disabledDropped.Load(), p.closedDropped.Load()
+	qd, dd, cd, bd := p.queueDropped.Load(), p.disabledDropped.Load(), p.closedDropped.Load(), p.bytesDropped.Load()
 	m := map[string]uint64{
 		state.CounterEventsIn:   p.ingested.Load(),
 		state.CounterEventsOut:  c.eventsOut,
-		state.CounterDropped:    qd + dd + cd + c.staleDropped + c.overrunDropped + c.writeDropped + c.lineDrops,
+		state.CounterDropped:    qd + dd + cd + bd + c.staleDropped + c.overrunDropped + c.writeDropped + c.lineDrops,
 		state.CounterDetections: c.detections,
 		state.CounterErrors:     c.errors,
 
@@ -106,6 +106,7 @@ func (p *Pipeline) totals() map[string]uint64 {
 		"ingest.disabled_dropped":            dd,
 		"ingest.closed_dropped":              cd,
 		"ingest.stale_dropped":               c.staleDropped,
+		"ingest.bytes_dropped":               bd,
 		"ingest.excluded":                    c.excluded,
 		"ingest.malformed":                   c.malformed,
 		"correlate.held":                     c.held,

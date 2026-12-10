@@ -24,7 +24,20 @@ type OTLPStatus struct {
 	Requests     uint64 `json:"requests,omitempty"`
 	PeerUnknown  uint64 `json:"peer_unknown,omitempty"`
 	PeerMismatch uint64 `json:"peer_mismatch,omitempty"`
+	// Flooded counts the receiver's records the pipeline dropped
+	// unprocessed because they came in faster or larger than it processes
+	// them, by counter: ingest.bytes_dropped, ingest.stale_dropped and
+	// correlate.overrun_dropped (only OTLP records are dropped these
+	// ways). Only non-zero counters are listed.
+	Flooded map[string]uint64 `json:"flooded,omitempty"`
 }
+
+// floodCounters are the heartbeat counters of OTLP records dropped
+// because the receiver was flooded, in the order doctor names them.
+var floodCounters = []string{"ingest.bytes_dropped", "ingest.stale_dropped", "correlate.overrun_dropped"}
+
+// FloodCounters returns the names Flooded can hold, in a fixed order.
+func FloodCounters() []string { return append([]string(nil), floodCounters...) }
 
 const (
 	// maxHookReasons bounds the hook error reasons taken from a
@@ -93,5 +106,13 @@ func otlpStatusOf(hb *event.Event) *OTLPStatus {
 		return nil
 	}
 	o.Requests, o.PeerUnknown, o.PeerMismatch = c["otlp.requests"], c["otlp.peer_unknown"], c["correlate.otel_peer_mismatch"]
+	for _, k := range floodCounters {
+		if v := c[k]; v > 0 {
+			if o.Flooded == nil {
+				o.Flooded = map[string]uint64{}
+			}
+			o.Flooded[k] = v
+		}
+	}
 	return o
 }

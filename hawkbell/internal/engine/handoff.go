@@ -49,7 +49,9 @@ const (
 // many it handed over: all of them, unless ctx ended or the pipeline was
 // closed first. It fills at most half of the queue, except for the places
 // kept for it (waitReserveShare), which records of the collectors that
-// cannot wait do not hold against it. Outside daemon mode
+// cannot wait do not hold against it, and waits for byte room as well:
+// what the collectors that wait have queued and not yet seen processed
+// stays within maxQueueBytes and one record. Outside daemon mode
 // there is no queue and it is Ingest. While the kill switch is on the
 // records are taken and dropped, counted like any other input.
 func (p *Pipeline) IngestWait(ctx context.Context, evs ...*event.Event) int {
@@ -64,6 +66,7 @@ func (p *Pipeline) IngestWait(ctx context.Context, evs ...*event.Event) int {
 		return len(evs)
 	}
 	limit := max(p.qcap/waitShare, 1)
+	sizes := recordSizes(evs)
 	done := 0
 	for done < len(evs) {
 		if ctx.Err() != nil || p.closed.Load() {
@@ -75,7 +78,7 @@ func (p *Pipeline) IngestWait(ctx context.Context, evs ...*event.Event) int {
 			p.disabledDropped.Add(n)
 			return len(evs)
 		}
-		n, open := p.enqueue(evs[done:], limit, true)
+		n, open := p.enqueue(evs[done:], sizes[done:], limit, true)
 		if !open {
 			break
 		}
@@ -96,7 +99,8 @@ func (p *Pipeline) IngestWait(ctx context.Context, evs ...*event.Event) int {
 
 // IngestNow hands over as many of evs as fit into the queue at this moment
 // and returns how many that was, without waiting and without the bound
-// IngestWait keeps to. It is for the end of a collector's life: what it has
+// of half the queue IngestWait keeps to (the byte budget of the
+// collectors that wait applies). It is for the end of a collector's life: what it has
 // read and cannot wait to hand over any more either goes in whole, to be
 // processed when the pipeline closes, or stays where the collector's
 // checkpoint will find it again. Nothing is counted as dropped.
@@ -113,27 +117,36 @@ func (p *Pipeline) IngestNow(evs ...*event.Event) int {
 		p.disabledDropped.Add(uint64(len(evs)))
 		return len(evs)
 	}
-	n, _ := p.enqueue(evs, p.qcap, false)
+	n, _ := p.enqueue(evs, recordSizes(evs), p.qcap, false)
 	return n
 }
 
-// enqueue appends as many of evs as the queue holds below limit, in one
-// step, and wakes the worker. With reserve it also uses the places kept
-// for the collectors that wait (waitReserveShare). open is false once
-// Close has taken the queue for the last time.
-func (p *Pipeline) enqueue(evs []*event.Event, limit int, reserve bool) (n int, open bool) {
+// enqueue appends as many of evs as the queue holds below limit and the
+// byte budget of the collectors that wait allows, in one step, and wakes
+// the worker; sizes are the records' queuedSize. With reserve it also uses
+// the places kept for the collectors that wait (waitReserveShare). open is
+// false once Close has taken the queue for the last time.
+func (p *Pipeline) enqueue(evs []*event.Event, sizes []int, limit int, reserve bool) (n int, open bool) {
 	at, in := p.o.Now(), time.Now()
 	p.qmu.Lock()
 	if p.qclosed {
 		p.qmu.Unlock()
 		return 0, false
 	}
-	n = min(limit-len(p.queue), len(evs))
+	// fit: how many of evs the byte budget takes, the next one going in
+	// while what is queued and not yet processed is below it. The worker
+	// only ever releases bytes, so the room can only have grown by the
+	// time they are appended.
+	fit := 0
+	for used := p.wbytes.Load(); fit < len(evs) && used < maxQueueBytes; fit++ {
+		used += int64(sizes[fit])
+	}
+	n = min(limit-len(p.queue), fit)
 	if n < 0 {
 		n = 0
 	}
 	if reserve {
-		if extra := min(max(p.qcap/waitReserveShare, 1)-p.qwait-n, len(evs)-n); extra > 0 {
+		if extra := min(max(p.qcap/waitReserveShare, 1)-p.qwait-n, fit-n); extra > 0 {
 			// The queue never holds more than qcap: what does not fit
 			// takes the places of the newest records that cannot wait.
 			// There are always enough of them, because the records of
@@ -144,9 +157,10 @@ func (p *Pipeline) enqueue(evs []*event.Event, limit int, reserve bool) (n int, 
 			n += extra
 		}
 	}
-	for _, ev := range evs[:n] {
+	for i, ev := range evs[:n] {
+		p.wbytes.Add(int64(sizes[i]))
 		p.qseq++
-		p.queue = append(p.queue, queued{ev: ev, at: at, in: in, seq: p.qseq, wait: true})
+		p.queue = append(p.queue, queued{ev: ev, at: at, in: in, seq: p.qseq, size: sizes[i], wait: true})
 	}
 	p.qwait += n
 	p.qmu.Unlock()
@@ -175,6 +189,7 @@ func (p *Pipeline) dropNewestUnwaited(k int) int {
 			q[keep] = q[i]
 			continue
 		}
+		p.unqueue(&q[i])
 		removed++
 	}
 	n := copy(q[i+1:], q[keep:])

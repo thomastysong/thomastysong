@@ -54,12 +54,32 @@ const (
 	ringOverhead = 512
 
 	// maxHeldBytes bounds what the records waiting for their hook twin
-	// hold together (correlate.go). A record waits whole, content
-	// included, for up to HoldFor, and a spool line can say it comes from
-	// the session log; a few thousand such lines of 1 MiB would otherwise
-	// be held at once. Past the budget the oldest record waits no longer,
-	// as when maxHeld records wait (correlate.held_overflow).
-	maxHeldBytes = 64 << 20
+	// hold together (correlate.go), and again what the telemetry records
+	// waiting for an account hold (attribution.go). A record waits whole,
+	// content included, for up to HoldFor, and a spool line can say it
+	// comes from the session log; a few thousand such lines of 1 MiB would
+	// otherwise be held at once. Past the budget the oldest record waits
+	// no longer, as when maxHeld records wait (correlate.held_overflow).
+	// The daemon's units cap its memory at 256 MiB (MemoryHigh) and 512 MiB
+	// (MemoryMax), and the garbage collector lets the heap grow to about
+	// twice what is live: 32 MiB each keeps what these waits hold well
+	// below that, with the queue (maxQueueBytes) and the context rings.
+	maxHeldBytes = 32 << 20
+	// maxQueueBytes bounds what the records in the daemon's queue hold
+	// from the moment they are queued until they have been processed,
+	// counted apart for the collectors that wait (IngestWait, IngestNow:
+	// hook spools, session logs) and for those that cannot. The queue's
+	// count bound (QueueSize) does not bound memory: any local account can
+	// post OTLP records of up to the receiver's body cap, and 16,384 of
+	// them hold gigabytes. While what the collectors that cannot wait have
+	// queued is at the budget, records of the OTLP receiver are dropped
+	// (ingest.bytes_dropped); the daemon's own collectors (process
+	// monitor, scans) bound their records at the source and are not. The
+	// collectors that wait wait for byte room as they wait for places,
+	// with a budget of their own, so a flood of one kind cannot keep the
+	// other out. A record goes in while its lane is below the budget, so
+	// a lane holds at most the budget and one record.
+	maxQueueBytes = 16 << 20
 	// heldWalk bounds the values of a tool input heldSize counts; an input
 	// with more counts as a whole spool line.
 	heldWalk  = 4096
@@ -91,6 +111,22 @@ func heldSize(ev *event.Event) int {
 	}
 	if walk <= 0 {
 		n += heldLarge
+	}
+	return n
+}
+
+// queuedSize estimates what a record holds while it waits in the daemon's
+// queue: what heldSize counts and a process record's command line.
+func queuedSize(ev *event.Event) int {
+	if ev == nil {
+		return 0 // dropped by the worker as malformed
+	}
+	n := heldSize(ev)
+	if pr := ev.Process; pr != nil {
+		n += len(pr.Exe) + len(pr.Name)
+		for _, a := range pr.Args {
+			n += len(a) + 16
+		}
 	}
 	return n
 }

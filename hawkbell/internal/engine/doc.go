@@ -228,7 +228,9 @@
 // queue first, so everything ingested before a Tick is processed by it.
 // The worker takes one batch (what is queued) per round and writes the
 // round's output before it takes the next, so input that arrives faster
-// than it is processed does not hold back output, Tick or the heartbeat.
+// than it is processed does not hold back output, Tick or the heartbeat;
+// a round that runs longer than a second writes what it has produced so
+// far each second (roundFlushEvery), and Processed moves at its end.
 // A sixteenth of the queue is kept for IngestWait: when the queue is full
 // its records take the places of the newest records of the collectors
 // that cannot wait, which are dropped (ingest.queue_dropped). Records of
@@ -237,6 +239,12 @@
 // otelQueueWait (5 s), and so are those Tick reaches, in the queue or at
 // the end of a wait for an account or a hook twin, after it has spent 5 s
 // on such records (ingest.stale_dropped, correlate.overrun_dropped).
+// The queue is bounded in bytes too (maxQueueBytes, 16 MiB, counted from
+// a record's arrival until it is processed, by queuedSize): past it the
+// OTLP receiver's records are dropped (ingest.bytes_dropped), and the
+// collectors that wait wait for byte room, with a budget of their own.
+// The daemon's own collectors (process monitor, scans) bound their
+// records at the source and are held to the count only.
 // In scan, detect and hook modes Ingest processes synchronously. Ingest,
 // Tick, Coverage, Stats, SetRules and Close are safe for concurrent use.
 // The kill switch (platform.Disabled, or Options.Disabled) makes Ingest
@@ -304,7 +312,7 @@
 //     copies without content in which a field longer than the policy's
 //     MaxField (16 KiB at most) is left out; past 32 MiB for all sessions
 //     a copy is a skeleton (context.ring_skeletons). The records waiting
-//     for a hook twin hold at most 64 MiB together, content included, and
+//     for a hook twin hold at most 32 MiB together, content included, and
 //     so do the telemetry records waiting for an account; past it the
 //     oldest waits no longer and is processed at once
 //     (correlate.held_overflow), as past maxHeld records.

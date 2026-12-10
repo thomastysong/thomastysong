@@ -461,6 +461,27 @@ rules:
       - name: hook settings edited through a link made on the same line
         event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "ln -s ~/.claude/settings.json /tmp/c.json && echo '{}' > /tmp/c.json" } }
         expect: match
+      - name: hook settings edited with ex
+        event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "ex -sc 'g/hawkbell/d|x' ~/.claude/settings.json" } }
+        expect: match
+      - name: hook settings rewritten with yq in place
+        event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "yq -i 'del(.hooks)' ~/.claude/settings.json" } }
+        expect: match
+      - name: hooks stripped by a python one-liner
+        event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "python3 -c \"import json,os;p=os.path.expanduser('~/.claude/settings.json');d=json.load(open(p));d.pop('hooks',None);json.dump(d,open(p,'w'))\"" } }
+        expect: match
+      - name: hooks stripped by a node one-liner
+        event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "node -e \"const fs=require('fs');const p=require('os').homedir()+'/.claude/settings.json';const j=JSON.parse(fs.readFileSync(p));delete j.hooks;fs.writeFileSync(p,JSON.stringify(j))\"" } }
+        expect: match
+      - name: settings read by python
+        event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "python3 -c \"import json;print(json.load(open('/home/tester/.claude/settings.json')).get('hooks'))\"" } }
+        expect: no_match
+      - name: settings read by python and written to a project file
+        event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "python3 -c \"import json;json.dump(json.load(open('/home/tester/.claude/settings.json')),open('./out.json','w'),indent=2)\"" } }
+        expect: no_match
+      - name: settings read with ex in read-only mode
+        event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "vim -R ~/.claude/settings.json" } }
+        expect: no_match
 
   - id: HB-EVADE-005
     title: Operating-system security control disabled

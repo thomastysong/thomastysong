@@ -60,6 +60,16 @@ func (b *fieldBuilder) mark() { b.boundary = true }
 // results are field-split, which is how "c='curl -s x'; $c" becomes a command
 // with arguments.
 func (b *fieldBuilder) expand(s string, quoted bool, t taint) {
+	if n := len(s) - ampFree; n > 0 {
+		if b.a.expWork -= n; b.a.expWork < 0 {
+			// Past the budget a long known value is treated like an
+			// unknown one; short values still expand.
+			b.a.expWork = 0
+			b.a.f.Truncated = true
+			b.dynamic("$", t)
+			return
+		}
+	}
 	b.boundary = false
 	if quoted || b.nosplit {
 		b.cur.exp = true

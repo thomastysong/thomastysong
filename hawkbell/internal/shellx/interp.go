@@ -336,6 +336,11 @@ func (a *analyzer) scriptInterp(c *simple, d *interpDef, in flow) (flow, bool) {
 	}
 	i := 0
 	script := -1
+	// perl and ruby: -i edits the file operands in place, -n and -p loop
+	// over their lines. Without them the words after the code are the
+	// program's own arguments.
+	fileOps := d.lang == "perl" || d.lang == "ruby"
+	inPlace, loops := false, false
 loop:
 	for i < len(args) {
 		s := args[i].s
@@ -386,6 +391,16 @@ loop:
 			consumed := false
 			for j := 1; j < len(s); j++ {
 				ch := s[j]
+				if fileOps && (ch == 'n' || ch == 'p') {
+					loops = true
+				}
+				if fileOps && ch == 'i' {
+					// The rest of the word is the backup suffix, whatever
+					// letters it holds ("-i.save" hands over no code).
+					inPlace = true
+					consumed = true
+					break
+				}
 				if d.cluster && (ch == 'e' || (ch == 'E' && d.lang == "perl")) {
 					if j+1 < len(s) {
 						codes = append(codes, arg{s: s[j+1:], dyn: args[i].dyn, t: args[i].t})
@@ -435,20 +450,47 @@ loop:
 		dd := *d
 		dd.lang = lang
 		a.runCode(c, &dd, sb.String(), t, dyn, in)
+		if inPlace || loops {
+			a.lineFiles(args[min(i, len(args)):], inPlace)
+		}
 		return noFlow(), false
 	}
 	if script >= 0 && script < len(args) {
 		a.scriptArg(c, args[script])
+		if inPlace || loops {
+			a.lineFiles(args[script+1:], inPlace)
+		}
 		return noFlow(), false
 	}
 	a.stdinCode(c, d, in)
 	return noFlow(), false
 }
 
+// lineFiles records the file operands of perl or ruby run with -n, -p or
+// -i: written when edited in place, read otherwise.
+func (a *analyzer) lineFiles(files []arg, inPlace bool) {
+	for _, f := range files {
+		if f.proc || f.s == "-" || f.s == "--" {
+			continue
+		}
+		if inPlace {
+			a.write(f.s)
+		} else {
+			a.read(f.s)
+		}
+	}
+}
+
 func (a *analyzer) awkInterp(c *simple, d *interpDef) {
 	o := parseOpts(c.rest(), &optSpec{short: "Fvfi", long: longSet{"--field-separator", "--assign", "--file", "--include"}, posStop: true})
 	for _, f := range o.all("-f", "--file") {
 		a.read(f.s)
+	}
+	// gawk -i inplace (the inplace extension) rewrites the file operands;
+	// any other -i includes a library.
+	inPlace := false
+	for _, v := range o.all("-i", "--include") {
+		inPlace = inPlace || v.s == "inplace" || v.s == "inplace.awk"
 	}
 	pos := o.pos
 	if !o.has("-f", "--file") && len(pos) > 0 {
@@ -460,10 +502,86 @@ func (a *analyzer) awkInterp(c *simple, d *interpDef) {
 			a.inline(d.lang, prog)
 			a.foreign(d.lang, prog, OriginInlinePrefix+c.name, c.depth+1)
 		}
+		a.awkRedirects(prog)
 	}
 	for _, p := range pos {
 		if !strings.Contains(p.s, "=") {
-			a.read(p.s)
+			if inPlace {
+				a.write(p.s)
+			} else {
+				a.read(p.s)
+			}
+		}
+	}
+}
+
+// awkRedirects records the files an awk program's print and printf
+// statements send their output to: print > "file" and print >> "file". A
+// ">" anywhere else in awk is a comparison ($1 > "abc", if (n > "m")), and
+// so is one inside parentheses within a print statement. Only literal file
+// names are recorded.
+func (a *analyzer) awkRedirects(prog string) {
+	if len(prog) > maxInlineBytes {
+		prog = prog[:maxInlineBytes]
+	}
+	n := 0
+	stmt := true // at the start of a statement
+	inPrint := false
+	depth := 0
+	for i := 0; i < len(prog) && n < maxEmbedded; i++ {
+		ch := prog[i]
+		switch {
+		case ch == '"':
+			_, l, ok := readStringLit(prog[i:])
+			if !ok {
+				return
+			}
+			i += l - 1
+			stmt = false
+		case ch == '{' || ch == '}' || ch == ';' || ch == '\n':
+			stmt, inPrint, depth = true, false, 0
+		case ch == ' ' || ch == '\t':
+		case ch == '(':
+			depth++
+			stmt = false
+		case ch == ')':
+			if depth > 0 {
+				depth--
+			}
+			stmt = false
+		case stmt && (ch >= 'a' && ch <= 'z'):
+			j := i
+			for j < len(prog) && isIdentByte(prog[j]) {
+				j++
+			}
+			w := prog[i:j]
+			inPrint = w == "print" || w == "printf"
+			stmt = false
+			i = j - 1
+		case ch == '>' && inPrint && depth == 0:
+			j := i + 1
+			app := j < len(prog) && prog[j] == '>'
+			if app {
+				j++
+			}
+			for j < len(prog) && (prog[j] == ' ' || prog[j] == '\t') {
+				j++
+			}
+			if j < len(prog) && prog[j] == '"' {
+				if lit, l, ok := readStringLit(prog[j:]); ok {
+					if lit != "" && !strings.ContainsAny(lit, "\n\t") {
+						if app {
+							a.appendTo(lit)
+						} else {
+							a.write(lit)
+						}
+						n++
+					}
+					i = j + l - 1
+				}
+			}
+		default:
+			stmt = false
 		}
 	}
 }

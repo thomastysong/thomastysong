@@ -2,6 +2,7 @@ package features
 
 import (
 	"reflect"
+	"slices"
 	"strings"
 
 	"github.com/thomastysong/thomastysong/hawkbell/internal/classify"
@@ -71,6 +72,14 @@ func (c *computer) analyzeBounded(cmd string) *shellx.Facts {
 	}
 	if out != nil && out.Truncated && len(cmd) > tailRescan {
 		out = mergeFacts(out, c.analyze(cutTail(cmd, tailRescan)))
+	}
+	if out != nil && len(parts) > 1 {
+		// The middle of the command line was not analysed: the record
+		// must not read as a clean negative.
+		out.Truncated = true
+		if !slices.Contains(out.Opaque, "partial_analysis") {
+			out.Opaque = append(out.Opaque, "partial_analysis")
+		}
 	}
 	return out
 }
@@ -314,7 +323,7 @@ func (c *computer) installs(list []shellx.PkgInstall, partial bool) {
 			}
 		}
 		for _, fl := range in.Flags {
-			if v := flagSource(fl); v != "" {
+			for _, v := range flagSources(fl) {
 				sources.add(v)
 			}
 		}
@@ -364,24 +373,27 @@ func isPackageURL(p string) bool {
 	return false
 }
 
-// flagSource extracts the source a registry-style flag names. shellx keeps
+// flagSources extracts the sources a registry-style flag names. shellx keeps
 // such flags as "--name=value" and environment redirections as
 // "env:NAME=value".
-func flagSource(fl string) string {
+func flagSources(fl string) []string {
 	name, val, ok := strings.Cut(fl, "=")
 	if !ok || val == "" {
-		return ""
+		return nil
 	}
 	if strings.HasPrefix(name, "env:") {
-		return val
+		// A variable names sources only by URL, and may name several
+		// (GOPROXY=https://a,https://b): each must be an approved index.
+		// GOPROXY=direct, GOFLAGS and GOPRIVATE name none.
+		return shellx.ListURLs(val)
 	}
 	switch name {
 	case "--index-url", "-i", "--extra-index-url", "--registry", "--find-links", "-f", "--source", "-s",
 		"--index", "--default-index", "--git", "--repository", "--channel", "-c", "--from", "--tap",
 		"--repofrompath", "--trusted-host":
-		return val
+		return []string{val}
 	}
-	return ""
+	return nil
 }
 
 func (c *computer) pathCtx() classify.PathCtx {

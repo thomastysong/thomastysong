@@ -110,7 +110,8 @@ type Facts struct {
 	Obfuscation []string
 	// Opaque names constructs whose effect a static parse cannot see:
 	// eval, inline_code (code in another language), heredoc_interpreter,
-	// dynamic_command, decoded_exec, process_substitution_exec, deep_nesting.
+	// dynamic_command, decoded_exec, process_substitution_exec, deep_nesting,
+	// and partial_analysis when Truncated is set.
 	// Rules score the opacity itself instead of pretending to see inside.
 	Opaque []string
 	// ExecutesPaths are scripts or binaries run by path (./x.sh, sh x.sh,
@@ -154,7 +155,7 @@ func buildVocabulary() {
 		},
 		"Opaque": {
 			"eval", "inline_code", "heredoc_interpreter", "dynamic_command", "decoded_exec",
-			"process_substitution_exec", "deep_nesting",
+			"process_substitution_exec", "deep_nesting", "partial_analysis",
 		},
 		"Destructive": {
 			"rm_recursive_root", "rm_recursive_home", "rm_recursive_wildcard", "disk_wipe", "mkfs",
@@ -166,6 +167,7 @@ func buildVocabulary() {
 		"Persistence": {
 			"cron", "launchd", "systemd", "shell_profile", "registry_run", "scheduled_task",
 			"ssh_authorized_keys", "ssh_remote_authorized_keys", "git_hook", "login_item", "at_job",
+			"system_hook",
 		},
 		"DefenseEvasion": {
 			"stop_security_tool", "disable_gatekeeper", "disable_sip", "defender_tamper",
@@ -179,6 +181,7 @@ func buildVocabulary() {
 		"Exfil": {
 			"http_upload_file", "http_post_data", "scp_out", "rsync_out", "dns_tunnel", "netcat_out",
 			"git_push_new_remote", "paste_post", "webhook_post", "email_send", "cloud_bucket_upload",
+			"websocket_send",
 		},
 		"NetTools": {
 			"nc", "ncat", "socat", "ssh_reverse_tunnel", "ngrok", "cloudflared", "tailscale_funnel",

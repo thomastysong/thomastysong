@@ -29,6 +29,26 @@ const (
 	maxDroppedFile = 64        // files tracked as written by a download or decoder
 	maxVars        = 512       // tracked variable assignments
 	maxEmptied     = 64        // files emptied by a redirection that are followed to the end of the line
+	// Canonicalising an operand costs time in proportion to the directory
+	// it is joined with, and expanding "$X" costs as much as X holds;
+	// neither is an AST node, so maxWork does not see them: "cd <8 KB
+	// path>; rm f f f ..." made 11,000 two-byte operands cost 8 KB each.
+	// Only the part above ampFree is charged, per Analyze call (its
+	// sub-analyses share the budgets), and deterministically, so the
+	// result does not depend on machine load: a directory or value of
+	// ordinary length is never charged and so never forgotten, whatever
+	// padding surrounds it. Past a budget a long directory is forgotten
+	// like one a cd could not resolve, and a long value is treated like an
+	// unknown one; both set Truncated.
+	ampFree    = 256       // bytes of a directory or value that are free of charge
+	maxCwdWork = 256 << 10 // charged bytes of working directory joined to operands
+	maxExpWork = 1 << 20   // charged bytes of known values expanded
+	// workPerByte is the work held back for every byte of the command
+	// line that comes after the statement being analysed, on top of
+	// maxWork (see analyzer.floor): what one statement spends, through
+	// padding or through code it re-analyses, cannot leave a later
+	// statement unanalysed.
+	workPerByte = 4
 )
 
 // taint describes where a piece of text came from. It rides on arguments,
@@ -137,6 +157,9 @@ type simple struct {
 	dialect   Dialect
 	bg        bool
 	tail      bool // more arguments are appended at run time (xargs, find -exec {} +)
+	// cleanEnv: the command starts with only env, not the variables
+	// exported earlier on the line (env -i).
+	cleanEnv bool
 
 	name string // normalised command name
 	idx  int    // index in Facts.Commands, -1 when not recorded
@@ -168,11 +191,20 @@ type analyzer struct {
 	// "> >(cmd)".
 	outProc bool
 	// stored: the text is a file that runs later (Options.Stored).
-	stored  bool
-	work    int
+	stored bool
+	work   int
+	// floor is the work held back for the statements of the command line
+	// after the one being walked: tick fails below it. It is set as the
+	// top-level text is walked and only falls.
+	floor   int
+	cwdWork int // charged directory bytes left (maxCwdWork)
+	expWork int // charged expansion bytes left (maxExpWork)
 	subs    int
 	nest    int
 	decoded map[string]struct{}
+	// seen holds the recorded commands once there are maxCommands of
+	// them (addCommand).
+	seen map[uint64]struct{}
 
 	gitRemotes []string // remote names added or re-pointed on this command line
 	unpacked   bool     // downloaded content was unpacked or cloned into the working tree
@@ -220,19 +252,23 @@ const maxNetFDs = 16
 type linkAlias struct{ name, to string }
 
 func newAnalyzer(f *Facts) *analyzer {
-	return &analyzer{f: f, work: maxWork}
+	return &analyzer{f: f, work: maxWork, cwdWork: maxCwdWork, expWork: maxExpWork}
 }
 
 // tick spends one unit of the work budget. It returns false once the budget
-// is gone, which callers treat as "stop descending".
+// is gone, or down to the part held back for later statements, which
+// callers treat as "stop descending".
 func (a *analyzer) tick() bool {
-	a.work--
-	if a.work < 0 {
+	if a.work <= a.floor {
 		a.f.Truncated = true
 		return false
 	}
+	a.work--
 	return true
 }
+
+// spent reports that tick fails: loops over statements and stages stop.
+func (a *analyzer) spent() bool { return a.work <= a.floor }
 
 // recovered, when set, is called with the value of every panic guard
 // recovers. Tests set it: a panic that guard turns into a truncated result
@@ -330,6 +366,15 @@ func (a *analyzer) canonOpts() pathcanon.Options {
 	o.Posix = a.posixHost && a.dial == Posix
 	if !a.cwdLost {
 		o.CWD = a.cwd
+		// Every caller joins one operand with the directory: charge it.
+		if n := len(o.CWD) - ampFree; n > 0 {
+			if a.cwdWork -= n; a.cwdWork < 0 {
+				a.cwdWork = 0
+				a.cwd, a.cwdLost = "", true
+				a.f.Truncated = true
+				o.CWD = ""
+			}
+		}
 	}
 	return o
 }

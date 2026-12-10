@@ -42,6 +42,10 @@ func AnalyzeWith(cmdline string, hint Dialect, o Options) *Facts {
 	}
 	f.Dialect = d
 	a := newAnalyzer(f)
+	// The work held back for later statements (walker.reserve) comes on
+	// top of maxWork, so a command line of ordinary statements is never
+	// cut by it and the total stays in proportion to the input.
+	a.work += workPerByte * len(src)
 	a.stored = o.Stored
 	switch strings.ToLower(o.OS) {
 	case "", "windows", "win", "win32":
@@ -117,6 +121,11 @@ func (a *analyzer) finish() {
 				addOpaque("process_substitution_exec")
 			}
 		}
+	}
+	// An analysis cut short by a size or work cap has not seen all of the
+	// command line; say so, so the record is never a clean negative.
+	if f.Truncated {
+		addOpaque("partial_analysis")
 	}
 }
 

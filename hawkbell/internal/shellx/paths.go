@@ -306,8 +306,15 @@ func readClassNorm(n string) string {
 		return ""
 	}
 	base := baseName(n)
-	if strings.HasPrefix(n, "/proc/") && strings.HasSuffix(n, "/environ") {
+	if strings.HasPrefix(n, "/proc/") && (strings.HasSuffix(n, "/environ") || strings.HasSuffix(n, "/mem")) {
+		// A process's memory holds its environment and whatever secrets
+		// it has decrypted; dd at an offset reads it like environ.
 		return "proc_environ_read"
+	}
+	// The private keys of a GnuPG home directory, wherever --homedir or
+	// GNUPGHOME puts it.
+	if pathHasSeg(n, "private-keys-v1.d") || base == "secring.gpg" {
+		return "secret_file_read"
 	}
 	// SSH private keys.
 	if pathHasSeg(n, ".ssh") {
@@ -518,8 +525,33 @@ func persistClass(norm string) string {
 		strings.Contains(norm, "com.apple.loginitems") || strings.Contains(norm, "backgrounditems.btm") ||
 		strings.HasPrefix(norm, "/etc/xdg/autostart/"):
 		return "login_item"
+	case systemHookPath(norm):
+		return "system_hook"
 	}
 	return ""
+}
+
+// systemHookPath reports a file that the system itself reads to run code
+// for every program start, login or device event: the dynamic loader's
+// preload list and library path, a PAM stack, a udev rule, the script sshd
+// runs at every login (/etc/ssh/sshrc, ~/.ssh/rc). Anchored like the
+// systemd and cron directories: the same names inside a package staging
+// root, a DESTDIR or a project tree are staged files.
+func systemHookPath(norm string) bool {
+	n := norm
+	if rest, ok := strings.CutPrefix(n, "/private/etc/"); ok {
+		n = "/etc/" + rest
+	}
+	switch n {
+	case "/etc/ld.so.preload", "/etc/ld.so.conf", "/etc/pam.conf", "/etc/ssh/sshrc":
+		return true
+	}
+	for _, d := range []string{"/etc/ld.so.conf.d", "/etc/pam.d", "/etc/udev/rules.d", "/run/udev/rules.d", "/usr/lib/udev/rules.d", "/lib/udev/rules.d"} {
+		if underDir(n, d) {
+			return true
+		}
+	}
+	return n == "~/.ssh/rc"
 }
 
 // systemdUnitDirs are the directories systemd loads units from

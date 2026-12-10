@@ -173,17 +173,106 @@ func (a *analyzer) collect(c *simple, manager string, o *opts, exec, global bool
 			p.Global = true
 		}
 	}
-	for i := range c.env {
-		for _, n := range registryEnv {
+	// The environment redirects an index as well as a flag does: set on
+	// the command (NAME=value pip, env NAME=value pip) or earlier on the
+	// line (export NAME=value; pip). A name the command sets or unsets
+	// itself hides the earlier value.
+	for _, n := range registryEnv {
+		val, set := "", false
+		for i := range c.env {
 			if c.env[i].name == n {
-				p.Flags = append(p.Flags, "env:"+n+"="+redactUserinfo(c.env[i].val.s))
-				if strings.Contains(c.env[i].val.s, "://") {
-					a.url(c.env[i].val.s)
-				}
+				val, set = c.env[i].val.s, true
 			}
+		}
+		if !set && !c.cleanEnv {
+			if v, ok := a.getVar(n); ok && v.s != "" {
+				val, set = v.s, true
+			}
+		}
+		if !set {
+			continue
+		}
+		val = redactList(val)
+		p.Flags = append(p.Flags, "env:"+n+"="+val)
+		for _, u := range ListURLs(val) {
+			a.url(u)
 		}
 	}
 	return p
+}
+
+// maxListItems bounds the URLs read from one list-valued variable.
+const maxListItems = 32
+
+// listStarts returns where each URL in a list value begins: at its scheme,
+// after the comma, pipe or space before it, or after "name=" (UV_INDEX).
+// GOPROXY joins proxies with commas and pipes and PIP_EXTRA_INDEX_URL with
+// spaces, and a comma is also legal inside a password, so a list is split
+// before a scheme only.
+func listStarts(v string) []int {
+	var out []int
+	for i := 0; i < len(v); {
+		j := strings.Index(v[i:], "://")
+		if j < 0 {
+			break
+		}
+		j += i
+		st := j
+		for st > i && (isAlnum(v[st-1]) || v[st-1] == '+' || v[st-1] == '-' || v[st-1] == '.') {
+			st--
+		}
+		if st < j {
+			out = append(out, st)
+		}
+		i = j + 3
+	}
+	return out
+}
+
+// ListURLs returns the URLs of a list-valued variable such as GOPROXY or
+// PIP_EXTRA_INDEX_URL, each cut at the first comma, pipe or space after
+// its scheme. Pass it a value redactList has already cleaned: a password
+// may hold a comma.
+func ListURLs(v string) []string {
+	starts := listStarts(v)
+	var out []string
+	for k, st := range starts {
+		if len(out) >= maxListItems {
+			break
+		}
+		end := len(v)
+		if k+1 < len(starts) {
+			end = starts[k+1]
+		}
+		u := v[st:end]
+		i := strings.Index(u, "://") + 3
+		if j := strings.IndexAny(u[i:], ",| \t\n"); j >= 0 {
+			u = u[:i+j]
+		}
+		if len(u) > i {
+			out = append(out, u)
+		}
+	}
+	return out
+}
+
+// redactList is redactUserinfo applied to each URL of a list value, so a
+// password in the second proxy of a list is removed as well.
+func redactList(v string) string {
+	starts := listStarts(v)
+	if len(starts) <= 1 {
+		return redactUserinfo(v)
+	}
+	var b strings.Builder
+	b.WriteString(v[:starts[0]])
+	for k, st := range starts {
+		end := len(v)
+		if k+1 < len(starts) {
+			end = starts[k+1]
+		}
+		b.WriteString(redactUserinfo(v[st:end]))
+	}
+	return b.String()
 }
 
 func wrapPkg(a *analyzer, c *simple, in flow) (flow, int) {

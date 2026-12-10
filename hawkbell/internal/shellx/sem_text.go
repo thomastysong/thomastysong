@@ -463,6 +463,21 @@ func hReaders(a *analyzer, c *simple, in flow, out *flow) {
 	case "jq", "yq", "tomlq":
 		// First positional is the filter unless -f gives a file.
 		skipFirst = !c.has("-f", "--from-file")
+		if c.name == "yq" && len(pos) > 0 {
+			switch pos[0].s {
+			case "eval", "e", "eval-all", "ea":
+				pos = pos[1:] // the yq v4 subcommand
+			}
+		}
+		if c.name != "jq" && yqInPlace(c) {
+			// yq -i and tomlq -i rewrite the files they read.
+			for i, p := range pos {
+				if (i > 0 || !skipFirst) && !p.proc && p.s != "-" {
+					a.write(p.s)
+				}
+			}
+			return
+		}
 	case "zip", "7z", "7za":
 		// zip ARCHIVE files...: the archive is written, the rest read.
 		for len(pos) > 0 && c.name != "zip" && len(pos[0].s) == 1 {
@@ -491,6 +506,33 @@ func hReaders(a *analyzer, c *simple, in flow, out *flow) {
 		}
 		a.read(p.s)
 	}
+}
+
+// yqInPlace reports -i, --inplace or --in-place, also inside a short
+// cluster (-yi, -Pi). A letter that takes a value (-o, -p, -I, -s) ends
+// the cluster.
+func yqInPlace(c *simple) bool {
+	for _, a := range c.rest() {
+		s := a.s
+		if s == "--" {
+			break
+		}
+		if s == "--inplace" || s == "--in-place" {
+			return true
+		}
+		if len(s) < 2 || s[0] != '-' || s[1] == '-' {
+			continue
+		}
+		for j := 1; j < len(s); j++ {
+			if s[j] == 'i' {
+				return true
+			}
+			if strings.IndexByte("opIs", s[j]) >= 0 {
+				break
+			}
+		}
+	}
+	return false
 }
 
 var grepSpec = &optSpec{

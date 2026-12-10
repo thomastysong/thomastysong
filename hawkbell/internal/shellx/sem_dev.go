@@ -303,6 +303,32 @@ func hGit(a *analyzer, c *simple, in flow, out *flow) {
 				a.sub(v, Posix, OriginWrapper, c.depth+1, noFlow())
 			}
 		}
+	case "show", "cat-file":
+		a.gitBlobRead(sub, rest)
+	case "apply":
+		// --directory puts the patched files below another root; the
+		// names come from the patch. --check, --stat, --numstat and
+		// --summary only report, unless --apply is also given.
+		report, apply := false, false
+		var dirs []string
+		for i := 0; i < len(rest); i++ {
+			switch s := rest[i].s; {
+			case s == "--check" || s == "--stat" || s == "--numstat" || s == "--summary":
+				report = true
+			case s == "--apply":
+				apply = true
+			case strings.HasPrefix(s, "--directory="):
+				dirs = append(dirs, s[len("--directory="):])
+			case s == "--directory" && i+1 < len(rest):
+				i++
+				dirs = append(dirs, rest[i].s)
+			}
+		}
+		if !report || apply {
+			for _, d := range dirs {
+				a.write(d)
+			}
+		}
 	}
 }
 

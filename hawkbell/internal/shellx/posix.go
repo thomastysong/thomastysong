@@ -20,6 +20,10 @@ type walker struct {
 	origin string
 	depth  int
 	braced bool // the last word resolved by fields() was brace-expanded
+	// base and hold bound what reserve holds back for the statements of
+	// src after the one being walked: base is the floor src was given,
+	// hold the most held back on top of it (-1: no limit).
+	base, hold int
 }
 
 func (w *walker) child(origin string) (*walker, bool) {
@@ -27,7 +31,35 @@ func (w *walker) child(origin string) (*walker, bool) {
 		w.a.f.Truncated = true
 		return nil, false
 	}
-	return &walker{a: w.a, src: w.src, origin: origin, depth: w.depth + 1}, true
+	return &walker{a: w.a, src: w.src, origin: origin, depth: w.depth + 1, base: w.base, hold: w.hold}, true
+}
+
+// reserve sets the analyzer's floor before a statement of src is walked:
+// workPerByte for every byte after it stays for the statements that
+// follow. However much one statement costs, by padding or by code it
+// re-analyses (eval of a variable, a decoded payload), each later
+// statement keeps work in proportion to its own length, so what comes
+// after padding is analysed. On the command line itself that work was
+// added to the budget for the purpose (AnalyzeWith). Text a sub-analysis
+// walks (sh -c '...', eval) shares out what its statement was given: at
+// most half of it is held back, so the first statement there keeps at
+// least half.
+func (w *walker) reserve(s *syntax.Stmt) {
+	if s == nil {
+		return
+	}
+	end := int(s.End().Offset())
+	for _, r := range s.Redirs {
+		// A here-document body follows the line it belongs to.
+		if r != nil && r.Hdoc != nil {
+			end = max(end, int(r.Hdoc.End().Offset()))
+		}
+	}
+	held := workPerByte * max(len(w.src)-end, 0)
+	if w.hold >= 0 {
+		held = min(held, w.hold)
+	}
+	w.a.floor = w.base + held
 }
 
 // posix analyses src as POSIX/bash code.
@@ -51,7 +83,12 @@ func (a *analyzer) posix(src string, origin string, depth int, in flow) flow {
 	prev := a.dial
 	a.dial = Posix
 	defer func() { a.dial = prev }()
-	w := &walker{a: a, src: src, origin: origin, depth: depth}
+	w := &walker{a: a, src: src, origin: origin, depth: depth, base: a.floor, hold: -1}
+	if depth > 0 || origin != OriginTop {
+		w.hold = (a.work - a.floor) / 2
+		// What src holds back is given back when it is done.
+		defer func(f int) { a.floor = f }(a.floor)
+	}
 	return w.stmts(file.Stmts, in, false)
 }
 
@@ -103,6 +140,7 @@ func parserHostile(s string) bool {
 func (w *walker) stmts(list []*syntax.Stmt, in flow, capture bool) flow {
 	out := noFlow()
 	for i, s := range list {
+		w.reserve(s)
 		fl := w.stmt(s, in)
 		if i == 0 {
 			out.rep = fl.rep
@@ -113,9 +151,6 @@ func (w *walker) stmts(list []*syntax.Stmt, in flow, capture bool) flow {
 		out.t |= fl.t
 		if fl.static != nil && fl.t&tPayload != 0 {
 			w.a.sinkDecoded(*fl.static, w.depth)
-		}
-		if w.a.work < 0 {
-			break
 		}
 	}
 	return out
@@ -219,7 +254,10 @@ func (w *walker) pipeline(s *syntax.Stmt, in flow) flow {
 		}
 		stages = append(stages, b.Y)
 		cur = b.X
-		if len(stages) > maxCommands {
+		// The stages are collected from the last one; a cut here would
+		// drop the first. Each stage costs at least one unit of work,
+		// so there is no point in collecting more than that.
+		if len(stages) > maxWork {
 			a.f.Truncated = true
 			break
 		}
@@ -231,6 +269,7 @@ func (w *walker) pipeline(s *syntax.Stmt, in flow) flow {
 		before := len(a.f.Commands)
 		// Each stage runs in a subshell: a cd there does not last.
 		saved := a.saveCwd()
+		w.reserve(stages[i])
 		out := w.stmtKeep(stages[i], fl)
 		a.restoreCwd(saved)
 		rep := out.rep
@@ -245,9 +284,6 @@ func (w *walker) pipeline(s *syntax.Stmt, in flow) flow {
 		}
 		out.piped = true
 		fl = out
-		if a.work < 0 {
-			break
-		}
 	}
 	if len(reps) >= 2 && len(a.f.Pipelines) < maxList {
 		a.f.Pipelines = append(a.f.Pipelines, reps)
@@ -288,13 +324,15 @@ func (w *walker) andOr(s *syntax.Stmt, in flow) flow {
 		}
 		chain = append(chain, b.Y)
 		cur = b.X
-		if len(chain) > maxCommands {
+		// As in pipeline: a cut here would drop the first commands.
+		if len(chain) > maxWork {
 			a.f.Truncated = true
 			break
 		}
 	}
 	out := noFlow()
 	for i := len(chain) - 1; i >= 0; i-- {
+		w.reserve(chain[i])
 		fl := w.stmtKeep(chain[i], in)
 		if i == len(chain)-1 {
 			out.rep = fl.rep
@@ -302,9 +340,6 @@ func (w *walker) andOr(s *syntax.Stmt, in flow) flow {
 		out.t |= fl.t
 		if fl.static != nil && fl.t&tPayload != 0 {
 			a.sinkDecoded(*fl.static, w.depth)
-		}
-		if a.work < 0 {
-			break
 		}
 	}
 	return out

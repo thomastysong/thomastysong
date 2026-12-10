@@ -43,7 +43,7 @@ func findURLs(s string) []string {
 			}
 		}
 		end := j + 3
-		for end < len(s) && !urlStop(s[end]) {
+		for end < len(s) && !urlStop(s[end]) && !(s[end] == ',' && schemeAt(s[end+1:])) {
 			end++
 		}
 		if known && end > j+3 {
@@ -59,6 +59,17 @@ func findURLs(s string) []string {
 		}
 	}
 	return out
+}
+
+// schemeAt reports whether s starts with a scheme findURLs extracts: a
+// comma before one separates two URLs (GOPROXY=https://a,https://b).
+func schemeAt(s string) bool {
+	for _, k := range urlSchemes {
+		if len(s) >= len(k) && strings.EqualFold(s[:len(k)], k) {
+			return true
+		}
+	}
+	return false
 }
 
 func urlStop(c byte) bool {

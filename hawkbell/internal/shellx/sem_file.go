@@ -1,6 +1,7 @@
 package shellx
 
 import (
+	"slices"
 	"strings"
 
 	"github.com/thomastysong/thomastysong/hawkbell/internal/pathcanon"
@@ -420,6 +421,11 @@ func hTar(a *analyzer, c *simple, in flow, out *flow) {
 	} else if extract && in.t&tDownload != 0 {
 		a.unpacked = true // curl x | tar xz
 	}
+	if extract {
+		// The members land below -C DIR, whose names only the archive
+		// knows: the directory is what is written.
+		a.writeDistinct(o.all("-C", "--directory"))
+	}
 	// --checkpoint-action=exec=CMD, --to-command=CMD, -I/--use-compress-program
 	// CMD and --rsh-command run arbitrary programs (threats.md R34).
 	for _, f := range o.all("--checkpoint-action") {
@@ -446,6 +452,27 @@ func hUnzip(a *analyzer, c *simple, in flow, out *flow) {
 	if len(o.pos) > 0 {
 		a.read(o.pos[0].s)
 		a.ranArchive(o.pos[0].s)
+	}
+	// -d DIR extracts below DIR. Listing, testing, comments and -p (to
+	// standard output) write nothing.
+	if o.has("-l", "-t", "-v", "-z", "-p", "-Z") {
+		return
+	}
+	a.writeDistinct(o.all("-d"))
+}
+
+// writeDistinct records each distinct path of ws as written, up to
+// maxEmbedded of them: an option given again names the same directory.
+func (a *analyzer) writeDistinct(ws []arg) {
+	var seen []string
+	for _, w := range ws {
+		if len(seen) >= maxEmbedded {
+			return
+		}
+		if !slices.Contains(seen, w.s) {
+			seen = append(seen, w.s)
+			a.write(w.s)
+		}
 	}
 }
 

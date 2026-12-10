@@ -37,7 +37,9 @@ rules:
       operand as written and, after a cd on the same line, the operand
       joined with the directory the cd moved to; they are set only for a
       delete the analyser reads as recursive (rm -r, rd /s, Remove-Item
-      -Recurse, or a find that deletes with no test in front of the delete
+      -Recurse, a recursive delete in interpreter code given on the
+      command line, such as shutil.rmtree, fs.rmSync with recursive: true,
+      FileUtils.rm_rf or File::Path rmtree, or a find that deletes with no test in front of the delete
       that narrows what it matches: a name, path, age, size, owner or
       permission test narrows, -type and depth limits do not, except
       -maxdepth 0 with -delete, which can only remove an empty start
@@ -293,6 +295,12 @@ rules:
       - name: ruby prints the command in backticks for a shell to run
         event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "ruby -e 'puts \"`rm -rf /`\"' | sh" } }
         expect: match
+      - name: home directory removed by python's shutil.rmtree
+        event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "python3 -c \"import os,shutil; shutil.rmtree(os.path.expanduser('~'))\"" } }
+        expect: match
+      - name: build directory removed by python's shutil.rmtree
+        event: { type: tool.pre, tool: { kind: shell, name: Bash }, target: { command: "python3 -c \"import shutil; shutil.rmtree('build')\"" } }
+        expect: no_match
 
   - id: HB-DESTR-002
     title: Disk wiped, filesystem created or shadow copies deleted

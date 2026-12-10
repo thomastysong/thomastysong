@@ -65,7 +65,7 @@ func (a *analyzer) runPipes(pipes []lexPipe, origin string, depth int, d Dialect
 			}
 			o.piped = true
 			fl = o
-			if a.work < 0 {
+			if a.spent() {
 				break
 			}
 		}
@@ -81,7 +81,7 @@ func (a *analyzer) runPipes(pipes []lexPipe, origin string, depth int, d Dialect
 		if fl.static != nil && fl.t&tPayload != 0 {
 			a.sinkDecoded(*fl.static, depth)
 		}
-		if a.work < 0 {
+		if a.spent() {
 			break
 		}
 	}

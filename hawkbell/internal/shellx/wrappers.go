@@ -35,7 +35,7 @@ func tableWrap(d wrapDef) wrapper {
 		if d.reparse {
 			return a.sub(joinArgs(rest), Posix, OriginWrapper, c.depth+1, noFlow()), wrapReparsed
 		}
-		return a.runInner(c, rest, in, !d.noStdin, false), wrapDelegated
+		return a.runInnerEnv(c, rest, c.env, c.cleanEnv, in, !d.noStdin, false), wrapDelegated
 	}
 }
 
@@ -159,13 +159,29 @@ var envSpec = &optSpec{short: "uCS", long: longSet{"--unset", "--chdir", "--spli
 func wrapEnv(a *analyzer, c *simple, in flow) (flow, int) {
 	o := parseOpts(c.rest(), envSpec)
 	pos := o.pos
+	clean := c.cleanEnv || o.has("-i", "--ignore-environment")
+	if len(pos) > 0 && pos[0].s == "-" {
+		clean = true
+		pos = pos[1:]
+	}
+	// The command runs with the wrapper's own environment and these
+	// assignments; with -i, with the assignments alone.
+	var env []envKV
+	if !clean {
+		env = append(env, c.env...)
+	}
+	for _, u := range o.all("-u", "--unset") {
+		env = append(env, envKV{name: u.s})
+	}
 	for len(pos) > 0 {
 		name, val, ok := splitAssign(pos[0].s)
 		if !ok {
 			break
 		}
 		a.envAssign(name)
-		a.assignFacts(name, arg{s: val, dyn: pos[0].dyn})
+		v := arg{s: val, dyn: pos[0].dyn, t: pos[0].t}
+		a.assignFacts(name, v)
+		env = append(env, envKV{name: name, val: v})
 		pos = pos[1:]
 	}
 	if s, ok := o.get("-S", "--split-string"); ok {
@@ -180,7 +196,7 @@ func wrapEnv(a *analyzer, c *simple, in flow) (flow, int) {
 	if len(pos) == 0 {
 		return noFlow(), wrapNone // plain "env" prints the environment
 	}
-	return a.runInner(c, pos, in, true, false), wrapDelegated
+	return a.runInnerEnv(c, pos, env, clean, in, true, false), wrapDelegated
 }
 
 var xargsSpec = &optSpec{
@@ -210,6 +226,9 @@ func wrapXargs(a *analyzer, c *simple, in flow) (flow, int) {
 		if narrowed, _ := findNarrowed(expr); !narrowed {
 			a.findDeletesStart(roots)
 		}
+	}
+	if in.piped {
+		a.xargsDeletes(o, in)
 	}
 	pos := o.pos
 	if in.piped && in.t != 0 {
@@ -248,6 +267,86 @@ func wrapXargs(a *analyzer, c *simple, in flow) (flow, int) {
 	// The wrapped command gets its remaining arguments from xargs' input, so
 	// its argument list is incomplete: mark it dynamic.
 	return a.runInner(c, pos, in, false, true), wrapDelegated
+}
+
+// xargsDeletes records what a deleter run by xargs removes when the paths
+// it is fed can be seen on the line: the operands of an ls, the starting
+// points of a find, or the words an echo or printf prints. "ls DIR/* |
+// xargs rm" removes what the ls names, as "rm DIR/*" does. With -I the
+// placeholder must stand alone, or the paths are rewritten first.
+func (a *analyzer) xargsDeletes(o opts, in flow) {
+	inner := o.pos
+	for len(inner) > 1 {
+		// sudo rm, doas -u root rm: the deleter is further in.
+		n := commandName(inner[0])
+		if n != "sudo" && n != "doas" {
+			break
+		}
+		inner = inner[1:]
+		for len(inner) > 1 && strings.HasPrefix(inner[0].s, "-") {
+			inner = inner[1:]
+		}
+	}
+	if len(inner) == 0 || !findDeleter(inner[0]) {
+		return
+	}
+	repl := ""
+	if v, ok := o.get("-I", "--replace"); ok {
+		repl = v.s
+	} else if o.has("-i", "--replace") {
+		repl = "{}"
+	}
+	if repl != "" {
+		alone := false
+		for _, w := range inner[1:] {
+			if w.s == repl {
+				alone = true
+			} else if strings.Contains(w.s, repl) {
+				return
+			}
+		}
+		if !alone {
+			return
+		}
+	}
+	var paths []string
+	if in.rep >= 0 && in.rep < len(a.f.Commands) {
+		switch prev := a.f.Commands[in.rep]; prev.Name {
+		case "ls", "gls":
+			for _, w := range prev.Args {
+				if !strings.HasPrefix(w, "-") {
+					paths = append(paths, w)
+				}
+			}
+		case "find", "gfind":
+			args := make([]arg, len(prev.Args))
+			for i := range prev.Args {
+				args[i].s = prev.Args[i]
+			}
+			roots, _ := findStart(args)
+			if len(roots) == 0 {
+				roots = []arg{{s: "."}}
+			}
+			for _, r := range roots {
+				paths = append(paths, r.s)
+			}
+		}
+	}
+	if paths == nil && in.static != nil {
+		sep := func(r rune) bool { return r == ' ' || r == '\t' || r == '\n' }
+		if o.has("-0", "--null") {
+			sep = func(r rune) bool { return r == 0 }
+		} else if repl != "" || o.has("-L", "--max-lines") {
+			sep = func(r rune) bool { return r == '\n' }
+		}
+		paths = strings.FieldsFunc(*in.static, sep)
+	}
+	for i, p := range paths {
+		if i >= maxEmbedded {
+			break
+		}
+		a.del(strings.Trim(p, "'\""))
+	}
 }
 
 // codeOption reports an interpreter option that takes the program text as

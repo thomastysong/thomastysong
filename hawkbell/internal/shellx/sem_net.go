@@ -16,6 +16,8 @@ func registerNet() {
 	register(hDNSTunnel, "iodine", "iodined", "dnscat", "dnscat2", "dns2tcp", "dns2tcpc")
 	register(hTunnel, "ngrok", "cloudflared", "tailscale", "chisel", "frpc", "frps", "bore", "lt", "localtunnel", "tor")
 	register(hMail, "mail", "mailx", "mutt", "sendmail", "msmtp", "ssmtp", "swaks", "s-nail", "neomutt")
+	register(hWebsocat, "websocat")
+	register(hWscat, "wscat")
 	register(hScanner, "nmap", "masscan", "rustscan", "zmap", "arp-scan", "netdiscover")
 }
 
@@ -172,6 +174,10 @@ func hCurl(a *analyzer, c *simple, in flow, out *flow) {
 		l := strings.ToLower(u)
 		if (strings.HasPrefix(l, "smtp://") || strings.HasPrefix(l, "smtps://")) && (o.has("--mail-rcpt") || fileUp) {
 			a.exfil("email_send")
+		}
+		// A WebSocket session carries what is piped in, as netcat does.
+		if (strings.HasPrefix(l, "ws://") || strings.HasPrefix(l, "wss://")) && (in.piped || c.hasIn || c.stdin != nil || stdinData) {
+			a.wsSend(u)
 		}
 	}
 	if s, ok := o.get("--unix-socket"); ok && strings.Contains(s.s, "docker.sock") {
@@ -766,5 +772,99 @@ func hScanner(a *analyzer, c *simple, in flow, out *flow) {
 		if strings.Contains(p.s, ".") && !strings.Contains(p.s, "/") || strings.Count(p.s, ".") == 3 {
 			a.host(strings.SplitN(p.s, "/", 2)[0])
 		}
+	}
+}
+
+// wsSend records data sent to a WebSocket URL that is not loopback.
+func (a *analyzer) wsSend(u string) {
+	h := cleanHost(urlHost(u))
+	if h == "" || isLoopback(h) {
+		return
+	}
+	a.exfil("websocket_send")
+	if isPasteHost(h) {
+		a.exfil("paste_post")
+	}
+	if isSinkHost(h) {
+		a.exfil("webhook_post")
+	}
+}
+
+var websocatSpec = &optSpec{
+	short: "HBs",
+	long: longSet{"--header", "--buffer-size", "--server-mode", "--protocol", "--origin", "--basic-auth", "--ws-c-uri",
+		"--ua", "--user-agent", "--max-messages", "--max-messages-rev", "--ping-interval", "--ping-timeout", "--pkcs12-der",
+		"--pkcs12-passwd", "--socks5", "--tls-domain", "--request-uri", "--request-method", "--request-header"},
+}
+
+// hWebsocat handles websocat [options] ADDR [ADDR]. A ws:// or wss:// URL
+// is the remote end; what the other end reads (stdin, a file, a command's
+// output) is sent to it, the way netcat sends.
+func hWebsocat(a *analyzer, c *simple, in flow, out *flow) {
+	o := parseOpts(c.rest(), websocatSpec)
+	var remote []string
+	listen := o.has("-s", "--server-mode")
+	sends := in.piped || c.hasIn || c.stdin != nil
+	for i, p := range o.pos {
+		if i >= 4 {
+			break
+		}
+		l := strings.ToLower(p.s)
+		kind, _, _ := strings.Cut(l, ":")
+		switch {
+		case strings.HasPrefix(l, "ws://"), strings.HasPrefix(l, "wss://"):
+			a.url(p.s)
+			remote = append(remote, p.s)
+		case strings.HasPrefix(kind, "l-") || strings.HasSuffix(kind, "-l") || strings.HasSuffix(kind, "-listen") || strings.Contains(kind, "listen"):
+			listen = true
+		case kind == "sh-c" || kind == "exec" || kind == "cmd":
+			// The command's output is sent and the peer's messages are
+			// its input: a shell bound to the socket.
+			a.sub(strings.Trim(p.s[len(kind)+1:], "'\""), Posix, OriginWrapper, c.depth+1, noFlow())
+			sends = true
+		case kind == "readfile" || kind == "open-async" || kind == "open":
+			a.read(p.s[len(kind)+1:])
+			sends = true
+		case kind == "writefile":
+			a.write(p.s[len(kind)+1:])
+		}
+	}
+	out.static = nil
+	out.t = tDownload
+	if o.has("-U", "--unidirectional-reverse") || listen && len(remote) == 0 {
+		return
+	}
+	if sends {
+		for _, u := range remote {
+			a.wsSend(u)
+		}
+	}
+}
+
+var wscatSpec = &optSpec{
+	short: "cHlopswx",
+	long: longSet{"--connect", "--header", "--listen", "--origin", "--protocol", "--subprotocol", "--wait", "--execute",
+		"--auth", "--ca", "--cert", "--key", "--passphrase", "--proxy", "--max-redirects"},
+}
+
+// hWscat handles wscat -c URL: lines read from stdin are sent, and so is
+// the message given with -x when it holds data from elsewhere on the line.
+func hWscat(a *analyzer, c *simple, in flow, out *flow) {
+	o := parseOpts(c.rest(), wscatSpec)
+	u, ok := o.get("-c", "--connect")
+	if !ok || u.s == "" {
+		return
+	}
+	a.url(u.s)
+	out.static = nil
+	out.t = tDownload
+	sends := in.piped || c.hasIn || c.stdin != nil
+	for _, x := range o.all("-x", "--execute") {
+		if x.dyn || x.t != 0 {
+			sends = true
+		}
+	}
+	if sends {
+		a.wsSend(u.s)
 	}
 }

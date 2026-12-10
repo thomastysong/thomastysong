@@ -47,6 +47,7 @@ func buildTables() {
 	registerInstall()   // install.go
 	registerInterp()    // interp.go
 	registerDev()       // sem_dev.go
+	registerEdit()      // sem_edit.go
 	registerFile()      // sem_file.go
 	registerCwd()       // sem_cwd.go
 	registerNet()       // sem_net.go

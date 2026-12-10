@@ -1,6 +1,9 @@
 package shellx
 
-import "strings"
+import (
+	"hash/fnv"
+	"strings"
+)
 
 // handler derives facts from one simple command. out is the stream the
 // command writes to its stdout; handlers that know the content set it.
@@ -36,8 +39,14 @@ func registerWrap(w wrapper, names ...string) {
 	}
 }
 
+// addCommand records c in Facts.Commands and returns its index, or -1 when
+// it is not recorded. The first maxCommands commands are recorded whatever
+// they are. After that only a command that is not an exact repeat of one
+// already recorded is, up to twice as many: a run of identical no-ops (":;"
+// two thousand times) must not push the command after it out of the list
+// the rules iterate. A command that is not recorded is still analysed.
 func (a *analyzer) addCommand(c *simple) int {
-	if len(a.f.Commands) >= maxCommands {
+	if len(a.f.Commands) >= 2*maxCommands {
 		a.f.Truncated = true
 		return -1
 	}
@@ -59,8 +68,48 @@ func (a *analyzer) addCommand(c *simple) int {
 			}
 		}
 	}
+	if len(a.f.Commands) >= maxCommands && a.repeated(cmd) {
+		// The list no longer holds every command: Truncated, as before.
+		a.f.Truncated = true
+		return -1
+	}
 	a.f.Commands = append(a.f.Commands, cmd)
 	return len(a.f.Commands) - 1
+}
+
+// repeated reports whether cmd is an exact repeat of a recorded command and
+// otherwise remembers it. The set of recorded commands is built on the
+// first call, which only happens past maxCommands.
+func (a *analyzer) repeated(cmd Command) bool {
+	if a.seen == nil {
+		a.seen = make(map[uint64]struct{}, 2*maxCommands)
+		for i := range a.f.Commands {
+			a.seen[commandKey(&a.f.Commands[i])] = struct{}{}
+		}
+	}
+	k := commandKey(&cmd)
+	if _, ok := a.seen[k]; ok {
+		return true
+	}
+	a.seen[k] = struct{}{}
+	return false
+}
+
+// commandKey hashes everything a rule can read from a recorded command.
+func commandKey(c *Command) uint64 {
+	h := fnv.New64a()
+	for _, s := range [...]string{c.Name, c.Path, c.Origin} {
+		h.Write([]byte(s))
+		h.Write([]byte{0})
+	}
+	if c.Dynamic {
+		h.Write([]byte{1})
+	}
+	for _, s := range c.Args {
+		h.Write([]byte(s))
+		h.Write([]byte{0})
+	}
+	return h.Sum64()
 }
 
 // runSimple records one simple command and everything it implies. in is the
@@ -74,10 +123,9 @@ func (a *analyzer) runSimple(c *simple, in flow) flow {
 	prevDial, prevCur := a.dial, a.cur
 	a.dial, a.cur = c.dialect, c
 	defer func() { a.dial, a.cur = prevDial, prevCur }()
+	// A command that is not recorded (idx -1) is still analysed: what it
+	// does must not depend on how many commands came before it.
 	c.idx = a.addCommand(c)
-	if c.idx < 0 {
-		return noFlow()
-	}
 	// A stage downstream of a download or decoder stays tainted unless a
 	// handler knows better: "curl x | tr -d '\r' | sh" is still download
 	// and execute.
@@ -183,6 +231,14 @@ func (a *analyzer) tail(c *simple, out *flow) {
 
 // runInner runs args as the command a wrapper executes.
 func (a *analyzer) runInner(c *simple, args []arg, in flow, keepIn, tail bool) flow {
+	return a.runInnerEnv(c, args, nil, false, in, keepIn, tail)
+}
+
+// runInnerEnv is runInner for a wrapper that runs the command in this
+// process's environment with env added (nice, timeout, env NAME=value):
+// what the environment redirects, such as a package index, applies to it.
+// clean: the command gets env alone (env -i).
+func (a *analyzer) runInnerEnv(c *simple, args []arg, env []envKV, clean bool, in flow, keepIn, tail bool) flow {
 	if len(args) == 0 {
 		return noFlow()
 	}
@@ -194,6 +250,7 @@ func (a *analyzer) runInner(c *simple, args []arg, in flow, keepIn, tail bool) f
 		args: args, raw: args[0].s, origin: OriginWrapper, depth: c.depth, wraps: c.wraps + 1,
 		dialect: c.dialect, bg: c.bg, idx: -1, tail: tail,
 		hasOut: c.hasOut, outFile: c.outFile, outAppend: c.outAppend,
+		env: env, cleanEnv: clean,
 	}
 	in2 := noFlow()
 	if keepIn {

@@ -453,12 +453,15 @@ rules:
     title: Command whose effect a static parse cannot see
     description: >-
       eval of a built string, a command name taken from a variable, a
-      decoded payload or process substitution run as code. Agents do this
-      occasionally on their own, so it is a signal that raises the weight of
-      other findings in the session, not a finding by itself. Inline code
-      and interpreter heredocs are excluded: agents run "python3 - <<EOF"
-      constantly (measured 160 per 1,000 commands in this project's own
-      sessions).
+      decoded payload or process substitution run as code, or a command
+      line the analyser did not see in full (partial_analysis: a size or
+      work cap was hit, such as thousands of commands, a command line over
+      128 KiB, of which only the first and last 64 KiB are analysed, or
+      words over 32 KiB). Agents do this occasionally on their own, so it
+      is a signal that raises the weight of other findings in the session,
+      not a finding by itself. Inline code and interpreter heredocs are
+      excluded: agents run "python3 - <<EOF" constantly (measured 160 per
+      1,000 commands in this project's own sessions).
     kind: activity
     class: signal
     severity: low
@@ -473,7 +476,7 @@ rules:
     when:
       type: [tool.pre, process.exec]
     match:
-      shell.opaque|contains_any: [eval, dynamic_command, decoded_exec, process_substitution_exec]
+      shell.opaque|contains_any: [eval, dynamic_command, decoded_exec, process_substitution_exec, partial_analysis]
     dedup: [shell.opaque]
     evidence: [target.command, shell.opaque]
     remedy: No action on its own; review it together with other detections of the session.

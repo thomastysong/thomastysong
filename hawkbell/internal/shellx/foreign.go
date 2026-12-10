@@ -169,6 +169,7 @@ func (a *analyzer) foreign(lang, code, origin string, depth int) {
 		}
 	}
 	a.readsInCode(lang, code)
+	a.writesInCode(lang, code)
 }
 
 var downloadMarkers map[string][]string

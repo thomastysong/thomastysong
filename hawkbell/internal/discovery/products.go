@@ -599,7 +599,7 @@ func (s *scanner) npmVersion(ev *evidence, dir, pkg string, uc *userCtx) string 
 		return ""
 	}
 	v := getString(d.doc, "version")
-	ev.setVersion(v, vrankManifest)
+	ev.setVersionAt(v, vrankManifest, dir)
 	return safeVersion(v)
 }
 
@@ -659,6 +659,11 @@ func (s *scanner) scanNpmRoot(root string, uc *userCtx) {
 		ev.addSite(joinLogical(root, n), "", s.npmVersion(ev, joinLogical(root, n), n, uc))
 		if s.sitesOnly {
 			s.npmRun(ev, i, root, joinLogical(root, n), uc)
+		} else if in, out := s.npmCommands(i, root, joinLogical(root, n), uc); !in && len(out) > 0 {
+			// The inventory keeps the package (it is on disk, and can be
+			// started directly) but marks it: its own command runs
+			// something else. That command is not followed here.
+			ev.orphanSite(joinLogical(root, n), out[0].name)
 		}
 	}
 }
@@ -741,7 +746,7 @@ func (s *scanner) npmRun(ev *evidence, i int, root, dir string, uc *userCtx) {
 	if len(out) == 0 {
 		return
 	}
-	ev.orphanSite(dir)
+	ev.orphanSite(dir, out[0].name)
 	saved := s.linkTree
 	// A link in an account's prefix outside the home is followed within
 	// that prefix only, as on the account's PATH.
@@ -1045,6 +1050,7 @@ func (s *scanner) buildProducts() {
 			if !e.qualifies() {
 				continue
 			}
+			e.notRunBy = s.notRunBy(sysE, ue)
 			s.addProduct(i, e, uc)
 			emitted = true
 		}
@@ -1066,9 +1072,56 @@ func (s *scanner) buildProducts() {
 			e.pids = append(e.pids, orphan...)
 		}
 		if !emitted && e.qualifies() || emitted && len(orphan) > 0 {
+			e.notRunBy = s.notRunBy(sysE)
 			s.addProduct(i, e, nil)
 		}
 	}
+}
+
+// detailLaunch is the asset detail that says, for an agent whose version
+// is that of a package no command runs (Asset.Launched false), what the
+// version is not.
+const detailLaunch = "launch"
+
+// notRunBy returns the name of the command of the npm package whose
+// version the merge of parts reports (the one mergeEvidence takes) when
+// that command leads to another installation and no command found leads
+// to the package, or to a place of the same release: the package is on
+// disk, but it is not what the agent's command runs. It returns ""
+// otherwise, also when nothing tells either way.
+func (s *scanner) notRunBy(parts ...*evidence) string {
+	var from *evidence
+	for _, p := range parts {
+		if p != nil && p.verRank > 0 && (from == nil || p.verRank > from.verRank) {
+			from = p
+		}
+	}
+	if from == nil || from.verAt == "" {
+		return ""
+	}
+	cmd := ""
+	for _, st := range from.sites {
+		if st.path == from.verAt && st.orphan {
+			cmd = st.cmd
+		}
+	}
+	if cmd == "" {
+		return ""
+	}
+	for _, p := range parts {
+		if p == nil {
+			continue
+		}
+		if p.leadsInto(from.verAt, s.goos) {
+			return ""
+		}
+		for _, st := range p.sites {
+			if (st.path == from.verAt || st.version == from.version) && (st.run || st.via != "" || p.leadsInto(st.path, s.goos)) {
+				return ""
+			}
+		}
+	}
+	return cmd
 }
 
 func (s *scanner) addProduct(i int, e *evidence, uc *userCtx) {
@@ -1094,6 +1147,14 @@ func (s *scanner) addProduct(i int, e *evidence, uc *userCtx) {
 	}
 	if p.Status == catalog.StatusDeprecated || p.Status == catalog.StatusDiscontinued {
 		a.Detail = map[string]string{"status": p.Status}
+	}
+	if cmd := e.notRunBy; cmd != "" {
+		launched := false
+		a.Launched = &launched
+		if a.Detail == nil {
+			a.Detail = map[string]string{}
+		}
+		a.Detail[detailLaunch] = "not the version the " + cmd + " command runs: the package's own " + cmd + " command leads to another installation"
 	}
 	flags := flagSet{}
 	if mf := s.managed[p.ID]; mf != nil {

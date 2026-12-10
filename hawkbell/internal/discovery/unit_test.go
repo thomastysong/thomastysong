@@ -269,7 +269,7 @@ func TestGitExecKeys(t *testing.T) {
 	co = checkout
 	evil = !sh -c 'id'
 [filter "lfs"]
-	smudge = git-lfs smudge %f
+	smudge = ./.hooks/smudge %f
 [diff "pdf"]
 	textconv = pdftotext
 [credential]
@@ -287,7 +287,7 @@ func TestGitExecKeys(t *testing.T) {
 			t.Errorf("keys %q lack %s", got, w)
 		}
 	}
-	if keys := gitExecKeys("[core]\n\tfsmonitor = false\n[alias]\n\tst = status\n[credential]\n\thelper = osxkeychain\n"); len(keys) != 0 {
+	if keys := gitExecKeys("[core]\n\tfsmonitor = false\n[alias]\n\tst = status\n[credential]\n\thelper = osxkeychain\n[filter \"lfs\"]\n\tsmudge = git-lfs smudge %f\n"); len(keys) != 0 {
 		t.Errorf("benign config flagged: %v", keys)
 	}
 }

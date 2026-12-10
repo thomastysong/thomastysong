@@ -4,6 +4,7 @@ import (
 	"strings"
 
 	"github.com/thomastysong/thomastysong/hawkbell/internal/event"
+	"github.com/thomastysong/thomastysong/hawkbell/internal/shellx"
 )
 
 // Project control-file flags.
@@ -518,19 +519,67 @@ func (ps *pcSet) workspaces() {
 // flagged only when git would take its value for a hook command rather
 // than a boolean. A file git could not parse is also scanned line by line,
 // leniently, so a parser difference can only add keys, never hide one.
-func gitExecKeys(text string) []string {
+func gitExecKeys(text string) []string { return gitExecKeysIn(text, gitRepo{}) }
+
+// gitExecKeysIn is gitExecKeys for the config of repository r.
+func gitExecKeysIn(text string, r gitRepo) []string {
 	keys := map[string]bool{}
 	entries, ok := parseGitConfig(text)
 	for _, e := range entries {
-		gitExecKey(keys, e)
+		gitExecKey(keys, e, r)
 	}
 	if !ok {
 		for _, e := range lenientGitEntries(text) {
-			gitExecKey(keys, e)
+			gitExecKey(keys, e, r)
 		}
 	}
 	return sortedKeys(keys)
 }
+
+// gitRepo is the repository a git config belongs to: its working tree,
+// the home "~/" stands for, and the platform. The zero value judges each
+// value alone.
+type gitRepo struct{ tree, home, goos string }
+
+// inTree reports whether value v names a program inside the repository's
+// working tree by an absolute or "~/" path: its first word (after the "!"
+// of a credential helper), or the whole value, which is the path for a
+// signing program or a password prompt. The shell analysis takes an
+// ordinary name at such a path (.../vim, .../gpg) for an installed
+// program; inside the repository it is a file of whoever can write there.
+func (r gitRepo) inTree(v string) bool {
+	if r.tree == "" {
+		return false
+	}
+	v = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(v), "!"))
+	first := v
+	if first != "" && (first[0] == '\'' || first[0] == '"') {
+		first = first[1:]
+		if i := strings.IndexByte(first, v[0]); i >= 0 {
+			first = first[:i]
+		}
+	} else if i := strings.IndexAny(first, " \t"); i >= 0 {
+		first = first[:i]
+	}
+	for _, p := range [...]string{first, v} {
+		if rest, ok := strings.CutPrefix(p, "~/"); ok {
+			if r.home == "" {
+				continue
+			}
+			p = joinLogical(r.home, rest)
+		}
+		if p = cleanLogical(p); isAbsLogical(p) && withinLogical(r.tree, p, r.goos) {
+			return true
+		}
+	}
+	return false
+}
+
+// gitRunsProgram reports whether git runs the value of key as a program
+// at all (a remote's url, for one, it does not). The shell analysis counts
+// any program in a temporary directory, so asking about one answers this
+// without a second list of keys.
+func gitRunsProgram(key string) bool { return shellx.GitConfigRuns(key, "/tmp/p") }
 
 // gitEntry is one key of a git config file. hasValue is false for a bare
 // key ("[core]\n\tbare"), which git reads as boolean true.
@@ -539,93 +588,64 @@ type gitEntry struct {
 	hasValue                 bool
 }
 
-func gitExecKey(keys map[string]bool, e gitEntry) {
-	k, v := e.key, e.value
-	switch e.section {
-	case "core":
-		switch k {
-		case "fsmonitor":
-			if !gitBool(v, e.hasValue) {
-				keys["core.fsmonitor"] = true
-			}
-		case "sshcommand", "hookspath", "pager", "editor", "gitproxy", "askpass":
-			keys["core."+k] = true
-		}
-	case "alias":
-		if strings.HasPrefix(strings.TrimSpace(v), "!") {
-			keys["alias.*"] = true
-		}
-	case "filter":
-		if k == "clean" || k == "smudge" || k == "process" {
-			keys["filter.*."+k] = true
-		}
-	case "diff":
-		if e.sub != "" && (k == "textconv" || k == "command") {
-			keys["diff.*."+k] = true
-		}
-	case "merge":
-		if e.sub != "" && k == "driver" {
-			keys["merge.*.driver"] = true
-		}
-	case "credential":
-		if k == "helper" && strings.HasPrefix(strings.TrimSpace(v), "!") {
-			keys["credential.helper"] = true
-		}
-	case "include":
-		if k == "path" {
-			keys["include.path"] = true
-		}
-	case "includeif":
-		if k == "path" {
-			keys["includeIf.*.path"] = true
-		}
-	case "sequence":
-		if k == "editor" {
-			keys["sequence.editor"] = true
-		}
-	}
-}
-
-// gitBool reports whether git reads a value as a boolean: a bare key,
-// true/yes/on, false/no/off, the empty string (case-insensitive), or an
-// integer (C strtoimax base 0, with an optional k/m/g unit).
-func gitBool(v string, hasValue bool) bool {
-	if !hasValue {
-		return true
-	}
-	switch strings.ToLower(v) {
-	case "", "true", "yes", "on", "false", "no", "off":
-		return true
-	}
-	return gitInt(v)
-}
-
-func gitInt(v string) bool {
-	if v == "" {
-		return false
-	}
-	if u := v[len(v)-1]; u == 'k' || u == 'K' || u == 'm' || u == 'M' || u == 'g' || u == 'G' {
-		v = v[:len(v)-1]
-	}
-	if v != "" && (v[0] == '+' || v[0] == '-') {
-		v = v[1:]
-	}
-	digits := "0123456789"
+// gitExecKey records the name of entry e when its value makes git run a
+// program of the writer's choosing. The value is judged as the shell
+// analysis judges "git config" and a config file an agent writes
+// (shellx.GitConfigRuns), so a repository that already carries a key is
+// reported as an agent writing it is: hooks, drivers, filters, shell
+// aliases, remote and send-email commands, and editors, pagers, merge
+// tools, signing programs, password prompts and credential helpers other
+// than the ordinary ones people set by hand (vim, less, gpg, store, the
+// filters git lfs writes). Such a program inside the repository's own
+// tree counts whatever its name (gitRepo.inTree). core.hooksPath and
+// includes count whatever their value: they pull in hooks or more
+// configuration.
+func gitExecKey(keys map[string]bool, e gitEntry, r gitRepo) {
 	switch {
-	case len(v) > 2 && (v[:2] == "0x" || v[:2] == "0X"):
-		v, digits = v[2:], "0123456789abcdefABCDEF"
-	case len(v) > 1 && v[0] == '0':
-		v, digits = v[1:], "01234567"
+	case e.section == "include" && e.key == "path":
+		keys["include.path"] = true
+		return
+	case e.section == "includeif" && e.key == "path":
+		keys["includeIf.*.path"] = true
+		return
+	case e.section == "core" && e.key == "hookspath":
+		keys["core.hookspath"] = true
+		return
 	}
-	if v == "" || len(v) > 20 {
-		return false
+	sub := e.sub
+	if e.section == "core" || e.section == "sequence" {
+		// These keys take no subsection. git does not read one written
+		// with it, but judging it as the plain key can only add a name.
+		sub = ""
 	}
-	for i := 0; i < len(v); i++ {
-		if strings.IndexByte(digits, v[i]) < 0 {
-			return false
-		}
+	full := e.section + "." + e.key
+	if sub != "" {
+		full = e.section + "." + sub + "." + e.key
 	}
-	return true
+	if !shellx.GitConfigRuns(full, e.value) && (!r.inTree(e.value) || !gitRunsProgram(full)) {
+		return
+	}
+	keys[gitKeyName(e.section, sub, e.key)] = true
+}
+
+// gitKeyName is the name a key is reported under: section and key in
+// lower case with "*" for the subsection, which is the writer's text (a
+// remote or driver name, a URL for credential helpers). Aliases and
+// pager.<command> keys are named by their section only, and credential
+// helpers by the plain key.
+func gitKeyName(section, sub, key string) string {
+	switch {
+	case section == "alias" || section == "pager":
+		return section + ".*"
+	case section == "credential":
+		return "credential.helper"
+	case section == "gpg" && key == "defaultkeycommand":
+		// The only form git reads is gpg.ssh.defaultKeyCommand.
+		return "gpg.ssh.defaultkeycommand"
+	case sub != "":
+		return section + ".*." + key
+	}
+	return section + "." + key
 }
 
 // parseGitConfig reads a git config file the way git's config parser does
@@ -858,7 +878,11 @@ func (ps *pcSet) gitConfig() {
 	if err != nil {
 		return
 	}
-	for _, k := range gitExecKeys(string(data)) {
+	r := gitRepo{tree: ps.dir, goos: ps.s.goos}
+	if ps.uc != nil {
+		r.home = ps.uc.home
+	}
+	for _, k := range gitExecKeysIn(string(data), r) {
 		ps.flag(p, "", flagGitExecKey, k)
 	}
 }

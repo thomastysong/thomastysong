@@ -177,7 +177,7 @@ var fieldNotes = map[string]string{
 	"Asset.FirstSeen": "Not set by the scanner in this release (last_seen and change are).",
 	"Asset.LastSeen":  "Time of the scan that saw the asset.",
 	"Asset.Change":    "How the asset differs from the previous scan: new (also when there is no previous state), changed, unchanged (written by a full scan only) or removed (gone since the previous scan, reported by a full scan).",
-	"Asset.Detail":    "Other facts about this kind of asset, as strings: for example project, plugin, marketplace, pinned, enabled, status or hooks_shadowed_by.",
+	"Asset.Detail":    "Other facts about this kind of asset, as strings: for example project, plugin, marketplace, pinned, enabled, status, hooks_shadowed_by or launch (why an agent's version is not the one its command runs, with launched false).",
 
 	"MCP.Package":         "Package the runner launches (an npm or PyPI name, an image).",
 	"MCP.Version":         "Version or tag of that package, when the declaration names one.",

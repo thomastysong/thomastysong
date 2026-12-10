@@ -71,12 +71,18 @@ func normalizePath(p string) string {
 // Discovery does not hash binaries (a native agent build is hundreds of
 // megabytes, read on every endpoint at every scan), so the field carries a
 // digest of what was observed instead: version, install path, evidence,
-// risk flags and telemetry. Differential inventory compares this value, so
-// a settings change that adds a risk flag re-emits the agent.
+// risk flags, telemetry and a version no command runs (Launched false).
+// Differential inventory compares this value, so a settings change that
+// adds a risk flag re-emits the agent.
 func observationDigest(a *event.Asset) string {
 	parts := []string{"obs/v1", a.Version, normalizePath(a.Path), strings.Join(a.Evidence, ","), strings.Join(a.RiskFlags, ",")}
 	if a.Telemetry != nil {
 		parts = append(parts, a.Telemetry.Hooks, a.Telemetry.Transcript, a.Telemetry.NativeOTel)
+	}
+	if a.Launched != nil && !*a.Launched {
+		// Only a marked asset adds a part, so the digest of every other
+		// asset stays what earlier releases computed.
+		parts = append(parts, "launched=false")
 	}
 	return digestParts(parts...)
 }

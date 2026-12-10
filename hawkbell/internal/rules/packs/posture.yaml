@@ -659,7 +659,10 @@ rules:
       Claude Code before 2.1.179 (Plugin4Shell, CVE-2026-86063), Gemini CLI
       before 0.39.1 (CVE-2026-12537), Cursor before 3.0 (DuneSlide), Kiro
       before 0.11 (CVE-2026-10591). This list is a seed for a GHSA/OSV-fed
-      bundle.
+      bundle. An old npm package whose own command leads to another
+      installation is still reported, since it is on disk and can be started
+      directly, but it is marked asset.launched=false and asset.detail.launch
+      says it is not the version the agent's command runs.
     kind: inventory
     class: finding
     severity: high
@@ -674,7 +677,7 @@ rules:
       - "research/threats.md section 2 row 20: CVE-2026-10591"
       - "research/threats.md section 3 R51"
     falsepositives:
-      - "Hosts where the old version is installed but unused"
+      - "Hosts where the old version is installed but unused (asset.launched=false marks an npm package whose own command runs another installation; other unused copies are not marked)"
       - "Vendor backports that fix the issue without changing the version number"
     when:
       type: inventory.asset
@@ -692,12 +695,18 @@ rules:
         - all:
             - asset.catalog_id: kiro
             - asset.version|re: "^0\\.([0-9]|10)(\\.|$)"
-    evidence: [asset.catalog_id, asset.version]
-    remedy: Update the agent.
+    evidence: [asset.catalog_id, asset.version, asset.launched, asset.detail.launch]
+    remedy: Update the agent, or remove the old package when asset.launched is false.
     tests:
       - name: Claude Code 2.1.178
         event: { type: inventory.asset, asset: { id: a12, kind: agent, name: Claude Code, catalog_id: claude-code, version: "2.1.178" } }
         expect: match
+      - name: an old package no command runs is still reported
+        event: { type: inventory.asset, asset: { id: a12b, kind: agent, name: Claude Code, catalog_id: claude-code, version: "2.1.42", launched: false, detail: { launch: "not the version the claude command runs: the package's own claude command leads to another installation" } } }
+        expect: match
+      - name: a new package no command runs is not
+        event: { type: inventory.asset, asset: { id: a12c, kind: agent, name: Claude Code, catalog_id: claude-code, version: "2.1.341", launched: false } }
+        expect: no_match
       - name: Gemini CLI 0.39.0
         event: { type: inventory.asset, asset: { id: a13, kind: agent, name: Gemini CLI, catalog_id: gemini-cli, version: "0.39.0" } }
         expect: match

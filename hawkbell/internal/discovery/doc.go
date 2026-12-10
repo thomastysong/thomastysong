@@ -20,6 +20,13 @@
 //     Confidence is "high" only with two channels. An ambiguous binary name
 //     (goose, q, amp ...) or a state directory several products share does
 //     not identify anything alone. Versions come from metadata files only.
+//     When the version is that of an npm package whose own command (the
+//     link npm made in <prefix>/bin) leads to another installation, the
+//     asset keeps it (the package is on disk and can be started directly)
+//     and is marked Asset.Launched false, with Detail "launch" saying it is
+//     not the version the agent's command runs; that command is not
+//     followed by the inventory. On Windows npm's command files are not
+//     read, so no package is marked there.
 //   - Editor extensions: every VS Code-family extensions directory of the
 //     catalogued editors (package.json publisher.name) and JetBrains plugin
 //     directories (META-INF/plugin.xml, read from the plugin jar's zip
@@ -109,7 +116,14 @@
 //     workspace's state database, the Gemini marker); a registry key has no
 //     time of its own, since the agent rewrites the whole file. The home
 //     (or a directory above it) is never scanned as a project, by Scan or
-//     ScanProject: its files are the user's own configuration.
+//     ScanProject: its files are the user's own configuration. A
+//     repository's .git/config is flagged (git_exec_key) for each key that
+//     makes git run a program of the writer's choosing, judged as the
+//     shell analysis judges "git config" and a config file an agent writes
+//     (shellx.GitConfigRuns): ordinary editors, pagers, signing programs,
+//     password prompts and credential helpers, and the filters git lfs
+//     writes, do not count, unless the program's path is inside the
+//     repository's own tree; core.hooksPath and includes always do.
 //
 // # Installed releases
 //

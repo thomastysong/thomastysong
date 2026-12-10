@@ -60,6 +60,12 @@ type evidence struct {
 	pathRank int
 	version  string
 	verRank  int
+	// verAt is the place version was read from when it was read from an
+	// npm package, "" otherwise.
+	verAt string
+	// notRunBy, on merged evidence, is the name of the command that does
+	// not run the package version is from (scanner.notRunBy).
+	notRunBy string
 	pids     []int
 	// sites are the places the product was found installed at, each with
 	// the release read there. version above is the best single answer for
@@ -84,8 +90,10 @@ type site struct {
 	// the place itself.
 	run bool
 	// orphan is set for an npm package whose own command (the link npm made
-	// for it) leads somewhere else: that command does not run it.
+	// for it) leads somewhere else: that command does not run it. cmd is
+	// that command's name.
 	orphan bool
+	cmd    string
 	// aside is set for a place seen only through the command of such a
 	// package, outside the layouts the search reads.
 	aside bool
@@ -136,11 +144,11 @@ func (e *evidence) putSite(path, via, version string, run, aside bool) {
 }
 
 // orphanSite marks the npm package recorded at path as one its own command
-// does not run.
-func (e *evidence) orphanSite(path string) {
+// (named cmd) does not run.
+func (e *evidence) orphanSite(path, cmd string) {
 	for i := range e.sites {
 		if e.sites[i].path == path {
-			e.sites[i].orphan = true
+			e.sites[i].orphan, e.sites[i].cmd = true, cmd
 		}
 	}
 }
@@ -190,10 +198,14 @@ func (e *evidence) setPath(p string, rank int) {
 	}
 }
 
-func (e *evidence) setVersion(v string, rank int) {
+func (e *evidence) setVersion(v string, rank int) { e.setVersionAt(v, rank, "") }
+
+// setVersionAt is setVersion for a version read from the npm package at
+// path.
+func (e *evidence) setVersionAt(v string, rank int, path string) {
 	v = safeVersion(v)
 	if v != "" && rank > e.verRank {
-		e.version, e.verRank = v, rank
+		e.version, e.verRank, e.verAt = v, rank, path
 	}
 }
 

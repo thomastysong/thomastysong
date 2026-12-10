@@ -234,9 +234,22 @@ rules:
   - id: HB-POST-007
     title: Command-running key in a repository git config
     description: >-
-      A repository's .git/config sets core.fsmonitor, core.sshCommand, a !
-      alias or a diff, filter or merge driver. The agent's or IDE's
-      background git status runs it before any trust prompt (GitSpawn).
+      A repository's .git/config sets a key that makes git run a program of
+      the writer's choosing: core.fsmonitor (not a boolean),
+      core.sshCommand, core.gitProxy, core.alternateRefsCommand,
+      diff.external, uploadpack.packObjectsHook, core.hooksPath, an
+      include, a ! alias or one with its own -c settings, a diff, filter or
+      merge driver, a remote's uploadpack or receivepack, a submodule
+      update of !command, the send-email, trailer, browser, man and guitool
+      commands, or an editor, pager, merge or diff tool, signing program,
+      password prompt or credential helper other than an ordinary one
+      (judged as for HB-AGENT-009; one at a path inside the repository
+      counts whatever its name). The filters git lfs install writes, a
+      merge driver of true and a boolean core.fsmonitor do not count. The
+      agent's or IDE's background git status runs some of these before any
+      trust prompt (GitSpawn); the others run at the next commit, fetch,
+      diff or credential lookup. The finding names the keys, not their
+      values.
     kind: inventory
     class: finding
     severity: high
@@ -248,16 +261,21 @@ rules:
       - "research/threats.md section 2 row 15: GitSpawn"
       - "research/threats.md section 3 R14"
     falsepositives:
-      - "git-lfs filters, core.hooksPath=.husky"
+      - "core.hooksPath=.husky and other hook managers, and includes a team sets up on purpose"
+      - "A shell alias, or a diff, filter or merge driver that project tooling registers"
+      - "An editor, pager, signing program or credential helper the list of ordinary ones does not know, or an ordinary one installed inside the repository"
     when:
       type: inventory.asset
     match:
       asset.risk_flags: git_exec_key
-    evidence: [asset.path, asset.risk_flags]
+    evidence: [asset.path, asset.risk_flags, asset.detail.keys]
     remedy: Remove the key from .git/config; check how it got there.
     tests:
       - name: fsmonitor in repo config
         event: { type: inventory.asset, asset: { id: p8, kind: project_config, name: config, path: /home/tester/project/.git/config, risk_flags: [git_exec_key] } }
+        expect: match
+      - name: signing program in repo config, keys named
+        event: { type: inventory.asset, asset: { id: p8k, kind: project_config, name: config, path: /home/tester/project/.git/config, risk_flags: [git_exec_key], detail: { project: /home/tester/project, keys: "credential.helper,gpg.program" } } }
         expect: match
       - name: clean repo config
         event: { type: inventory.asset, asset: { id: p9, kind: project_config, name: config, path: /home/tester/project/.git/config } }

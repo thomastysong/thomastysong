@@ -269,9 +269,6 @@ func (s *Shipper) poll(ctx context.Context) (progress bool, err error) {
 	shipped := make(map[string]bool) // streams that sent a batch this pass
 	var firstErr error
 	for _, g := range segs {
-		if ctx.Err() != nil {
-			break
-		}
 		fi, lerr := os.Lstat(filepath.Join(s.o.Dir, g.name))
 		if lerr != nil || !fi.Mode().IsRegular() {
 			continue
@@ -284,7 +281,10 @@ func (s *Shipper) poll(ctx context.Context) (progress bool, err error) {
 		if fi.Size() == off {
 			continue
 		}
-		if shipped[g.stream] || firstErr != nil {
+		// After a stop nothing more is sent, but the rest of the pass is
+		// still counted: a pass cut short would report only the segments
+		// it had reached, down to an empty backlog with the data unsent.
+		if shipped[g.stream] || firstErr != nil || ctx.Err() != nil {
 			if fi.Size() > off {
 				backlog += fi.Size() - off
 			}

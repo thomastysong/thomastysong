@@ -325,6 +325,90 @@ func linesWith(lines []string, subs ...string) []string {
 	return out
 }
 
+// holdSpoolLock takes the lock a hook's spool writer waits for
+// (<spool>/.lock, internal/spool) and returns its release. While it is
+// held, a hook's worker cannot append its records.
+func holdSpoolLock(t *testing.T, dir string) (release func()) {
+	t.Helper()
+	fh, err := os.OpenFile(filepath.Join(dir, ".lock"), os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Flock(int(fh.Fd()), syscall.LOCK_EX); err != nil {
+		fh.Close()
+		t.Fatal(err)
+	}
+	return func() {
+		_ = syscall.Flock(int(fh.Fd()), syscall.LOCK_UN)
+		fh.Close()
+	}
+}
+
+// hookErrorRecords lists, as "reason (hook event)", the hook supervisor's
+// health.error records in a spool directory (internal/hookcmd: the count of
+// a call whose records could not be written, among others).
+func hookErrorRecords(t *testing.T, dir string) []string {
+	t.Helper()
+	var out []string
+	for _, l := range segmentLines(t, dir, "health") {
+		var r struct {
+			Event struct {
+				Kind   string                        `json:"kind"`
+				Type   string                        `json:"type"`
+				Health struct{ Mode, Reason string } `json:"health"`
+				Labels map[string]string             `json:"labels"`
+			} `json:"event"`
+		}
+		if json.Unmarshal([]byte(l), &r) != nil {
+			continue
+		}
+		ev := r.Event
+		if ev.Kind == "health" && ev.Type == "health.error" && ev.Health.Mode == "hook" && strings.HasPrefix(ev.Health.Reason, "hook_") {
+			out = append(out, ev.Health.Reason+" ("+ev.Labels["hook_event"]+")")
+		}
+	}
+	return out
+}
+
+// lastHookErrorCount sums the hook_errors.<reason> counters of the last
+// heartbeat in the outbox.
+func lastHookErrorCount(t *testing.T, outbox string) uint64 {
+	t.Helper()
+	var last string
+	for _, l := range segmentLines(t, outbox, "health") {
+		if strings.Contains(l, `"health.heartbeat"`) {
+			last = l
+		}
+	}
+	var hb struct {
+		Health struct {
+			Counters map[string]uint64 `json:"counters"`
+		} `json:"health"`
+	}
+	if err := json.Unmarshal([]byte(last), &hb); err != nil {
+		t.Fatalf("last heartbeat in the outbox: %v\n%s", err, cliClip(last, 600))
+	}
+	var n uint64
+	for k, v := range hb.Health.Counters {
+		if strings.HasPrefix(k, "hook_errors.") {
+			n += v
+		}
+	}
+	return n
+}
+
+// pollUntil reports whether cond held before d passed.
+func pollUntil(d time.Duration, cond func() bool) bool {
+	deadline := time.Now().Add(d)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return true
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	return cond()
+}
+
 func TestCLIEndToEnd(t *testing.T) {
 	e := cliSetup(t)
 	settings := filepath.Join(e.home, ".claude", "settings.json")
@@ -385,7 +469,9 @@ func TestCLIEndToEnd(t *testing.T) {
 	}
 	var dlog bytes.Buffer
 	d := exec.Command(e.bin, "run", "--config", e.cfg, "--log-level", "debug")
-	d.Env = e.env
+	// A daemon that has to be stopped with SIGQUIT (step 4) writes every
+	// goroutine's stack into its log.
+	d.Env = append(append([]string(nil), e.env...), "GOTRACEBACK=all")
 	d.Stdout, d.Stderr = &dlog, &dlog
 	if err := d.Start(); err != nil {
 		t.Fatal(err)
@@ -399,7 +485,7 @@ func TestCLIEndToEnd(t *testing.T) {
 			<-exited
 		}
 		if t.Failed() {
-			t.Logf("daemon log:\n%s", cliClip(dlog.String(), 20000))
+			t.Logf("daemon log:\n%s", cliClip(dlog.String(), 64000))
 		}
 	}()
 	waitUntil(t, 20*time.Second, func() bool {
@@ -418,28 +504,82 @@ func TestCLIEndToEnd(t *testing.T) {
 		e.payload("Stop", map[string]any{"stop_hook_active": false}),
 		e.payload("SessionEnd", map[string]any{"reason": "exit"}),
 	}
-	for _, p := range steps {
-		start := time.Now()
-		out, code := e.hook(argv, p)
-		if code != 0 {
-			t.Fatalf("hook %v exited %d", p["hook_event_name"], code)
-		}
-		if out != "" && !json.Valid([]byte(out)) {
-			t.Fatalf("hook %v replied with something that is not JSON: %q", p["hook_event_name"], out)
-		}
-		if el := time.Since(start); el > 3*time.Second {
-			t.Errorf("hook %v took %s", p["hook_event_name"], el)
+	// Every call must leave its record in the spool. On a starved machine
+	// the hook's worker can need more than the 250 ms it gets after its
+	// answer to append its records; it is then killed, the records are
+	// lost and the hook counts the loss with a health.error record
+	// (internal/hookcmd doc.go). The finding of step 4 is made from the
+	// curl call's record, so a lost call is not passed over: it is made
+	// again, as the agent's next call would be, at most three times, and a
+	// call that leaves neither its record nor a hook health record fails
+	// the test. The curl call's first attempt is made while the test holds
+	// the spool's lock, which costs its worker the appends the same way, so
+	// that this path runs on every run and not only on a loaded machine.
+	const curlStep = 2
+	if steps[curlStep]["tool_use_id"] != "toolu_e2e_curl" {
+		t.Fatal("the steps changed: curlStep must name the curl call")
+	}
+	lostCalls := 0
+	for i, p := range steps {
+		for attempt := 1; ; attempt++ {
+			acts := len(linesWith(segmentLines(t, spoolDir, "activity"), e.session))
+			hookErrs := len(hookErrorRecords(t, spoolDir))
+			release := func() {}
+			if i == curlStep && attempt == 1 {
+				release = holdSpoolLock(t, spoolDir)
+			}
+			start := time.Now()
+			out, code := e.hook(argv, p)
+			el := time.Since(start)
+			release()
+			if code != 0 {
+				t.Fatalf("hook %v exited %d", p["hook_event_name"], code)
+			}
+			if out != "" && !json.Valid([]byte(out)) {
+				t.Fatalf("hook %v replied with something that is not JSON: %q", p["hook_event_name"], out)
+			}
+			if el > 3*time.Second {
+				t.Errorf("hook %v took %s", p["hook_event_name"], el)
+			}
+			if len(linesWith(segmentLines(t, spoolDir, "activity"), e.session)) > acts {
+				if i == curlStep && attempt == 1 {
+					t.Fatal("the curl call was recorded while the test held the spool's lock: the lost-call path was not exercised")
+				}
+				break
+			}
+			errs := hookErrorRecords(t, spoolDir)
+			if len(errs) <= hookErrs {
+				t.Fatalf("hook %v (attempt %d) left no record in the spool and no hook health record: a loss nobody counts", p["hook_event_name"], attempt)
+			}
+			lostCalls++
+			t.Logf("hook %v (attempt %d) lost its record, counted as %s", p["hook_event_name"], attempt, strings.Join(errs[hookErrs:], ", "))
+			if attempt == 3 {
+				t.Fatalf("hook %v lost its record %d times, each counted: the machine is too starved for the hook to record a call", p["hook_event_name"], attempt)
+			}
 		}
 	}
-	if lines := segmentLines(t, spoolDir, "activity"); len(linesWith(lines, e.session)) < len(steps)-1 {
-		t.Fatalf("spool holds %d record(s) of the session, want at least %d", len(linesWith(lines, e.session)), len(steps)-1)
+	if lines := segmentLines(t, spoolDir, "activity"); len(linesWith(lines, e.session)) < len(steps) {
+		t.Fatalf("spool holds %d record(s) of the session, want at least %d", len(linesWith(lines, e.session)), len(steps))
+	}
+	if len(linesWith(segmentLines(t, spoolDir, "activity"), e.session, `"tool.pre"`, "toolu_e2e_curl")) == 0 {
+		t.Fatal("the spool holds no tool.pre record of the curl call")
 	}
 
-	// 4. The finding reaches the outbox.
+	// 4. The finding reaches the outbox. Its record is in the spool (step
+	// 3), so a finding that does not come is the daemon's: its goroutines
+	// are written into its log for the failure report.
 	outbox := filepath.Join(e.data, "outbox")
-	waitUntil(t, 40*time.Second, func() bool {
+	if !pollUntil(40*time.Second, func() bool {
 		return len(linesWith(segmentLines(t, outbox, "detection"), "HB-EXEC-001", e.session)) > 0
-	}, "no HB-EXEC-001 detection for the session in the outbox")
+	}) {
+		d.Process.Signal(syscall.SIGQUIT)
+		select {
+		case <-exited:
+			stopped = true
+		case <-time.After(10 * time.Second):
+		}
+		t.Fatal("no HB-EXEC-001 detection for the session in the outbox within 40 s, though the spool holds the curl call's record; the daemon's goroutines are in its log below")
+	}
 
 	// 5. Graceful stop flushes and exits 0.
 	if err := d.Process.Signal(syscall.SIGTERM); err != nil {
@@ -462,6 +602,11 @@ func TestCLIEndToEnd(t *testing.T) {
 	local := linesWith(segmentLines(t, filepath.Join(e.data, "local"), "activity"), e.session)
 	if len(local) == 0 {
 		t.Fatal("no activity of the session in the local ring")
+	}
+	// The calls whose records were lost are counted in the heartbeat the
+	// daemon wrote when it stopped (hook_errors.<reason>).
+	if n := lastHookErrorCount(t, outbox); n < uint64(lostCalls) {
+		t.Errorf("the last heartbeat counts %d hook error(s), want at least the %d lost call(s)", n, lostCalls)
 	}
 	// The finding carries the case context and no secret material.
 	det := linesWith(segmentLines(t, outbox, "detection"), "HB-EXEC-001", e.session)[0]

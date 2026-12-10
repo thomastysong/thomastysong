@@ -14,6 +14,7 @@ import (
 	"github.com/thomastysong/thomastysong/hawkbell/internal/bundle"
 	"github.com/thomastysong/thomastysong/hawkbell/internal/config"
 	"github.com/thomastysong/thomastysong/hawkbell/internal/platform"
+	"github.com/thomastysong/thomastysong/hawkbell/internal/platform/winacl"
 	"github.com/thomastysong/thomastysong/hawkbell/internal/state"
 )
 
@@ -68,7 +69,9 @@ type HostStatus struct {
 	Source string `json:"source"`
 }
 
-// DirStatus is one directory of the layout with its expected access.
+// DirStatus is one directory of the layout with its expected access, or
+// a file judged the same way: state.db, and on Windows hawkbell.yaml and
+// the kill switch (configFileStatuses).
 type DirStatus struct {
 	Name   string `json:"name"`
 	Path   string `json:"path"`
@@ -163,6 +166,7 @@ func Status(cfg *config.Config) (Snapshot, error) {
 			h := platform.HostInfo()
 			return HostStatus{ID: h.ID, Name: h.Name, Source: platform.HostIDSource()}
 		},
+		configFiles: configFileStatuses,
 	})
 }
 
@@ -172,6 +176,50 @@ type statusEnv struct {
 	disabled   func() bool
 	killPath   string
 	host       func() HostStatus
+	// configFiles judges what the hook and the daemon read from the system
+	// configuration directory, the directory that holds killPath; nil
+	// where the platform does not (see configFileStatuses).
+	configFiles func(cfg *config.Config, configDir string) []DirStatus
+}
+
+// configFileStatuses is set on Windows (dirstat_windows.go), where the
+// configuration directory is also the data directory and its access is
+// left to the installer: it adds hawkbell.yaml and the kill switch to the
+// directory table, judged by judgeACL. On Linux and macOS it is nil: the
+// configuration directory is not part of the layout the daemon creates.
+var configFileStatuses func(cfg *config.Config, configDir string) []DirStatus
+
+// InsecurePermissions starts the Problem of a directory or file that an
+// account other than SYSTEM and Administrators can change (on Windows, by
+// its owner or its access list; see judgeACL). `hawkbell doctor` fails its
+// dirs check on it.
+const InsecurePermissions = "insecure_permissions"
+
+// notConfirmed starts the Problem of a directory or file whose owner or
+// writers could not all be confirmed as administrators; doctor warns.
+const notConfirmed = "not confirmed as administrator-only"
+
+// judgeACL judges the security descriptor (SDDL) of a Windows directory or
+// file that only SYSTEM and Administrators may change, and records it in
+// d. The owner of an object can rewrite its access list whatever the list
+// says, so an owner that is not an administrator is a problem, and so is
+// write access for anyone else; risk says what such an account could do
+// with it. Owners and writers the text cannot place (local, domain and
+// Entra accounts) go to classify, winacl.AccountTrust on Windows. This is
+// in a portable file so that it is tested on every OS.
+func judgeACL(d *DirStatus, sddl, risk string, classify func(string) winacl.Trust) {
+	d.ACL = sddl
+	if sddl == "" {
+		d.Problem = notConfirmed + ": its owner and access list cannot be read by this account (run doctor as an administrator)"
+		return
+	}
+	r := winacl.Judge(sddl, classify)
+	switch {
+	case r.Problem != "":
+		d.Problem = InsecurePermissions + ": " + r.Problem + "; " + risk
+	case r.Unsure != "":
+		d.Problem = notConfirmed + ": " + r.Unsure
+	}
 }
 
 func status(cfg *config.Config, env statusEnv) (Snapshot, error) {
@@ -202,6 +250,9 @@ func status(cfg *config.Config, env statusEnv) (Snapshot, error) {
 		s.problem("no host id could be derived: set host_id or HAWKBELL_HOST_ID")
 	}
 	s.Dirs = dirStatuses(cfg)
+	if env.configFiles != nil && env.killPath != "" {
+		s.Dirs = append(s.Dirs, env.configFiles(cfg, filepath.Dir(env.killPath))...)
+	}
 	for _, d := range s.Dirs {
 		if d.Problem != "" {
 			s.problem(d.Name + " " + d.Path + ": " + d.Problem)

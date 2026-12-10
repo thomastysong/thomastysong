@@ -27,8 +27,10 @@ import (
 )
 
 const doctorAbout = `One screen on the health of this installation: privilege, configuration,
-the kill switch, directories and their modes, host identity and its source,
-hook registrations per agent and user (shadowed and insecure included),
+the kill switch, directories and their modes (on Windows the owner and
+access list of the data directory, hawkbell.yaml and the kill switch),
+host identity and its source, hook registrations per agent and user
+(shadowed and insecure included),
 rules and bundle versions, the last heartbeat in the state database, what
 the daemon's last heartbeat in the outbox says about the session-log
 reader, hook errors and the OTLP receiver, the
@@ -303,6 +305,8 @@ func (a *app) doctorDirs(r *doctorReport, cfg *config.Config, snap daemon.Snapsh
 	}
 	var parts []string
 	switch {
+	case status == "fail" && !permsChecked:
+		parts = append(parts, "unsafe directory or file owner, access list or type")
 	case status == "fail":
 		parts = append(parts, "unsafe directory or file modes")
 	case status == "warn":
@@ -316,7 +320,7 @@ func (a *app) doctorDirs(r *doctorReport, cfg *config.Config, snap daemon.Snapsh
 	}
 	summary := strings.Join(parts, "; ")
 	if !permsChecked {
-		summary += " (Windows: ACLs are shown in the daemon snapshot, not judged)"
+		summary += " (Windows: owner and access list judged for the data directory, hawkbell.yaml and the kill switch; the other ACLs are shown in the daemon snapshot)"
 	}
 	r.add("dirs", status, summary, strings.Join(problems, "\n"))
 }
@@ -326,6 +330,11 @@ func judgeDir(d daemon.DirStatus) (string, string) {
 	p := d.Problem
 	if p == "" {
 		return "ok", ""
+	}
+	if strings.HasPrefix(p, daemon.InsecurePermissions) {
+		// Windows: the daemon judged the owner and access list, and an
+		// account that is not an administrator can change the object.
+		return "fail", p
 	}
 	if d.Mode == "" || !permsChecked {
 		// No mode read: a link, a reparse point, not a directory (or not a

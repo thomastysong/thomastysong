@@ -80,13 +80,46 @@
 // allow-shaped reply (empty stdout) in observe mode or the dialect's "ask"
 // in guard mode, and exits 0.
 //
-// The supervisor touches the spool only after its reply is written: its
-// health.error records (Reason* constants) are appended then, with a wait
-// of at most 250 ms, because spool.Append waits for the spool's lock
-// without a timeout and any process of the user can hold that lock (a
-// stopped hook, or a model told to run `flock .../spool/.lock sleep inf`).
-// The worker's own appends are bounded the same way when it runs without a
-// supervisor.
+// The deadline is for the answer. Everything a hook does once its answer
+// is final shares one further wait of 250 ms (postReplyWait), because
+// spool.Append waits for the spool's lock without a timeout and any
+// process of the user can hold that lock (a stopped hook, or a model told
+// to run `flock .../spool/.lock sleep inf`):
+//
+//   - A worker that has written its end marker gets that long, counted
+//     from the marker, to append its records, prune and exit, and is then
+//     killed. It does not keep the rest of the deadline, so a held lock
+//     costs a call a quarter of a second, not the two seconds of the
+//     observe deadline; and it is not cut off at a deadline that falls
+//     inside those 250 ms, so a guard answer given just in time still gets
+//     its record written (with a 150 ms deadline and many hooks at once
+//     that was most of the answered calls).
+//   - The supervisor touches the spool only after its reply is written.
+//     Its health.error records (Reason* constants) are appended then, in
+//     what is left of the wait: all of it when the worker never answered,
+//     none when the worker answered and was killed with its appends
+//     unfinished, because the spool that worker waited for is the one the
+//     health record needs. That one case leaves no health record.
+//   - A worker that evaluates rules (guard, in-hook detection) appends
+//     after its answer, so one that is killed at the deadline or dies
+//     before the answer has recorded nothing, and the calls that are slow
+//     to judge would be the ones missing from the spool. For those the
+//     supervisor, once it has answered, starts the worker a second time
+//     with --record-only, side by side with its health append and inside
+//     the same wait. That worker loads no rule and decides nothing: it
+//     parses, applies privacy.exclude and appends, like observe mode. Its
+//     records carry hook_recovered=1 and the configured hook_mode, and no
+//     guard_reply, guard_rule or decision: what the agent was told is the
+//     supervisor's answer, and the health record beside it says why. A
+//     payload that crashes the parser crashes this worker too; that costs
+//     the wait and leaves the health record only. Observe mode starts no
+//     second worker: its worker appends right after parsing, and a second
+//     attempt would meet whatever stopped the first.
+//
+// So a hook ends at the latest 250 ms after its answer, and its answer
+// comes at the deadline at the latest (plus up to 250 ms for a killed
+// worker that does not die at once). The worker's own appends are bounded
+// by stdinGrace past the deadline when it runs without a supervisor.
 //
 // The supervisor re-executes only itself (/proc/self/exe on Linux,
 // os.Executable elsewhere) with os.StartProcess; nothing found on disk or in
@@ -149,20 +182,31 @@
 //	codex        JSON deny (see below)          systemMessage warning; PROCEEDS   warning; PROCEEDS
 //	copilot-cli  permissionDecision deny        permissionDecision ask            ask
 //	gemini-cli   decision deny                  systemMessage warning; PROCEEDS   warning; PROCEEDS
+//	  with guard.gemini_confirm, a tool call:   decision ask (its own dialog)     warning; PROCEEDS
 //	cursor       permission deny                permission ask                    ask
 //
-// So on Codex and Gemini a guard "ask" (including the answer to a timeout
-// or a crashed worker) is a non-blocking warning and the action goes
-// ahead; guard mode there blocks only on rules with response block and
-// guard.max_response block. On events an agent does not gate, every
-// decision is a no-op. Guard is advisory: agents also fail open on their own
-// hook timeouts.
+// So on Codex, and on Gemini as configured by default, a guard "ask"
+// (including the answer to a timeout or a crashed worker) is a
+// non-blocking warning and the action goes ahead; guard mode there blocks
+// only on rules with response block and guard.max_response block. On
+// events an agent does not gate, every decision is a no-op. Guard is
+// advisory: agents also fail open on their own hook timeouts.
 //
-// The Gemini row describes what hawkbell sends, not all the agent can do:
-// Gemini CLI has a confirmation of its own, and hookio renders it when a
-// decision asks for it (hookio.Decision.Confirm). Nothing in this package
-// sets that, because a headless Gemini session would wait on the dialog for
-// ever; there is no setting to turn it on.
+// The Gemini row describes what hawkbell sends by default, not all the
+// agent can do: Gemini CLI has a confirmation of its own for a tool call,
+// and hookio renders it when a decision asks for it
+// (hookio.Decision.Confirm). guard.gemini_confirm (off by default) makes
+// the worker ask for it, for a rule's "ask" and for a rule's "block" that
+// guard.max_response turned into an "ask", on BeforeTool. It is opt-in
+// because the dialog holds the call until somebody answers: a
+// non-interactive Gemini session (gemini -p, a CI job) then waits for
+// ever. For the same reason it is never asked for when the "ask" only
+// stands in for a verdict: the supervisor's answer for a worker that was
+// killed or crashed, rules that could not be loaded, a payload that could
+// not be inspected, and an evaluation that ran out of time all stay
+// warnings. A prompt (BeforeAgent) has no such dialog and gets the
+// warning too. The decision "ask" is not in Gemini CLI's hook reference;
+// it was seen to work in Gemini CLI 0.71.1 (package hookio).
 //
 // A skill's command (Claude Code's PreSkillShellCommand, 2.1.332 and
 // later) is a shell command in the text of a skill or slash command, run
@@ -331,6 +375,15 @@
 //     shape depends on the event.
 //   - On Windows the worker is not tied to its supervisor by a job object;
 //     its own watchdog ends it at most one second after the hard deadline.
+//   - While another process holds the spool's lock, every call waits the
+//     250 ms after its answer and is not recorded, and a guard answer is
+//     itself up to 100 ms later (the state save waits that long for the
+//     same lock). Nothing reports this from the hook: its health record
+//     needs the same lock.
+//   - When many hooks run at once on a loaded machine, the supervisor's
+//     health record for a killed worker can miss the wait it shares with
+//     the second worker; the hook_recovered record is then the only trace
+//     of the timeout.
 //   - Codex runs no hook for text typed into a running process
 //     (write_stdin) and none for the code-mode "exec" wrapper itself; its
 //     hooks fire for the calls the wrapper's script makes. So guard cannot

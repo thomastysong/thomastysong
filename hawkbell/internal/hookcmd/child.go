@@ -1,6 +1,7 @@
 package hookcmd
 
 import (
+	"bytes"
 	"errors"
 	"io"
 	"os"
@@ -10,6 +11,15 @@ import (
 	"time"
 )
 
+// postReplyWait is how long a hook goes on once its answer is final. It is
+// one budget for everything that comes after the answer: the worker's own
+// appends and pruning (counted from its end marker), then the supervisor's
+// health records and the worker it starts to record a call whose first
+// worker died. Before it existed a worker that had answered kept the rest
+// of the deadline, so a spool lock held by another process cost the agent
+// the whole deadline on every call, with the answer long written.
+const postReplyWait = 250 * time.Millisecond
+
 // childResult is what became of one worker process.
 type childResult struct {
 	stdout   []byte // at most capOut+1 bytes
@@ -18,7 +28,12 @@ type childResult struct {
 	code     int    // exit code when exited normally; -1 otherwise
 	state    string // fixed-format description for health records
 	timedOut bool
-	startErr error
+	// finalAt is when the end marker of a framed reply was read; zero
+	// when none was. afterReply: the worker was killed because it was
+	// still running grace after that, not because the deadline passed.
+	finalAt    time.Time
+	afterReply bool
+	startErr   error
 }
 
 // selfExe is the binary the supervisor re-executes. On Linux
@@ -42,7 +57,15 @@ func selfExe(env Env) (string, error) {
 // the worker's environment (workerEnv); nil inherits this process's. It
 // uses os.StartProcess directly: the only program ever started is this
 // binary, so there is nothing for os/exec's path lookup to do.
-func runChild(exe string, argv, env []string, payload []byte, capOut int, deadline time.Time) (res childResult) {
+//
+// With grace > 0 the deadline is for the answer only. Once the reply's end
+// marker has been read the decision is final, and the worker gets grace
+// from that moment to append its records and exit, whether the deadline is
+// further away (it no longer keeps the rest of it) or nearer (an answer
+// given just inside a short guard deadline still gets its record written).
+// It is killed only after the marker, never before on that account. With
+// grace 0 the worker is killed at the deadline whatever it has written.
+func runChild(exe string, argv, env []string, payload []byte, capOut int, deadline time.Time, grace time.Duration) (res childResult) {
 	res.code = -1
 	inR, inW, err := os.Pipe()
 	if err != nil {
@@ -87,8 +110,15 @@ func runChild(exe string, argv, env []string, payload []byte, capOut int, deadli
 	type readDone struct {
 		b        []byte
 		complete bool
+		finalAt  time.Time
 	}
 	readCh := make(chan readDone, 1)
+	// finalCh is closed when the output read so far ends with the reply's
+	// end marker. Without a grace nothing waits on it.
+	var finalCh chan struct{}
+	if grace > 0 {
+		finalCh = make(chan struct{})
+	}
 	go func() {
 		var d readDone
 		defer func() {
@@ -101,6 +131,12 @@ func runChild(exe string, argv, env []string, payload []byte, capOut int, deadli
 			n, err := outR.Read(chunk)
 			if n > 0 && len(buf) <= capOut {
 				buf = append(buf, chunk[:min(n, capOut+1-len(buf))]...)
+			}
+			if n > 0 && d.finalAt.IsZero() && bytes.HasSuffix(buf, []byte(replyEnd)) {
+				d.finalAt = time.Now()
+				if finalCh != nil {
+					close(finalCh)
+				}
 			}
 			if err != nil {
 				d.b, d.complete = buf, errors.Is(err, io.EOF)
@@ -119,10 +155,7 @@ func runChild(exe string, argv, env []string, payload []byte, capOut int, deadli
 	timer := time.NewTimer(max0(time.Until(deadline)))
 	defer timer.Stop()
 	var st *os.ProcessState
-	select {
-	case st = <-waitCh:
-		res.exited = true
-	case <-timer.C:
+	kill := func() {
 		res.timedOut = true
 		_ = p.Kill()
 		// A process in uninterruptible sleep may not die at once; the
@@ -130,6 +163,39 @@ func runChild(exe string, argv, env []string, payload []byte, capOut int, deadli
 		select {
 		case st = <-waitCh:
 		case <-time.After(250 * time.Millisecond):
+		}
+	}
+	// answered: the worker's final reply has been read.
+	answered := func() bool {
+		select {
+		case <-finalCh:
+			return true
+		default:
+			return false
+		}
+	}
+	finish := func() {
+		after := time.NewTimer(grace)
+		defer after.Stop()
+		select {
+		case st = <-waitCh:
+			res.exited = true
+		case <-after.C:
+			res.afterReply = true
+			kill()
+		}
+	}
+	select {
+	case st = <-waitCh:
+		res.exited = true
+	case <-finalCh:
+		finish()
+	case <-timer.C:
+		// The deadline and the answer can arrive together.
+		if answered() {
+			finish()
+		} else {
+			kill()
 		}
 	}
 	if st != nil {
@@ -145,7 +211,7 @@ func runChild(exe string, argv, env []string, payload []byte, capOut int, deadli
 	// unless something inherited the descriptor; do not wait long for that.
 	select {
 	case d := <-readCh:
-		res.stdout, res.complete = d.b, d.complete
+		res.stdout, res.complete, res.finalAt = d.b, d.complete, d.finalAt
 	case <-time.After(100 * time.Millisecond):
 		outR.Close()
 		res.stdout, res.complete = nil, false

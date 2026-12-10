@@ -192,7 +192,7 @@ var fieldNotes = map[string]string{
 	"Check.AgentID":  "Catalog id of the agent the checked item belongs to.",
 	"Check.AssetID":  "asset.id of the inventory record that failed the check.",
 	"Check.Expected": "What the check requires, when it says (the scanner's file-owner check does).",
-	"Check.Actual":   "What was found: for an inventory rule, the evidence fields as name=value pairs separated by \"; \" (at most 512 bytes).",
+	"Check.Actual":   "What was found: for an inventory rule, the evidence fields as name=value pairs separated by \"; \" (at most 512 bytes). Identity fields (user.name, user.id, process.user, asset.owner) are left out: the account is in check.owner, which pseudonymize_users covers.",
 	"Check.Owner":    "Account the checked item belongs to.",
 	"Check.Remedy":   "What to do about it.",
 

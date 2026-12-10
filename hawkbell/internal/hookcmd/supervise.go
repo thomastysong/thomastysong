@@ -62,13 +62,29 @@ func supervise(stdin io.Reader, stdout io.Writer, o opts, env Env) int {
 		return s.fallback(stdout)
 	}
 	argv := workerArgs(o, cfgPath, env.PPID, t0, deadline, in)
-	res := runChild(exe, argv, workerEnviron(in), in.b, MaxReply+len(replyEnd), deadline)
+	res := runChild(exe, argv, workerEnviron(in), in.b, MaxReply+len(replyEnd), deadline, postReplyWait)
 	if res.startErr != nil {
 		s.note(ReasonWorkerStart, "worker could not be started")
 		return s.fallback(stdout)
 	}
 	clean := res.exited && res.code == exitOK
 	out, final := unframe(res.stdout)
+	if final && !res.finalAt.IsZero() {
+		// The worker has had part of the time after the reply already.
+		s.until = res.finalAt.Add(postReplyWait)
+	}
+	if !final && m.rules() && (res.timedOut || (!clean && workerReason(res.code) == ReasonWorkerCrash)) {
+		// A worker that evaluates rules appends its records after its
+		// answer, so one that was killed at the deadline or died before
+		// the answer has left none, and the daemon has nothing to detect
+		// from: switching the guard on would hide exactly the calls that
+		// are slow to judge. Once the reply is out (flush), a second
+		// worker records the payload without running any rule.
+		s.rerun = func(end time.Time) {
+			a := append(workerArgs(o, cfgPath, env.PPID, t0, end, in), "--record-only")
+			_ = runChild(exe, a, workerEnviron(in), in.b, MaxReply+len(replyEnd), end, 0)
+		}
+	}
 	reply, ok := validReply(out, MaxReply)
 	if ok && len(out) > 0 && !res.complete && !final {
 		ok = false // the pipe was abandoned: what was read may be a prefix
@@ -78,6 +94,8 @@ func supervise(stdin io.Reader, stdout io.Writer, o opts, env Env) int {
 		after = " after its reply"
 	}
 	switch {
+	case res.afterReply:
+		s.note(ReasonWorkerTimeout, "worker killed "+strconv.FormatInt(postReplyWait.Milliseconds(), 10)+"ms after its reply")
 	case res.timedOut:
 		s.note(ReasonWorkerTimeout, "worker killed at the "+strconv.FormatInt(deadline.Sub(start).Milliseconds(), 10)+"ms deadline"+after)
 	case !ok:
@@ -132,6 +150,12 @@ type supervisor struct {
 	t0      time.Time
 	payload []byte
 	notes   []healthNote
+	// until is when the time after the reply runs out (postReplyWait
+	// after a worker's final reply); zero until flush starts the clock.
+	until time.Time
+	// rerun, when set, starts a worker that only records the payload and
+	// waits for it until end at the latest (see supervise).
+	rerun func(end time.Time)
 }
 
 type healthNote struct{ reason, detail string }
@@ -174,10 +198,12 @@ func (s *supervisor) dialect() hookio.Dialect {
 	return nil
 }
 
-// healthWait bounds the health appends after the reply is written. Each
-// is one spool append, which waits for the spool's lock without a timeout
-// (spool.Append); any process of the user can hold that lock.
-const healthWait = 250 * time.Millisecond
+// healthWait bounds what the supervisor does after the reply is written:
+// it is postReplyWait, the one budget a hook has once its answer is final.
+// A health append is one spool append, which waits for the spool's lock
+// without a timeout (spool.Append); any process of the user can hold that
+// lock.
+const healthWait = postReplyWait
 
 // healthPending lets tests wait for appends the supervisor stopped waiting
 // for. Production never waits on it: the process exits.
@@ -188,25 +214,48 @@ func (s *supervisor) note(reason, detail string) {
 	s.notes = append(s.notes, healthNote{reason, detail})
 }
 
-// flush appends the noted health.error records to the user's spool when it
-// can, waiting at most healthWait. The reply has already been written, so
-// a slow or blocked spool delays only the exit, by a bounded amount, and
-// never what the agent was told.
+// flush does what is left once the reply has been written: it appends the
+// noted health.error records to the user's spool and, for a worker that
+// died before it could record the call, has the call recorded (rerun).
+// Both run side by side and share one wait, healthWait from now, or what
+// is left of it when a worker's final reply started the clock earlier. A
+// worker that answered and was then killed because it could not finish its
+// appends in that time has used all of it: the spool it waited for is the
+// one these appends need, so nothing more is started. A slow or blocked
+// spool therefore delays only the exit, by one bounded amount, and never
+// what the agent was told.
 func (s *supervisor) flush() {
-	if len(s.notes) == 0 {
+	notes, rerun := s.notes, s.rerun
+	s.notes, s.rerun = nil, nil
+	if len(notes) == 0 && rerun == nil {
 		return
 	}
-	notes := s.notes
-	s.notes = nil
+	end := s.until
+	if end.IsZero() {
+		end = time.Now().Add(healthWait)
+	}
+	if !time.Now().Before(end) {
+		return
+	}
 	done := make(chan struct{})
-	healthPending.Add(1)
-	go func() {
-		defer healthPending.Done()
-		defer close(done)
-		defer func() { _ = recover() }()
-		s.appendHealth(notes)
-	}()
-	t := time.NewTimer(healthWait)
+	if len(notes) == 0 {
+		close(done)
+	} else {
+		healthPending.Add(1)
+		go func() {
+			defer healthPending.Done()
+			defer close(done)
+			defer func() { _ = recover() }()
+			s.appendHealth(notes)
+		}()
+	}
+	if rerun != nil {
+		func() {
+			defer func() { _ = recover() }()
+			rerun(end)
+		}()
+	}
+	t := time.NewTimer(max0(time.Until(end)))
 	defer t.Stop()
 	select {
 	case <-done:

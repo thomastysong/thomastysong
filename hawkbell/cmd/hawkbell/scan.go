@@ -223,6 +223,7 @@ func (a *app) scan(ctx context.Context, cfg *config.Config, o scanOptions) (*sca
 	if err != nil {
 		return nil, err
 	}
+	markExcludedScanRepos(cfg, dres.Events)
 	p.Ingest(dres.Events...)
 	// The first Tick always writes a heartbeat; with --state it lands in
 	// the database, which is what keeps the Fleet policies' guard green.

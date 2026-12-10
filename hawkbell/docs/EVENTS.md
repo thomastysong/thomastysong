@@ -754,7 +754,7 @@ Check is one posture check result.
 | `scope` | [`Scope`](#scope-values) | when set | Scope is where a configuration item is declared. |
 | `subject` | string | when set | file path or setting key checked |
 | `expected` | string | when set | What the check requires, when it says (the scanner's file-owner check does). |
-| `actual` | string | when set | What was found: for an inventory rule, the evidence fields as name=value pairs separated by "; " (at most 512 bytes). |
+| `actual` | string | when set | What was found: for an inventory rule, the evidence fields as name=value pairs separated by "; " (at most 512 bytes). Identity fields (user.name, user.id, process.user, asset.owner) are left out: the account is in check.owner, which pseudonymize_users covers. |
 | `owner` | string | when set | Account the checked item belongs to. |
 | `remedy` | string | when set | What to do about it. |
 

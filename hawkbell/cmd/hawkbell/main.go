@@ -13,6 +13,9 @@
 //   - osquery starts extensions with --socket, --timeout and --interval and
 //     no command word; the binary also recognises the extension name it is
 //     installed under (hawkbell.ext, hawkbell.ext.exe).
+//
+// A third, `hawkbell` with no argument and a hook payload on stdin, is an
+// agent that lost the arguments of its hook registration (bareHookCall).
 package main
 
 import (
@@ -34,7 +37,29 @@ func main() {
 	if isExtension(os.Args) {
 		os.Exit(runExtension(args, os.Stderr))
 	}
+	if bareHookCall(args, os.Stdin, hookcmd.OSEnv()) {
+		os.Exit(0)
+	}
 	os.Exit(newApp().main(args))
+}
+
+// bareHookCall handles hawkbell started with no argument at all by an agent
+// that dropped the arguments of its hook registration (Claude Code before
+// 2.1.139 ignores a hook's "args"). Without it the usage below goes to
+// stderr with exit 2, which agents read as "block this action". It reports
+// true when stdin held a hook payload; the process then exits 0 with nothing
+// written. A terminal (or /dev/null) on stdin is a person: they get the
+// usage as before without anything being read, and so does any input that
+// is not a hook payload.
+func bareHookCall(args []string, stdin *os.File, env hookcmd.Env) bool {
+	if len(args) != 0 || stdin == nil {
+		return false
+	}
+	if fi, err := stdin.Stat(); err != nil || fi.Mode()&os.ModeCharDevice != 0 {
+		return false
+	}
+	hookcmd.Version = versionString()
+	return hookcmd.RunWithoutArguments(stdin, env)
 }
 
 // isHookCall reports whether args are an agent's hook call. `hawkbell hook

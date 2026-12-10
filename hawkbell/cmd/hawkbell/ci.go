@@ -130,6 +130,12 @@ func (a *app) ciExec(args []string) int {
 			return a.usageErr("ci exec", "no agent to hook (see --agents and --in-place)")
 		}
 	}
+	// What to register depends on the agent's release (Claude Code: the
+	// event of skills' shell commands from 2.1.332, nothing at all before
+	// 2.1.139, whose hooks would block every call). The runner's agent is a
+	// machine-wide installation or one in the real home, whichever config
+	// home the hooks go to.
+	o.Installed = hookReleases(a.ctx, cat, o.Agents, "", o.Home)
 	plans, err := hookinstall.PlanInstall(cat, o)
 	if err != nil {
 		return a.fail("ci exec", err)
@@ -137,6 +143,11 @@ func (a *app) ciExec(args []string) int {
 	res := ciResult{Command: pos}
 	for _, p := range plans {
 		res.Hooks = append(res.Hooks, planJSON{Agent: p.AgentID, Scope: p.Scope, Path: p.Path, Action: p.Action, Note: p.Note})
+		if p.Action == hookinstall.ActionUnsupported {
+			// Nothing is written for it, and the run goes on: the report
+			// would otherwise only say that no hook record was written.
+			a.warn("ci exec", "%s not hooked: %s", p.AgentID, clip(p.Note, 300))
+		}
 	}
 	if err := hookinstall.Apply(plans); err != nil {
 		return a.fail("ci exec", fmt.Errorf("installing hooks: %w", err))

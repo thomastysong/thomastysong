@@ -304,12 +304,11 @@ func setGuardModeYAML(src []byte) (out []byte, was string, err error) {
 }
 
 // loadsAsConfig decodes b the way config.Load does (unknown keys are
-// errors) and validates the result.
+// errors, and a document the YAML decoder panics on is an error too:
+// config.DecodeStrict) and validates the result.
 func loadsAsConfig(b []byte) error {
 	c := config.Default(platform.DefaultDirs().Data)
-	dec := yaml.NewDecoder(bytes.NewReader(b))
-	dec.KnownFields(true)
-	if err := dec.Decode(c); err != nil && !errors.Is(err, io.EOF) {
+	if err := config.DecodeStrict(b, c); err != nil {
 		return err
 	}
 	return c.Validate()
@@ -319,10 +318,10 @@ func loadsAsConfig(b []byte) error {
 // guard.mode set to advisory, and loads as a configuration in guard mode.
 func sameExceptGuard(before, after []byte) error {
 	var a, b map[string]any
-	if err := yaml.Unmarshal(before, &a); err != nil {
+	if err := unmarshalYAML(before, &a); err != nil {
 		return err
 	}
-	if err := yaml.Unmarshal(after, &b); err != nil {
+	if err := unmarshalYAML(after, &b); err != nil {
 		return fmt.Errorf("the edited configuration would not be valid YAML: %v", err)
 	}
 	if a == nil {
@@ -341,9 +340,7 @@ func sameExceptGuard(before, after []byte) error {
 		return errors.New("the configuration could not be edited without changing more than guard.mode")
 	}
 	c := config.Default(platform.DefaultDirs().Data)
-	dec := yaml.NewDecoder(bytes.NewReader(after))
-	dec.KnownFields(true)
-	if err := dec.Decode(c); err != nil && !errors.Is(err, io.EOF) {
+	if err := config.DecodeStrict(after, c); err != nil {
 		return err
 	}
 	if err := c.Validate(); err != nil {

@@ -51,7 +51,18 @@ func TestMain(m *testing.M) {
 }
 
 // installFault arms one crash class at one worker stage ("kind@stage").
+// With the prefix "first:" the fault is armed in the supervisor's first
+// worker only, not in the worker it starts to record the call afterwards
+// (--record-only).
 func installFault(spec string) {
+	if rest, ok := strings.CutPrefix(spec, "first:"); ok {
+		for _, a := range os.Args {
+			if a == "--record-only" {
+				return
+			}
+		}
+		spec = rest
+	}
 	kind, stage, _ := strings.Cut(spec, "@")
 	if kind == "nospace" {
 		appendRecord = func(*spool.Writer, *event.Event) error { return spool.ErrNoSpace }

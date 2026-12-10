@@ -86,9 +86,12 @@ func (g gemini) build(p obj, env map[string]string, raw []byte) ([]*event.Event,
 			setOutput(ev, map[string]any(resp))
 		}
 		// tool_response is {llmContent, returnDisplay, error?}; a present,
-		// non-empty error marks the failure.
+		// non-empty error marks the failure. A shell command that exits
+		// non-zero has no error: only the text for the model says so.
 		if errv, has := resp.raw("error"); has && leafText(errv) != "" {
 			ev.Outcome = failure(ev, leafText(errv), false)
+		} else if p.str("tool_name") == geminiShellTool {
+			ev.Outcome = geminiShellOutcome(resp)
 		} else {
 			ev.Outcome = &event.Outcome{Status: "ok"}
 		}

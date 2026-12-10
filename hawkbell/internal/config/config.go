@@ -107,6 +107,14 @@ type Guard struct {
 	Deadline Duration `yaml:"deadline"`
 	// MaxResponse caps what a rule may request: ask | block.
 	MaxResponse string `yaml:"max_response"`
+	// GeminiConfirm makes a rule's "ask" on a Gemini CLI tool call the
+	// agent's own confirmation dialog instead of a warning that lets the
+	// call proceed. Off by default: the dialog holds the call until
+	// somebody answers, and a non-interactive Gemini session (-p, CI) has
+	// nobody, so it waits for ever. It never applies to an "ask" that only
+	// stands in for a missing verdict (guard timeout, hook failure) and
+	// changes nothing for the other agents.
+	GeminiConfirm bool `yaml:"gemini_confirm"`
 }
 
 // Sources switches collectors on and off.

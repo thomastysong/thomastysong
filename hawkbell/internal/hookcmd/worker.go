@@ -28,9 +28,10 @@ const (
 	watchdogSlack = time.Second
 	// stdinGrace is how long past the hard deadline a worker still waits
 	// for its stdin to close, and for its spool appends. Under a supervisor
-	// neither ever waits (the supervisor writes the payload and closes the
-	// pipe; it kills the worker at the deadline); the bound is for a worker
-	// run by hand.
+	// neither ever waits that long (the supervisor writes the payload and
+	// closes the pipe; it kills the worker at the deadline, or
+	// postReplyWait after its answer); the bound is for a worker run by
+	// hand.
 	stdinGrace = watchdogSlack / 2
 
 	// Session state is saved under a lock with a bounded wait, retrying
@@ -90,6 +91,9 @@ type work struct {
 	// exclNotes are the excluded sessions whose note is to be written
 	// after the reply (exclude.go).
 	exclNotes []sessionID
+	// recovered is the configured mode when this worker only records for
+	// one that evaluated rules and did not finish (--record-only).
+	recovered string
 }
 
 // runWorker does the actual work of one hook invocation: parse, stamp,
@@ -103,6 +107,13 @@ func runWorker(stdin io.Reader, stdout io.Writer, o opts, env Env) int {
 	}
 	w.cfg, w.cfgErr = loadConfig(configPath(o))
 	w.m = modeOf(w.cfg)
+	if o.recordOnly {
+		// The agent already has the supervisor's answer. No rule is
+		// loaded and nothing is decided: whatever kept the first worker
+		// from finishing must not keep this one from writing the record.
+		w.recovered = w.m.String()
+		w.m.guard, w.m.detect = false, false
+	}
 	w.deadline = o.deadline
 	if w.deadline.IsZero() {
 		w.deadline = start.Add(hardDeadline(w.cfg, w.m))
@@ -344,6 +355,12 @@ func (w *work) baseLabels() map[string]string {
 		l[k] = v
 	}
 	l["hook_mode"] = w.m.String()
+	if w.recovered != "" {
+		// The mode the call ran in, and that this record comes from the
+		// second worker: it carries no decision and no rule ran for it.
+		l["hook_mode"] = w.recovered
+		l["hook_recovered"] = "1"
+	}
 	if w.cfgErr != nil {
 		l["hook_config"] = "invalid"
 	}
@@ -631,7 +648,8 @@ func rank(resp string) int {
 // could not run, or a payload too large or too deep to inspect, or one the
 // agent had not finished writing when the wait for stdin ran out, answers
 // "ask" on an event the agent gates: a guard that cannot look never turns
-// into an implicit allow (on Codex and Gemini an ask is only a warning; see
+// into an implicit allow (on Codex and Gemini an ask is only a warning,
+// unless guard.gemini_confirm asks for Gemini's dialog on a rule match; see
 // the package doc).
 func (w *work) decision(r evalResult, req *hookio.Request, anomaly string) hookio.Decision {
 	if !w.m.guard || req == nil {
@@ -647,6 +665,14 @@ func (w *work) decision(r evalResult, req *hookio.Request, anomaly string) hooki
 	case rules.ResponseAsk:
 		d.Action = hookio.ActionAsk
 	}
+	// guard.gemini_confirm: a rule's ask becomes Gemini CLI's own
+	// confirmation dialog (only that dialect reads Confirm, and only for a
+	// tool call). The dialog holds the call until somebody answers, so it
+	// is for a verdict only. When the engine ran out of time it answers
+	// "ask" by itself and names the rule it was about to evaluate; that
+	// ask, like the ones below, stands in for a verdict and stays a
+	// warning, as does any answer of an evaluation that timed out.
+	d.Confirm = d.Action == hookio.ActionAsk && w.cfg.Guard.GeminiConfirm && !r.timeout
 	if d.Action == hookio.ActionNone && req.Blocking {
 		switch {
 		case r.noRules:
@@ -705,8 +731,9 @@ func annotateDecision(evs, dets []*event.Event, d hookio.Decision, reply []byte,
 
 // appendBounded runs appendAll with a time bound. spool.Append waits for
 // the spool's lock without a timeout, and any process of the user can hold
-// that lock. A supervised worker has already answered and is killed at the
-// deadline; a worker run by hand gives up stdinGrace after it.
+// that lock. A supervised worker has already answered and is killed
+// postReplyWait after that; a worker run by hand gives up stdinGrace after
+// the deadline.
 func (w *work) appendBounded(evs []*event.Event, r evalResult) int {
 	return w.bounded(func() int { return w.appendAll(evs, r) })
 }

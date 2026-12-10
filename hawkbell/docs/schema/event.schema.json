@@ -251,7 +251,7 @@
         },
         "actual": {
           "type": "string",
-          "description": "What was found: for an inventory rule, the evidence fields as name=value pairs separated by \"; \" (at most 512 bytes)."
+          "description": "What was found: for an inventory rule, the evidence fields as name=value pairs separated by \"; \" (at most 512 bytes). Identity fields (user.name, user.id, process.user, asset.owner) are left out: the account is in check.owner, which pseudonymize_users covers."
         },
         "owner": {
           "type": "string",

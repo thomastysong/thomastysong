@@ -94,11 +94,17 @@ The spec asks for "a few ms". Of what remains, a supervised call is two
 starts of the 22.9 MB binary at about 4.3 ms each (the kill-switch row),
 plus about 1.3 ms of observe work (the unsupervised row minus the
 kill-switch row).
-The way to close most of the rest is still the slim launcher described
-below: a hook-only supervisor binary would start in about the empty Go
-program time, saving an estimated 2.5 to 3 ms per call. That is a second
-binary in packaging and in the hook command hookinstall writes, so it
-remains the integrator's decision. Until then, observe latency is a
+A supervisor-only launcher, the slim launcher described below, closes
+less of it than first estimated. A prototype of it saved about 1.8 ms per
+call, roughly 20% of the gap (300 interleaved runs against the same
+empty-hook control, observe 8.8 ms over the control). The worker it
+starts is still the full binary and pays that binary's start and package
+init. A slim binary that also runs observe mode itself, and starts the
+full binary only for guard, detect-in-hook and exclusions, saved about 3
+to 3.5 ms (a third to 40% of the gap) in the same comparison, at the
+price of a second copy of the observe path to keep in step. Either is a
+second binary in packaging and in the hook command hookinstall writes, so
+it remains the integrator's decision. Until then, observe latency is a
 recorded deviation.
 
 Guard mode stays far inside its 150 ms default deadline: p99 is 23 to
@@ -210,9 +216,12 @@ Measured remedies, outside this package:
   `hookio`, `spool`, `platform` and `event`; none of `shellx`, `classify`,
   `features`, `rules` or `privacy`. A separate small binary that runs the
   supervisor and re-executes the full binary as the worker would start in
-  about the empty-Go-program time, saving an estimated 1.5 to 3 ms per
-  supervised call. It costs a second binary in packaging and in the hook
-  command hookinstall writes, so it is the integrator's call.
+  about the empty-Go-program time. Measured on a prototype it saves about
+  1.8 ms per supervised call, roughly 20% of the gap to the empty hook:
+  only the supervisor's start gets cheaper, and the worker still pays the
+  full binary's (see "Against the spec budget (still open)" above for a
+  variant that saves more). It costs a second binary in packaging and in
+  the hook command hookinstall writes, so it is the integrator's call.
 
 ## Against the spec budget (open)
 

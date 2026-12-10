@@ -19,7 +19,7 @@ import (
 // The detail of each is fixed text or a number, never payload content.
 const (
 	ReasonWorkerStart   = "hook_worker_start"   // the worker could not be started
-	ReasonWorkerTimeout = "hook_worker_timeout" // the worker missed the hard deadline and was killed
+	ReasonWorkerTimeout = "hook_worker_timeout" // the worker missed the hard deadline (or the wait after its answer) and was killed
 	ReasonWorkerCrash   = "hook_worker_crash"   // the worker exited abnormally (Go fatal error, signal, panic)
 	ReasonBadReply      = "hook_bad_reply"      // the worker's stdout was not one complete JSON object under MaxReply
 	ReasonSpool         = "hook_spool"          // the worker could not append its records

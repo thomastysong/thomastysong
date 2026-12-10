@@ -98,6 +98,10 @@ type opts struct {
 	// when that was more than it passed on (over the cap). Its digest comes
 	// through the environment, never argv (child.go, envStdinSHA256).
 	stdinBytes int64
+	// recordOnly: the supervisor's first worker did not live to append
+	// its records (killed at the deadline, crashed); this one records what
+	// the agent sent and evaluates nothing.
+	recordOnly bool
 }
 
 // parseArgs reads `--name value` and `--name=value` forms. Unknown flags
@@ -140,6 +144,8 @@ func parseArgs(args []string) opts {
 			o.framed = true
 		case "stdin-cut":
 			o.stdinCut = true
+		case "record-only":
+			o.recordOnly = true
 		case "stdin-bytes":
 			o.stdinBytes, _ = strconv.ParseInt(next(), 10, 64)
 		}

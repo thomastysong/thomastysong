@@ -1152,8 +1152,11 @@ func k8sStdout(t *testing.T, evs []*event.Event) []string {
 // writes. Every record on the sensor's stdout must arrive parsed, tagged
 // hawkbell.<kind>, with its own timestamp as event time, a record longer
 // than the runtime's 16 KiB line limit put together again; the daemon's log
-// lines on stderr and other pods' logs must not arrive at all; a stdout
-// line that is not a record must be visible as hawkbell.parse_error. The
+// lines on stderr and other pods' logs must not arrive at all. A stdout
+// line that is not a JSON object (plain text, an array) must be visible as
+// hawkbell.parse_error with its text in "log"; a JSON object that is not a
+// record (no kind, or a kind outside the six) parses, loses "log" and
+// keeps the input tag hawkbell.k8s, as the fragment's header says. The
 // fragment once named the wrong key and parsed nothing: every line stayed
 // on the input tag as the runtime's envelope.
 func TestFluentBitKubernetesFragment(t *testing.T) {
@@ -1176,15 +1179,25 @@ func TestFluentBitKubernetesFragment(t *testing.T) {
 			}
 
 			stderr := `{"time":"2026-11-27T21:23:35.9Z","level":"INFO","msg":"hawkbell starting","kind":"detection","id":"stderr-line"}`
+			// Stdout lines that are not records, by where they must arrive.
+			const (
+				textLine   = "not json at all"
+				arrayLine  = `["an","array"]`
+				noKindLine = `{"msg":"json without a kind"}`
+				kindLine   = `{"kind":"note","id":"json-other-kind"}`
+			)
 			var body strings.Builder
 			body.WriteString(k8sFrame(format, "stderr", stderr, base))
 			for i, l := range lines {
 				body.WriteString(k8sFrame(format, "stdout", l, base.Add(time.Duration(i)*time.Second)))
 				if i == 2 {
 					body.WriteString(k8sFrame(format, "stderr", stderr, base))
-					body.WriteString(k8sFrame(format, "stdout", "not json at all", base))
+					for _, nr := range []string{textLine, arrayLine, noKindLine, kindLine} {
+						body.WriteString(k8sFrame(format, "stdout", nr, base))
+					}
 				}
 			}
+			const nonRecords = 4
 			logDir, stateDir := t.TempDir(), t.TempDir()
 			os.Chmod(logDir, 0o755)
 			k8sNode(t, logDir, "hawkbell", "hawkbell-node-sensor-x7k2p", "hawkbell", body.String())
@@ -1201,10 +1214,10 @@ func TestFluentBitKubernetesFragment(t *testing.T) {
 			defer rcv.stop()
 			start, _, logs := k8sFluentBit(t, logDir, stateDir, "pipeline:\n  outputs:\n"+httpOutput("all", "match: 'hawkbell.*'", port))
 			start()
-			waitFor(t, 60*time.Second, func() bool { return rcv.unique() >= len(evs)+1 }, func() string {
+			waitFor(t, 60*time.Second, func() bool { return rcv.unique() >= len(evs)+nonRecords }, func() string {
 				rcv.mu.Lock()
 				defer rcv.mu.Unlock()
-				return fmt.Sprintf("%d of %d records arrived; tags %v\n%s", len(rcv.ids), len(evs)+1, rcv.tags, logs())
+				return fmt.Sprintf("%d of %d records arrived; tags %v\n%s", len(rcv.ids), len(evs)+nonRecords, rcv.tags, logs())
 			})
 			time.Sleep(3 * time.Second) // anything that should not arrive has had its chance
 			rcv.mu.Lock()
@@ -1225,26 +1238,56 @@ func TestFluentBitKubernetesFragment(t *testing.T) {
 			if cmd, _ := tgt["command"].(string); cmd != long.Target.Command {
 				t.Errorf("the record split by the runtime arrived with a command of %d bytes, want %d", len(cmd), len(long.Target.Command))
 			}
-			var parseErrors int
-			for id, tag := range rcv.tags {
+			// The receiver keys a record without "id" by its "log" text (the
+			// json-file runtime keeps the line's newline there), and one
+			// with neither under "".
+			wantNonRecord := map[string]struct {
+				line, tag string
+				withLog   bool
+			}{
+				"parse_error:" + textLine:  {textLine, "hawkbell.parse_error", true},
+				"parse_error:" + arrayLine: {arrayLine, "hawkbell.parse_error", true},
+				"":                         {noKindLine, "hawkbell.k8s", false},
+				"json-other-kind":          {kindLine, "hawkbell.k8s", false},
+			}
+			idOf := map[string]string{}
+			for id := range rcv.ids {
+				idOf[strings.TrimRight(id, "\n")] = id
+			}
+			for key, w := range wantNonRecord {
+				id, ok := idOf[key]
+				if n := rcv.ids[id]; !ok || n != 1 {
+					t.Errorf("stdout line %s arrived %d times, want once", w.line, n)
+					continue
+				}
+				if tag := rcv.tags[id]; tag != w.tag {
+					t.Errorf("stdout line %s has tag %q, want %s", w.line, tag, w.tag)
+				}
+				rec := rcv.extra[id]
+				l, _ := rec["log"].(string)
 				switch {
-				case strings.HasPrefix(id, "parse_error:not json at all"):
-					parseErrors++
-					if tag != "hawkbell.parse_error" {
-						t.Errorf("the stdout line that is not a record has tag %q, want hawkbell.parse_error", tag)
-					}
-				case tag == "hawkbell.k8s" || tag == "hawkbell.parse_error" || id == "" || id == "stderr-line" || id == foreign.ID:
+				case w.withLog && strings.TrimRight(l, "\n") != w.line:
+					t.Errorf("stdout line %s arrived with log %q, want the line's text", w.line, l)
+				case !w.withLog && rec["log"] != nil:
+					t.Errorf("stdout line %s arrived with a log key: %v", w.line, rec)
+				}
+			}
+			if msg, _ := rcv.extra[""]["msg"].(string); rcv.ids[""] == 1 && msg != "json without a kind" {
+				t.Errorf("the record without id or log is not the JSON line without a kind: %v", rcv.extra[""])
+			}
+			for id, tag := range rcv.tags {
+				if _, ok := wantNonRecord[strings.TrimRight(id, "\n")]; ok {
+					continue
+				}
+				if tag == "hawkbell.k8s" || tag == "hawkbell.parse_error" || id == "stderr-line" || id == foreign.ID {
 					t.Errorf("arrived and should not have: tag %q id %q record %v", tag, id, rcv.extra[id])
 				}
 			}
-			if parseErrors != 1 {
-				t.Errorf("%d parse_error records, want 1", parseErrors)
-			}
-			if len(rcv.ids) != len(evs)+1 {
-				t.Errorf("%d distinct records arrived, want %d", len(rcv.ids), len(evs)+1)
+			if len(rcv.ids) != len(evs)+nonRecords {
+				t.Errorf("%d distinct records arrived, want %d", len(rcv.ids), len(evs)+nonRecords)
 			}
 			if !t.Failed() {
-				t.Logf("EVIDENCE kubernetes.yaml over a %s log: %d of %d stdout records parsed and tagged by kind (one stored by the runtime in 3 pieces), 1 unparsable stdout line on hawkbell.parse_error, 2 stderr lines and 2 other pods' logs not delivered", format, len(evs), len(evs))
+				t.Logf("EVIDENCE kubernetes.yaml over a %s log: %d of %d stdout records parsed and tagged by kind (one stored by the runtime in 3 pieces); plain text and a JSON array on hawkbell.parse_error with log; a JSON object without a kind and one with another kind on hawkbell.k8s without log; 2 stderr lines and 2 other pods' logs not delivered", format, len(evs), len(evs))
 			}
 		})
 	}

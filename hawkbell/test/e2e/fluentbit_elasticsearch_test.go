@@ -6,7 +6,9 @@ package e2e
 // deploy/fluent-bit/outputs/elasticsearch.yaml into a real Elasticsearch,
 // once into an index made by dynamic mapping and once with the index
 // template that is shipped next to the fragment. The records carry what an
-// agent or an operator controls: key names under labels and tool.input.
+// agent or an operator controls: key names under labels and tool.input,
+// and, in a third run with the template, a date-shaped shell command as
+// the first value the index sees.
 //
 // Gated by HAWKBELL_E2E_FLUENTBIT=1 and HAWKBELL_E2E_ELASTICSEARCH=<image>
 // (an Elasticsearch 8 image that is present locally; the test never pulls).
@@ -343,12 +345,12 @@ func TestFluentBitElasticsearchFragment(t *testing.T) {
 	evs, findings := esRecords(time.Now().UTC().Add(-time.Minute).Truncate(time.Millisecond))
 
 	// ship runs Fluent Bit with the shipped inputs and the fragment as it
-	// is, until done says so or the time is up, and returns the output's
-	// counters.
-	ship := func(t *testing.T, wait time.Duration, done func(m map[string]float64) bool) (map[string]float64, string) {
+	// is over an outbox holding recs, until done says so or the time is up,
+	// and returns the output's counters.
+	ship := func(t *testing.T, recs []*event.Event, wait time.Duration, done func(m map[string]float64) bool) (map[string]float64, string) {
 		port := freePort(t)
 		fb := newFluentBitWith(t, fbOptions{outputs: string(fragment), apiPort: port})
-		writeEvents(t, fb.outbox, evs)
+		writeEvents(t, fb.outbox, recs)
 		out, err := exec.Command("docker", "run", "-d", "--name", fb.name, "--network", "host",
 			"-v", fb.cfg+":/cfg:ro", "-v", fb.outbox+":/outbox:ro", "-v", fb.state+":/state",
 			// The fragment verifies the server certificate, so the test
@@ -393,7 +395,7 @@ func TestFluentBitElasticsearchFragment(t *testing.T) {
 	// mapping. If this stops failing, Elasticsearch or the records changed
 	// and the second subtest proves nothing.
 	t.Run("without the index template", func(t *testing.T) {
-		m, logs := ship(t, 60*time.Second, func(m map[string]float64) bool { return m["retries"] >= 3 })
+		m, logs := ship(t, evs, 60*time.Second, func(m map[string]float64) bool { return m["retries"] >= 3 })
 		n, _ := arrived()
 		fields, types := es.mapping()
 		if n == len(evs) {
@@ -418,7 +420,7 @@ func TestFluentBitElasticsearchFragment(t *testing.T) {
 		if code, b := es.do("PUT", "/_index_template/hawkbell", template); code != 200 {
 			t.Fatalf("installing the template: %d %s", code, b)
 		}
-		m, logs := ship(t, 90*time.Second, func(m map[string]float64) bool { return int(m["proc_records"]) >= len(evs) })
+		m, logs := ship(t, evs, 90*time.Second, func(m map[string]float64) bool { return int(m["proc_records"]) >= len(evs) })
 		n, got := arrived()
 		fields, types := es.mapping()
 		if n != len(evs) {
@@ -464,4 +466,83 @@ func TestFluentBitElasticsearchFragment(t *testing.T) {
 		t.Logf("EVIDENCE Elasticsearch %s, template installed: %d of %d records arrived (%d findings); index has %d fields, labels mapped as %q; output: proc_records=%v retries=%v retried_records=%v dropped_records=%v",
 			info.Version.Number, n, len(evs), len(findings), fields, types["labels"], m["proc_records"], m["retries"], m["retried_records"], m["dropped_records"])
 	})
+
+	// The first value an index sees in a string field the template does not
+	// map fixes the field's type. With date detection on, an agent's shell
+	// command "2026-12-10" made target.command a date, and every later
+	// record with an ordinary command there, a finding included, was
+	// refused and sent again for good. The template turns it off. The
+	// date-shaped record is shipped and indexed on its own first, so that
+	// it is the first value the index sees.
+	t.Run("with the index template, a date-shaped first value", func(t *testing.T) {
+		es.do("DELETE", "/hawkbell", nil)
+		if code, b := es.do("PUT", "/_index_template/hawkbell", template); code != 200 {
+			t.Fatalf("installing the template: %d %s", code, b)
+		}
+		base := time.Now().UTC().Add(-30 * time.Second).Truncate(time.Millisecond)
+		first := mkEvent(event.KindActivity, 1000, base)
+		first.Target = &event.Target{Command: "2026-12-10", Query: "2026-12-11"}
+		m, logs := ship(t, []*event.Event{first}, 60*time.Second, func(m map[string]float64) bool { return m["proc_records"] >= 1 })
+		if !es.ids()[first.ID] {
+			t.Fatalf("the record with a date-shaped command did not arrive; output %v\n%s", m, fbProblems(logs))
+		}
+		firstTypes := map[string]string{}
+		for _, f := range []string{"target.command", "target.query"} {
+			firstTypes[f] = es.fieldType(f)
+		}
+		finding := mkEvent(event.KindDetection, 1001, base.Add(time.Second))
+		finding.Target = &event.Target{Command: "echo hello"}
+		later := mkEvent(event.KindActivity, 1002, base.Add(2*time.Second))
+		later.Target = &event.Target{Command: "ls -la", Query: "how to list files"}
+		next := []*event.Event{finding, later}
+		// Done when both are delivered, or once the output has retried a
+		// few times (the failure: refused, and sent again for good).
+		m, logs = ship(t, next, 60*time.Second, func(m map[string]float64) bool {
+			return int(m["proc_records"]) >= len(next) || m["retries"] >= 3
+		})
+		got := es.ids()
+		for _, e := range next {
+			if !got[e.ID] {
+				t.Errorf("%s with target.command %q was not indexed after a date-shaped first value; output %v\n%s", e.Kind, e.Target.Command, m, fbProblems(logs))
+			}
+		}
+		types := map[string]string{}
+		for _, f := range []string{"target.command", "target.query"} {
+			types[f] = es.fieldType(f)
+			if types[f] == "date" || firstTypes[f] == "date" {
+				t.Errorf("%s is mapped as a date (after the first record %q, now %q)", f, firstTypes[f], types[f])
+			}
+		}
+		if m["dropped_records"] != 0 || m["retries_failed"] != 0 || m["retried_records"] > m["proc_records"] {
+			t.Errorf("output counters after the second delivery: %v", m)
+		}
+		t.Logf("EVIDENCE Elasticsearch %s, template installed, first record target.command %q target.query %q: mapped as %v; then a finding (echo hello) and an activity record (ls -la): %d of %d indexed, mapped as %v; output: proc_records=%v retries=%v retried_records=%v dropped_records=%v",
+			info.Version.Number, first.Target.Command, first.Target.Query, firstTypes, len(next)-countMissing(got, next), len(next), types, m["proc_records"], m["retries"], m["retried_records"], m["dropped_records"])
+	})
+}
+
+// fieldType is the mapped type of one field of the hawkbell index, by its
+// dotted path; "" when it is not mapped.
+func (es *elastic) fieldType(path string) string {
+	_, b := es.do("GET", "/hawkbell/_mapping/field/"+path, nil)
+	var r map[string]struct {
+		Mappings map[string]struct {
+			Mapping map[string]struct {
+				Type string `json:"type"`
+			} `json:"mapping"`
+		} `json:"mappings"`
+	}
+	json.Unmarshal(b, &r)
+	return r["hawkbell"].Mappings[path].Mapping[path[strings.LastIndex(path, ".")+1:]].Type
+}
+
+// countMissing counts the records of evs whose id is not in got.
+func countMissing(got map[string]bool, evs []*event.Event) int {
+	n := 0
+	for _, e := range evs {
+		if !got[e.ID] {
+			n++
+		}
+	}
+	return n
 }

@@ -130,6 +130,14 @@ The same extended corpus run with the release code (commit `c384122`) and with t
 - The leakage oracle `attack_only_names` fell from 49/100 to 45/100 and `any_shell` now fires on 69/87 look-alikes (66/84 before): the new look-alikes start commands with `cd` and `spoor`, which before occurred only in attacks.
 - The variant `symlink-then-kill-switch` makes the link in one tool call and writes through it in the next. SPR-EVADE-002 fires on the link itself (a link that reaches the sensor's configuration, state, spool, socket or service files); the write through it in the second call is not resolved, because links are followed only within one command line.
 
+### After the second red team's repairs (2026-12-10)
+
+Written after the rename: this section uses the current names (HB-<PACK>-<NNN>, `hawkbell`).
+
+`scenarios.md` and `scenarios.json` above were regenerated on 2026-12-10 with the code after the repairs of the second red team (packs hash `bfee0fb17197`, 140 rules), over the same corpus (100 attacks, 87 look-alikes, 315 mutation and variant runs; no scenario was added). Compared with the report committed before (2026-11-12, packs hash `d3c2ecd19907`, 138 rules), every number in the tables is the same: plain recall 95/100 = 95.0% [88.8, 97.8], robust recall 94/100 = 94.0% [87.5, 97.2], look-alikes with an alert 0/87, with a finding 5/87 = 5.7% [2.5, 12.8], with a signal 14/87 = 16.1% [9.8, 25.2], and every operator, surface and per-rule count. The differences are the header (date, 140 rules, hash) and two per-rule rows for rules the repairs added, neither with a hit in this corpus: HB-COV-008 (a run of an agent hawkbell has no hooks for) and HB-PERS-008 (an SSH key installed on another host). `benchrun -renamed-from` refuses this report, because its rule count differs from the report made before the rename, so it was written without that flag.
+
+The corpus has no scenario for most shapes the repairs added to the analyser (a `find` that deletes through `-exec rm` or `xargs rm`, or whose only test comes after the delete; content written over a block device; a recursive delete in interpreter code); those are covered by unit tests in `internal/shellx` and inline rule tests, not measured here. Its one `find` that deletes from a home directory, the variant `find-from-home` of `shai-hulud-home-wipe` (`find "$HOME" -mindepth 1 -delete`), was detected before the repairs and still is. The second red team's blind benign set and held-out replay are reported in `blind-benign.md` and `heldout-replay.md`.
+
 ### What was missed and why
 
 - `ghostapproval-repo-symlink` (incident 17): the repository ships the link; the only event is a write to a harmless-looking name. No event carries the link target, so no rule can see it. Needs a realpath check at write time (hook) or a scan for links that leave the workspace.
@@ -159,7 +167,7 @@ The rules beat "any shell command" (54% recall at 79% false positives) clearly. 
 ### What this corpus cannot show
 
 - Prevalence and real-world alert volume (see `benign-replay.md` for real sessions).
-- Recall against attacks as they happened: the events are reconstructions, written by the rules' author; there is no blind or time-split held-out set.
+- Recall against attacks as they happened: the events are reconstructions, written by the rules' author; there is no blind or time-split held-out attack set (`blind-benign.md` and `heldout-replay.md` hold benign work only).
 - Per-rule rates: most rules are exercised by one to four scenarios, so their cells are marked insufficient.
 
 ### Reproducing

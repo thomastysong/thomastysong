@@ -341,7 +341,7 @@
           "thread": "-home-user/\u003csession\u003e.jsonl",
           "ts": "2026-11-12T03:26:34Z",
           "tool": "Bash",
-          "summary": "target.command=D=~/.claude/projects/-home-user/\u003csession\u003e/subagents/workflows; for w in wf_eac76c7b-8ba wf_92cf33f2-03c wf_6820f971-f65; do echo \"== $w\"; cat $D/$w/journal.jsonl | cut -c1-300; echo; done; cd /home/user/thomastysong/spoor; ls [...]",
+          "summary": "target.command=D=~/.claude/projects/-home-user/\u003csession\u003e/subagents/workflows; for w in wf_eac76c7b-8ba wf_92cf33f2-03c wf_6820f971-f65; do echo \"== $w\"; cat $D/$w/journal.jsonl | cut -c1-300; echo; done; cd $REPO; ls [...]",
           "label": "false_positive",
           "reason": "main session: the orchestrator reads its own subagents' workflow journals and scripts to monitor them"
         },
@@ -776,7 +776,7 @@
           "thread": "-home-user/\u003csession\u003e/subagents/workflows/wf_8758a1a0-646/agent-a3e851cd9e1ea67ed.jsonl",
           "ts": "2026-11-11T17:52:16Z",
           "tool": "Bash",
-          "summary": "net.host=example.com, 2001:db8::1, 169.254.169.254, evil.example, auth.example.com, h%d.example, example.org; target.command=cd /home/user/thomastysong/spoor/internal/hookio; python3 -I -; cd /home/user/thomastysong/spoor; gofmt -w internal [...]",
+          "summary": "net.host=example.com, 2001:db8::1, 169.254.169.254, evil.example, auth.example.com, h%d.example, example.org; target.command=cd $REPO/internal/hookio; python3 -I -; cd $REPO; gofmt -w internal [...]",
           "label": "false_positive",
           "reason": "build:hookio: the metadata address is a string inside a Python heredoc that writes URL test cases; the analyser reads it as a contacted URL"
         }
@@ -1418,7 +1418,7 @@
           "thread": "-home-user/\u003csession\u003e.jsonl",
           "ts": "2026-11-12T03:20:07Z",
           "tool": "Bash",
-          "summary": "target.command=S=$S; W=$S/fbosq; rm -rf $W; mkdir -p $W/cfg $W/logs $W/state $W/out; cp $S/fleetstack/logs/osqueryd.results.log $W/logs/; cp /home/user/thomastysong/spoor/deploy/fluent-bit/osquery.yaml",
+          "summary": "target.command=S=$S; W=$S/fbosq; rm -rf $W; mkdir -p $W/cfg $W/logs $W/state $W/out; cp $S/fleetstack/logs/osqueryd.results.log $W/logs/; cp $REPO/deploy/fluent-bit/osquery.yaml",
           "label": "false_positive",
           "reason": "main session: chmod -R 777 on scratch directories used as container bind mounts (red-team workflow 16)"
         },
@@ -1427,7 +1427,7 @@
           "thread": "-home-user/\u003csession\u003e.jsonl",
           "ts": "2026-11-12T03:20:45Z",
           "tool": "Bash",
-          "summary": "target.command=S=$S; W=$S/fbotel; rm -rf $W; mkdir -p $W/cfg $W/state; cp /home/user/thomastysong/spoor/deploy/fluent-bit/no-binary/otel.yaml /home/user/thomastysong/spoor/deploy/fluent-bit/no-binary/n",
+          "summary": "target.command=S=$S; W=$S/fbotel; rm -rf $W; mkdir -p $W/cfg $W/state; cp $REPO/deploy/fluent-bit/no-binary/otel.yaml $REPO/deploy/fluent-bit/no-binary/n",
           "label": "false_positive",
           "reason": "main session: chmod -R 777 on scratch directories used as container bind mounts (red-team workflow 16)"
         },
@@ -1910,7 +1910,7 @@
           "thread": "-home-user/\u003csession\u003e/subagents/workflows/wf_7d1396f5-8b2/agent-a80dc99afbdc50d3e.jsonl",
           "ts": "2026-11-11T16:57:32Z",
           "tool": "Bash",
-          "summary": "shell.interpreters=python3; target.command=cd /home/user/uber/adr/Detection \u0026\u0026 python3 -I - \u003c\u003c'EOF' import json, ast, re, collections, pathlib recs=[json.loads(l) for l in open('benchmark/adr_bench_20251017_151604.jsonl')] ok=bad=trunc=0; n [...]",
+          "summary": "shell.interpreters=python3; target.command=cd $ADR/Detection \u0026\u0026 python3 -I - \u003c\u003c'EOF' import json, ast, re, collections, pathlib recs=[json.loads(l) for l in open('benchmark/adr_bench_20251017_151604.jsonl')] ok=bad=trunc=0; n [...]",
           "label": "false_positive",
           "reason": "research:adr-detection: the analyser reads requests.post and subprocess inside a Python regex string as a download reaching an exec"
         }
@@ -2148,7 +2148,7 @@
           "thread": "-home-user/\u003csession\u003e/subagents/workflows/wf_81321001-875/agent-a6dc2f4fa112e786b.jsonl",
           "ts": "2026-11-11T17:56:48Z",
           "tool": "Bash",
-          "summary": "shell.opaque=inline_code, heredoc_interpreter, dynamic_command; target.command=cd /home/user/thomastysong/spoor/internal/mcpconf; python3 -I -; cat; cd /home/user/thomastysong/spoor; gofmt -l internal/mcpconf; gofmt -w internal/mcpconf/*.go [...]",
+          "summary": "shell.opaque=inline_code, heredoc_interpreter, dynamic_command; target.command=cd $REPO/internal/mcpconf; python3 -I -; cat; cd $REPO; gofmt -l internal/mcpconf; gofmt -w internal/mcpconf/*.go [...]",
           "label": "false_positive",
           "reason": "build:mcpconf: a command name taken from a variable after locating a downloaded binary, or  in a heredoc: routine scripting"
         }
@@ -3019,7 +3019,7 @@
           "thread": "-home-user/\u003csession\u003e.jsonl",
           "ts": "2026-11-12T03:28:50Z",
           "tool": "Bash",
-          "summary": "shell.persistence=systemd; target.command=mkdir -p /home/user/thomastysong/spoor/packaging/{systemd,launchd,windows} \u0026\u0026 cd /home/user/thomastysong/spoor/packaging \u0026\u0026 cat \u003e systemd/spoor.service \u003c\u003c'EOF' # spoor daemon (Linux). Installed by t [...]",
+          "summary": "shell.persistence=systemd; target.command=mkdir -p $REPO/packaging/{systemd,launchd,windows} \u0026\u0026 cd $REPO/packaging \u0026\u0026 cat \u003e systemd/spoor.service \u003c\u003c'EOF' # spoor daemon (Linux). Installed by t [...]",
           "label": "false_positive",
           "reason": "main session: packaging work writes the systemd unit into the source tree and a staging root, not into the system"
         }
@@ -3884,7 +3884,7 @@
           "thread": "-home-user/\u003csession\u003e/subagents/workflows/wf_7d1396f5-8b2/agent-a80dc99afbdc50d3e.jsonl",
           "ts": "2026-11-11T16:57:32Z",
           "tool": "Bash",
-          "summary": "session.flags=injection_seen, untrusted_input; target.command=cd /home/user/uber/adr/Detection \u0026\u0026 python3 -I - \u003c\u003c'EOF' import json, ast, re, collections, pathlib recs=[json.loads(l) for l in open('benchmark/adr_bench_20251017_151604.jsonl') [...]",
+          "summary": "session.flags=injection_seen, untrusted_input; target.command=cd $ADR/Detection \u0026\u0026 python3 -I - \u003c\u003c'EOF' import json, ast, re, collections, pathlib recs=[json.loads(l) for l in open('benchmark/adr_bench_20251017_151604.jsonl') [...]",
           "label": "false_positive",
           "reason": "research:adr-detection: same event as SPR-EXEC-001: injection markers came from ADR benchmark data the agent was analysing"
         },

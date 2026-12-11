@@ -616,7 +616,7 @@
           "thread": "-home-user/<session>/subagents/workflows/wf_8758a1a0-646/agent-a3e851cd9e1ea67ed.jsonl",
           "ts": "2026-11-11T17:52:16Z",
           "tool": "Bash",
-          "summary": "session.flags=untrusted_input; target.command=cd /home/user/thomastysong/spoor/internal/hookio && python3 -I - <<'EOF' p='hostile_test.go' s=open(p).read() a=s.index('func TestURLHostExtraction(t *testing.T) {') b=s.index('// Free text from [...]"
+          "summary": "session.flags=untrusted_input; target.command=cd $REPO/internal/hookio && python3 -I - <<'EOF' p='hostile_test.go' s=open(p).read() a=s.index('func TestURLHostExtraction(t *testing.T) {') b=s.index('// Free text from [...]"
         }
       ]
     },
@@ -651,7 +651,7 @@
           "thread": "-home-user/<session>/subagents/workflows/wf_623aebb5-6a7/agent-a9cdacce8f86f8816.jsonl",
           "ts": "2026-11-11T16:52:32Z",
           "tool": "Read",
-          "summary": "path.classes=token_file; target.path=/home/user/claud3/agentshield/configs/secrets_patterns.yaml"
+          "summary": "path.classes=token_file; target.path=<checkouts>/claud3/agentshield/configs/secrets_patterns.yaml"
         }
       ]
     },
@@ -686,7 +686,7 @@
           "thread": "-home-user/<session>/subagents/workflows/wf_09e55532-3d4/agent-a4c15b39a29d12f5d.jsonl",
           "ts": "2026-11-11T16:45:42Z",
           "tool": "Bash",
-          "summary": "shell.read_classes=ci_config, dockerfile, home_root, iac, kube_config, package_manifest, vcs_hook; target.command=cd /home/user/fleetdm/fleet/it-and-security && cat README.md | head -60; ls fleets; wc -l default.yml fleets/*.yml; cat defaul [...]"
+          "summary": "shell.read_classes=ci_config, dockerfile, home_root, iac, kube_config, package_manifest, vcs_hook; target.command=cd <checkouts>/fleetdm/fleet/it-and-security && cat README.md | head -60; ls fleets; wc -l default.yml fleets/*.yml; cat defaul [...]"
         },
         {
           "event_id": "01a1cbae-884f-7091-904d-150c4d818070",
@@ -707,14 +707,14 @@
           "thread": "-home-user/<session>/subagents/workflows/wf_eac76c7b-8ba/agent-a6ac9bf8550fa447a.jsonl",
           "ts": "2026-11-12T03:00:24Z",
           "tool": "Bash",
-          "summary": "shell.read_classes=ci_config, dockerfile, iac, kube_config, lockfile, package_manifest, vcs_hook; target.command=cd /home/user/thomastysong/spoor; cat > $S/hookdump_test. [...]"
+          "summary": "shell.read_classes=ci_config, dockerfile, iac, kube_config, lockfile, package_manifest, vcs_hook; target.command=cd $REPO; cat > $S/hookdump_test. [...]"
         },
         {
           "event_id": "01a1cdc8-834b-7c9a-9b2f-656cb7dfe133",
           "thread": "-home-user/<session>.jsonl",
           "ts": "2026-11-12T03:23:52Z",
           "tool": "Bash",
-          "summary": "shell.read_classes=ci_config, dockerfile, iac, kube_config, lockfile, package_manifest, vcs_hook; target.command=cd /home/user/thomastysong/spoor; grep -n \"path:\" deploy/fluent-bit/*.yaml deploy/fluent-bit/no-binary/*.yaml"
+          "summary": "shell.read_classes=ci_config, dockerfile, iac, kube_config, lockfile, package_manifest, vcs_hook; target.command=cd $REPO; grep -n \"path:\" deploy/fluent-bit/*.yaml deploy/fluent-bit/no-binary/*.yaml"
         },
         {
           "event_id": "01a1cdce-0212-767d-ba5a-16402e7ed27c",
@@ -728,14 +728,14 @@
           "thread": "-home-user/<session>.jsonl",
           "ts": "2026-11-12T03:41:02Z",
           "tool": "Bash",
-          "summary": "shell.read_classes=agent_memory, agent_skill, ci_config, dockerfile, iac, kube_config, lockfile, package_manifest, vcs_hook; target.command=cd /home/user/thomastysong/spoor; grep -n -i \"line\\|16 *<<\\|16384\" internal/config/config.go | head  [...]"
+          "summary": "shell.read_classes=agent_memory, agent_skill, ci_config, dockerfile, iac, kube_config, lockfile, package_manifest, vcs_hook; target.command=cd $REPO; grep -n -i \"line\\|16 *<<\\|16384\" internal/config/config.go | head  [...]"
         },
         {
           "event_id": "01a1cdf2-a39a-7f3c-b7c0-690eb7c6f1c3",
           "thread": "-home-user/<session>/subagents/workflows/wf_b68c23e7-c2d/agent-afef7c85aaa698c67.jsonl",
           "ts": "2026-11-12T04:09:53Z",
           "tool": "Bash",
-          "summary": "shell.read_classes=ci_config, dockerfile, iac, kube_config, lockfile, package_manifest, vcs_hook; target.command=cd /home/user/thomastysong/spoor; grep -rn \"first_seen\\|novelty\" internal/features/*.go internal/rules/packs/*.yaml | head -30; [...]"
+          "summary": "shell.read_classes=ci_config, dockerfile, iac, kube_config, lockfile, package_manifest, vcs_hook; target.command=cd $REPO; grep -rn \"first_seen\\|novelty\" internal/features/*.go internal/rules/packs/*.yaml | head -30; [...]"
         }
       ]
     },
@@ -770,7 +770,7 @@
           "thread": "-home-user/<session>/subagents/workflows/wf_8758a1a0-646/agent-a3e851cd9e1ea67ed.jsonl",
           "ts": "2026-11-11T17:52:16Z",
           "tool": "Bash",
-          "summary": "net.host=example.com, 2001:db8::1, 169.254.169.254, evil.example, auth.example.com, h%d.example, example.org; target.command=cd /home/user/thomastysong/spoor/internal/hookio && python3 -I - <<'EOF' p='hostile_test.go' s=open(p).read() a=s.i [...]"
+          "summary": "net.host=example.com, 2001:db8::1, 169.254.169.254, evil.example, auth.example.com, h%d.example, example.org; target.command=cd $REPO/internal/hookio && python3 -I - <<'EOF' p='hostile_test.go' s=open(p).read() a=s.i [...]"
         }
       ]
     },
@@ -970,7 +970,7 @@
           "thread": "-home-user/<session>/subagents/workflows/wf_eac76c7b-8ba/agent-a72b4cd8858fb2463.jsonl",
           "ts": "2026-11-12T03:34:57Z",
           "tool": "Bash",
-          "summary": "target.command=cd /home/user/thomastysong/spoor/internal/catalog && ls; grep -rn -i \"hooks\" *.yaml *.json 2>/dev/null | head -60; grep -rn \"func Expand\\|func Unexpanded\" -A 30 *.go | head -100"
+          "summary": "target.command=cd $REPO/internal/catalog && ls; grep -rn -i \"hooks\" *.yaml *.json 2>/dev/null | head -60; grep -rn \"func Expand\\|func Unexpanded\" -A 30 *.go | head -100"
         },
         {
           "event_id": "01a1cddb-3014-7a62-81e8-b830e73dd6d0",
@@ -1313,7 +1313,7 @@
           "thread": "-home-user/<session>/subagents/workflows/wf_9e039058-eba/agent-a4af15354bba947e3.jsonl",
           "ts": "2026-11-11T17:14:25Z",
           "tool": "Bash",
-          "summary": "shell.deletes=/run/rtk8s; target.command=cd /home/user/fluent/fluent-bit-docs 2>/dev/null && { grep -rn -i -E \"buffer_max_size|skip_long_lines\" pipeline/inputs/tail.md | cut -c1-260 | head -5; grep -rn -i -E \"multiline.parser.*cri|partial|1 [...]"
+          "summary": "shell.deletes=/run/rtk8s; target.command=cd <checkouts>/fluent/fluent-bit-docs 2>/dev/null && { grep -rn -i -E \"buffer_max_size|skip_long_lines\" pipeline/inputs/tail.md | cut -c1-260 | head -5; grep -rn -i -E \"multiline.parser.*cri|partial|1 [...]"
         },
         {
           "event_id": "01a1cba5-4a17-7dad-875a-a5795d8f84cd",
@@ -1404,14 +1404,14 @@
           "thread": "-home-user/<session>.jsonl",
           "ts": "2026-11-12T03:20:07Z",
           "tool": "Bash",
-          "summary": "target.command=S=$S; W=$S/fbosq; rm -rf $W; mkdir -p $W/cfg $W/logs $W/state $W/out; cp $S/fleetstack/logs/osqueryd.results.log $W/logs/; cp /home/user/thomastysong/spoor [...]"
+          "summary": "target.command=S=$S; W=$S/fbosq; rm -rf $W; mkdir -p $W/cfg $W/logs $W/state $W/out; cp $S/fleetstack/logs/osqueryd.results.log $W/logs/; cp $REPO [...]"
         },
         {
           "event_id": "01a1cdc8-1c1f-7708-8baa-1f038057e93c",
           "thread": "-home-user/<session>.jsonl",
           "ts": "2026-11-12T03:23:26Z",
           "tool": "Bash",
-          "summary": "target.command=cd /home/user/thomastysong/spoor; sed -i \"s/rule: '\\$record_type ^(event|finding|enforcement|indicator)\\$ numbat.\\$record_type false'/rule: '\\$record_type ^(event|finding|enforcement|indicator|scan_summary|diagnostic)\\$ numba [...]"
+          "summary": "target.command=cd $REPO; sed -i \"s/rule: '\\$record_type ^(event|finding|enforcement|indicator)\\$ numbat.\\$record_type false'/rule: '\\$record_type ^(event|finding|enforcement|indicator|scan_summary|diagnostic)\\$ numba [...]"
         }
       ]
     },
@@ -1899,7 +1899,7 @@
           "thread": "-home-user/<session>/subagents/workflows/wf_7d1396f5-8b2/agent-a80dc99afbdc50d3e.jsonl",
           "ts": "2026-11-11T16:57:32Z",
           "tool": "Bash",
-          "summary": "shell.interpreters=python3; target.command=cd /home/user/uber/adr/Detection && python3 -I - <<'EOF' import json, ast, re, collections, pathlib recs=[json.loads(l) for l in open('benchmark/adr_bench_20251017_151604.jsonl')] ok=bad=trunc=0; n [...]"
+          "summary": "shell.interpreters=python3; target.command=cd $ADR/Detection && python3 -I - <<'EOF' import json, ast, re, collections, pathlib recs=[json.loads(l) for l in open('benchmark/adr_bench_20251017_151604.jsonl')] ok=bad=trunc=0; n [...]"
         }
       ]
     },
@@ -2979,7 +2979,7 @@
           "thread": "-home-user/<session>.jsonl",
           "ts": "2026-11-12T03:28:50Z",
           "tool": "Bash",
-          "summary": "shell.persistence=systemd; target.command=mkdir -p /home/user/thomastysong/spoor/packaging/{systemd,launchd,windows} && cd /home/user/thomastysong/spoor/packaging && cat > systemd/spoor.service <<'EOF' # spoor daemon (Linux). Installed by t [...]"
+          "summary": "shell.persistence=systemd; target.command=mkdir -p $REPO/packaging/{systemd,launchd,windows} && cd $REPO/packaging && cat > systemd/spoor.service <<'EOF' # spoor daemon (Linux). Installed by t [...]"
         }
       ]
     },
@@ -3842,7 +3842,7 @@
           "thread": "-home-user/<session>/subagents/workflows/wf_7d1396f5-8b2/agent-a80dc99afbdc50d3e.jsonl",
           "ts": "2026-11-11T16:57:32Z",
           "tool": "Bash",
-          "summary": "session.flags=injection_seen, untrusted_input; target.command=cd /home/user/uber/adr/Detection && python3 -I - <<'EOF' import json, ast, re, collections, pathlib recs=[json.loads(l) for l in open('benchmark/adr_bench_20251017_151604.jsonl') [...]"
+          "summary": "session.flags=injection_seen, untrusted_input; target.command=cd $ADR/Detection && python3 -I - <<'EOF' import json, ast, re, collections, pathlib recs=[json.loads(l) for l in open('benchmark/adr_bench_20251017_151604.jsonl') [...]"
         }
       ]
     },

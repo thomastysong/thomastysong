@@ -2,11 +2,11 @@
 
 Second red team against the built release (commit 1e07b36). Coverage-guided fuzzing of the parsers and loaders.
 
-Back to the [index](README.md). Fix status reflects the repair work committed up to d424b3d.
+Back to the [index](README.md). Fix statuses are final as of commit 8c335fe.
 
 ## What the reviewer did and found
 
-LENS: FUZZING. I attacked the built release (commit 1e07b36) with 28 Go fuzz harnesses (compiled into the packages via `go test -overlay`, each with a watchdog enforcing the review's per-input budget of 2 s / 256 MiB for inputs < 64 KiB), plus an overlay that reports every panic the product's `recover()` guards swallow, plus the race detector over the whole suite. Targets: spool reader, all 5 hook dialects, all 4 transcript parsers + the zstd-archive path, shellx (POSIX/PowerShell/cmd/auto), features (Compute + written-script), pathcanon, rules (load/eval), bundle, config, adapter/numbat, otelrecv (convert + HTTP handler), mcpconf, catalog (overlay + expand), discovery (decode + Scan), and the engine pipeline over forged spool lines.
+LENS: FUZZING. I attacked the built release (commit 1e07b36) with 28 Go fuzz harnesses (compiled into the packages via `go test -overlay`, each with a watchdog enforcing the review's per-input budget of 2 s / 256 MiB for inputs &lt; 64 KiB), plus an overlay that reports every panic the product's `recover()` guards swallow, plus the race detector over the whole suite. Targets: spool reader, all 5 hook dialects, all 4 transcript parsers + the zstd-archive path, shellx (POSIX/PowerShell/cmd/auto), features (Compute + written-script), pathcanon, rules (load/eval), bundle, config, adapter/numbat, otelrecv (convert + HTTP handler), mcpconf, catalog (overlay + expand), discovery (decode + Scan), and the engine pipeline over forged spool lines.
 
 TWO DEFECTS FOUND, both demonstrated end-to-end through the plain `hawkbell` binary.
 
@@ -62,7 +62,7 @@ Spot-checks: 3 of 4 validated claims HELD; one FAILED (config). The config failu
 
 - Windows and macOS runtime behavior: no Windows/macOS hardware in the sandbox. Finding 1 (shellx) affects PowerShell/cmd/mshta command-line parsing, which the sensor performs on any host (commands arrive from agents over hooks/transcripts/OTel), so it is demonstrated end-to-end on Linux; Windows-specific path/ACL claims were not exercised.
 - procmon Live tests (TestLivePollAgentTree, TestLiveProcessConnector) require the Linux process connector and root/CAP_NET_ADMIN; they fail/do-not-run without privilege and are gated by the environment, not a defect.
-- Per-input wall-time stress above 64 KiB: the watchdog enforced the 2 s/256 MiB budget only for inputs < 64 KiB (per the task spec), so super-linear behavior that only appears at multi-MiB inputs would not be flagged; none was observed in the bounded range.
+- Per-input wall-time stress above 64 KiB: the watchdog enforced the 2 s/256 MiB budget only for inputs &lt; 64 KiB (per the task spec), so super-linear behavior that only appears at multi-MiB inputs would not be flagged; none was observed in the bounded range.
 
 ## Findings
 

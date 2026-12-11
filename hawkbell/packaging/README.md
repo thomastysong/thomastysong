@@ -14,7 +14,7 @@ are fixed, because the systemd unit, the launchd plist, the Fleet scripts
 |---|---|---|
 | `systemd/hawkbell.service` | the Linux unit (hardening, `Group=hawkbell`, capability bounding set) | `systemd-analyze verify` (systemd 255): as shipped, on a host without the binary, its only message is `Command /usr/bin/hawkbell is not executable`; with `ExecStart` naming an existing binary it reports nothing (section "systemd-analyze verify (2026-11-12)" below). Installed by the packages below, never started under systemd ([docs/LIMITATIONS.md](../docs/LIMITATIONS.md)) |
 | `launchd/com.github.thomastysong.hawkbell.plist` | the macOS LaunchDaemon | no (no macOS host) |
-| `windows/install-service.ps1` | Windows service install/update/uninstall | no (no Windows host, no pwsh) |
+| `windows/install-service.ps1` | Windows service install/update/uninstall | under PowerShell 7.5 on Linux only, with stand-ins for the service manager, CIM, file ownership and Windows file locking (`packaging/winscripts_test.go`, when pwsh is installed; the Fleet scripts too); never on Windows |
 | `windows/hawkbell.wxs` | WiX v4 installer **sketch** | no: never compiled |
 | `linux/nfpm.yaml`, `linux/*.sh` | deb/rpm configuration and maintainer scripts | yes: built and installed, see below |
 | `macos/postinstall`, `macos/build-pkg.sh` | pkg post-install script, pkgbuild wrapper | syntax only (`-n` under sh, dash and bash); the hook step of `postinstall` runs on Linux in `TestUpgradeKeepsHookOptions` |
@@ -228,12 +228,29 @@ directory itself only (not inherited) plus read on `hawkbell.yaml`:
 `hawkbell hook` runs as the developer, reads `hawkbell.yaml` (an unreadable file
 silently means built-in defaults: no central guard mode, privacy profile or
 exclusions) and checks the kill switch file, while `state.db` inherits
-SYSTEM and Administrators only. The daemon gives each directory it creates
+SYSTEM and Administrators only. Before it sets those ACLs,
+`install-service.ps1` moves a data directory, `hawkbell.yaml` or kill
+switch file aside to `<name>.untrusted-<guid>`, with a warning, when it is
+a link or when neither SYSTEM, Administrators nor the account running the
+script owns it: a standard user can create `C:\ProgramData\hawkbell`
+before the first install and keep the right to change its ACL. It makes no
+recursive ACL or owner reset. The `hawkbell.wxs` sketch does not make that
+check: "both installers" above holds for the ACLs only. The daemon gives each directory it creates
 (outbox, spools, rule bundle and the rest) a protected ACL of its own,
 which the files in it inherit: SYSTEM and Administrators full control, plus
 Users read on the rule bundle and modify for each account on its own spool
 directory (internal/daemon/dirs_windows.go; compiled, not run on Windows).
+Between installs, `hawkbell doctor` checks the data directory,
+`hawkbell.yaml` and the kill switch: its `dirs` check fails when one of
+them is owned by an account other than SYSTEM or Administrators or grants
+write access to another account, and the daemon counts such objects in
+its heartbeat (`permissions.insecure`) (internal/daemon/dirstat_windows.go,
+internal/platform/winacl; compiled, not run on Windows).
 A tool that replaces `hawkbell.yaml` with a new file instead of writing it
 in place drops the Users grant; run the script again. The hook selection on update and the
 osquery extension copy (refreshed on update, unregistered on `-Uninstall`)
-follow the Linux scripts and the Fleet scripts.
+follow the Linux scripts and the Fleet scripts. An update writes the new
+binary to `hawkbell.exe.new` and renames it into place, only when the
+installed file differs from it. If anything fails after the service was
+stopped, the script starts it again. A changed command line is applied
+with a restart.

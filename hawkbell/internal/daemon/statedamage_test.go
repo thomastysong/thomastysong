@@ -440,21 +440,25 @@ func TestMoveAside(t *testing.T) {
 
 // A database made anew after damage gets every finding the outbox holds
 // only when nothing can have been purged: the damaged file's purge count
-// read as zero and no mark ever saw a purge. Otherwise only what follows
+// read as zero and no mark ever saw a purge. A purge the damaged file
+// counted after the last mark leaves it empty. Otherwise only what follows
 // the mark, as after a kill.
 func TestReplayIntoRecreatedDatabase(t *testing.T) {
 	cases := []struct {
 		name      string
 		recreated bool
 		oldPurges int64
-		purgedMk  bool // the mark on disk says a purge was seen
+		markPurge int64 // the purge count the mark on disk notes
+		purgedMk  bool  // the mark on disk says a purge was seen
 		want      []string
 	}{
-		{"recreated, never purged", true, 0, false, []string{"det-1", "det-2", "det-3"}},
-		{"not recreated", false, 0, false, []string{"det-3"}},
-		{"recreated, damaged file was purged", true, 2, false, nil},
-		{"recreated, purge count unreadable", true, -1, false, []string{"det-3"}},
-		{"recreated, an earlier database was purged", true, 0, true, []string{"det-3"}},
+		{"recreated, never purged", true, 0, 0, false, []string{"det-1", "det-2", "det-3"}},
+		{"not recreated", false, 0, 0, false, []string{"det-3"}},
+		{"recreated, damaged file was purged", true, 2, 2, false, nil},
+		{"recreated, purged after the last mark", true, 1, 0, false, nil},
+		{"recreated, purged again after the last mark", true, 3, 2, true, nil},
+		{"recreated, purge count unreadable", true, -1, 0, false, []string{"det-3"}},
+		{"recreated, an earlier database was purged", true, 0, 0, true, []string{"det-3"}},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -476,10 +480,7 @@ func TestReplayIntoRecreatedDatabase(t *testing.T) {
 			if !ok {
 				t.Fatal("no mark")
 			}
-			m.Purges, m.Purged = c.oldPurges, c.purgedMk
-			if c.oldPurges < 0 {
-				m.Purges = 0
-			}
+			m.Purges, m.Purged = c.markPurge, c.purgedMk
 			b, _ := json.Marshal(m)
 			if err := os.WriteFile(d.outboxMarkPath(), b, 0o600); err != nil {
 				t.Fatal(err)
@@ -493,10 +494,16 @@ func TestReplayIntoRecreatedDatabase(t *testing.T) {
 			defer fresh.Close()
 			d.store = fresh
 			d.carry = stateCarry{recreated: c.recreated, oldPurges: c.oldPurges}
+			skipped := d.board.get("state.replay_skipped_purge")
 			d.replayOutbox(ctx)
 			got := stateIDs(t, fresh)
 			if len(got) != len(c.want) {
 				t.Errorf("rows %v, want %v", got, c.want)
+			}
+			if c.recreated && c.want == nil {
+				if n := d.board.get("state.replay_skipped_purge"); n != skipped+1 {
+					t.Errorf("state.replay_skipped_purge %d, want %d", n, skipped+1)
+				}
 			}
 			for _, id := range c.want {
 				if _, ok := got[id]; !ok {

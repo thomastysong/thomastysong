@@ -139,11 +139,10 @@
 // answered when extraction ends, with no rule evaluated, Result.Timeout
 // set and ask if a guard rule could have applied. The deadline exists to
 // bound an agent's wait; a caller that nobody waits on sets a larger
-// Options.Deadline
-// (internal/engine uses 5 s outside hook mode) and should report a
-// Result.Timeout, because the skipped rules may have fired. Eval never
-// panics; an internal failure answers ask for an event a guard rule could
-// have decided.
+// Options.Deadline (internal/engine uses 5 s outside hook mode) and should
+// report a Result.Timeout, because the skipped rules may have fired. Eval
+// never panics; an internal failure answers ask for an event a guard rule
+// could have decided.
 //
 // Inventory rules (kind: inventory) produce posture.check failures instead
 // of detections. The check's "actual" text lists the rule's evidence

@@ -944,6 +944,13 @@ passed for `hawkbell.yaml` (standalone, with `hawkbell-inputs.yaml`) and
 for each of the four fragments included from a service section with
 `storage.path`.
 
+`TestFluentBitFragmentEmittersRestart` (test/e2e/fluentbit_emitters_test.go)
+repeats the SIGKILL rows for the four fragments. Before the kill it waits
+until the emitter's record counter in Fluent Bit's API shows all 500
+records. On 2026-12-10, with Fluent Bit 5.2.0: 300 of 300 for each
+fragment as shipped; 0 of 300 for each with the fragments as they were
+(memory emitter).
+
 Not run: a restart with the parse_error lines mixed into a stream of
 parsed records; `hawkbell.yaml` with Splunk and S3; the emitter's own
 buffer limits (`emitter_mem_buf_limit`) under a long outage; the
@@ -970,8 +977,12 @@ not records: `{"msg":"..."}`, `["an","array"]` and plain text.
 
 The sensor writes only records to its stdout and its own log lines to
 stderr, which the fragment drops, so neither kind of line is expected from
-it. Not run: `TestFluentBitKubernetesFragment` with a JSON line that is
-not a record (it feeds one line that is not JSON).
+it. `TestFluentBitKubernetesFragment` now feeds, in both formats, four
+stdout lines that are not records: plain text and `["an","array"]` arrive
+once each on `hawkbell.parse_error` with the line in `log`;
+`{"msg":"json without a kind"}` and `{"kind":"note","id":"json-other-kind"}`
+arrive once each on `hawkbell.k8s` without `log` (2026-12-10, Fluent Bit
+5.2.0: PASS for CRI and Docker json-file).
 
 ## Added 2026-12-10: Date detection
 
@@ -1017,9 +1028,17 @@ EVIDENCE Elasticsearch 8.15.3, template installed: 130 of 130 records arrived (3
 (53 fields where the run above found 42: the template now maps the
 timestamps, present in a record or not.)
 
+`TestFluentBitElasticsearchFragment` has a third subtest, "with the index
+template, a date-shaped first value". With the template installed it
+ships, on its own, an activity record with `target.command` `2026-12-10`
+and `target.query` `2026-12-11`, then a finding with `echo hello` and an
+activity record with `ls -la`. Elasticsearch 8.15.3 with the template as
+before: both fields `date`, 0 of 2 indexed, `retries` 3, `retried_records`
+3, `dropped_records` 0. With the template now: both `text`, 2 of 2
+indexed, `retries` 0.
+
 Not run: OpenSearch (no image at hand; its template has the same
-change); an index created under the earlier template and then reindexed;
-the e2e test with a date-shaped first value (it has none).
+change); an index created under the earlier template and then reindexed.
 
 ## Added 2026-12-10: No-binary records and the raw OpenTelemetry attributes
 
@@ -1067,6 +1086,17 @@ output's 4 records, without `__internal__`, compared equal), and
 missing" for each record: the rung's records have no `id`, so `id_key`
 gives them none. The sink answered Chronicle's ingestion requests with
 `{}`, which the output retried; the requests were counted as sent.
+
+`TestFluentBitNoBinaryAttributes` (test/e2e/fluentbit_nobinary_test.go)
+runs the rung with `http.yaml`, `splunk.yaml` and `otlp.yaml` unmodified in
+one Fluent Bit, over TLS to a local sink. It posts two exports shaped like
+Claude Code's `tool_result` (one activity, one HB-LITE-001 finding), each
+with four values only the raw export carries: a `user.email` attribute,
+an attribute of its own, and two more keys in `tool_parameters`. With
+`normalize.lua` as it was, all three outputs sent all four values. Now
+none does, and the normalized records arrive whole. In that run the
+resource attribute reached all three outputs and the scope attribute
+reached `http` and `opentelemetry`; this is reported, not asserted.
 
 Not run: `kafka.yaml` (no broker at hand); a running agent's export (the
 records were posted by a script); what a real destination indexes from
@@ -1129,3 +1159,15 @@ The emitter lines in that evidence held the cycle error before the change
 and only the two `info` lines now. A configuration copied from the
 earlier fragment keeps logging the line until its `match` is replaced
 with the `match_regex` above; it loses nothing.
+
+The Fluent Bit suite now fails on that line: `noEmitterCycle`
+(test/e2e/fluentbit_emitters_test.go) is called in
+`TestFluentBitStreamsTagsAndTime`, in each subtest of
+`TestFluentBitFragmentEmittersRestart` (before the kill and after the
+restart) and in `TestFluentBitKubernetesFragment`. With the earlier
+`hawkbell-inputs.yaml` (commit 69990b0), `TestFluentBitStreamsTagsAndTime`
+failed in 4 of 4 runs and the `hawkbell-inputs.yaml` subtest of
+`TestFluentBitFragmentEmittersRestart` failed on the line logged before the
+kill (none was logged after the restart). With the fragment now, the whole
+suite passed on 2026-12-10 with Fluent Bit 5.2.0 (14 tests, Elasticsearch
+not run, 459 s) and no such line in any log.

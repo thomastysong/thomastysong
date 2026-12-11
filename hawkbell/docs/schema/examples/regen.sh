@@ -15,7 +15,10 @@
 # /home are empty tmpfs mounts (the fake session below is the only agent
 # activity it can see), the process monitor sees only this run, and the host
 # name is "devbox". host_id is set in the run's configuration, so no real
-# machine id ends up in the examples. Nothing is written outside a temporary
+# machine id ends up in the examples. The rest of the file system is the
+# host's: an agent installed outside /root and /home (an npm prefix under
+# /opt, say) is still seen by the inventory scan and appears in the
+# inventory and posture records. Nothing is written outside a temporary
 # work directory ($TMPDIR), the output directory and the Go build cache.
 # KEEP=1 keeps the work directory (daemon logs, data directories).
 #

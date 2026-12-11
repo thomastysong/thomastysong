@@ -48,7 +48,8 @@ cited, from the design review in `docs/ASSUMPTIONS.md` or hawkbell's code):
   on the developer's machine, puts there) stay with each record: Fluent
   Bit 5.2.0 gives a processor no way to drop them. `http` and `s3` send
   them in `__internal__.group_attributes`, `splunk` as indexed fields
-  (with `host.name` as the event's host) and `opentelemetry` as the
+  (with `host.name` as the event's host; in the recorded runs its requests
+  held the resource attributes, not the scope's) and `opentelemetry` as the
   resource. `es`, `opensearch`, `loki`, `file`, `azure_logs_ingestion`
   (Sentinel) and `chronicle` sent the record alone; `kafka` was not run
   (`deploy/fluent-bit/VERIFIED.md`, "No-binary records and the raw

@@ -540,6 +540,17 @@ $ osqueryd -S "<the generated Linux opt-in query, with spoor_agent_processes rep
 
 ## Not verified here
 
+- **The queries as they are now**: on 2026-12-10 (commit d424b3d), after
+  every live run recorded in this file, each hawkbell policy and the
+  "hawkbell sensor unhealthy" label of the stock and fleetd profiles
+  gained an upper bound on the heartbeat (`heartbeat <=` now plus 300
+  seconds, so a heartbeat dated more than 5 minutes ahead does not count),
+  and their descriptions changed to say so. verify.sh was not run against
+  Fleet again. The changed queries are checked only by the unit tests of
+  `internal/fleetgen`: the text of the bound in every stock policy
+  (`TestDefaultsAreTheSpecWindows`) and the generated SQL run in SQLite
+  against harness databases (`emu_test.go`, `semantics_test.go`), none of
+  which holds a heartbeat dated in the future.
 - **fleetd profile and builtin profile**: the enrolled host runs plain
   osquery 5.19, which has no `ai_tools` table, so these were validated only
   by `fleetctl gitops --dry-run` (above) and the unit-test emulator with an
@@ -552,6 +563,12 @@ $ osqueryd -S "<the generated Linux opt-in query, with spoor_agent_processes rep
   and through the PowerShell 5.1 argument-passing model; `New-Service`,
   `Win32_Service.Change` and the `sc.exe` exit codes were not run), and the
   macOS branch of the shell scripts (`dseditgroup`, `launchctl`).
+  Since 2026-12-10, `packaging/winscripts_test.go` also runs the four
+  PowerShell scripts under PowerShell 7.5 on Linux, with stand-ins for the
+  service manager, CIM, `Start-Process`, the administrator check, file
+  ownership and Windows file locking (its 8 tests passed under PowerShell
+  7.5.4 on 2026-12-10); they have still not run on Windows or under
+  Windows PowerShell 5.1.
 - **fleetd/orbit**: the detached orbit restart, and orbit's handling of its
   own `extensions.load` (an `--extensions_autoload` flag only while the file
   is non-empty, `orbit/cmd/orbit/orbit.go` 1586-1603), were read from code,

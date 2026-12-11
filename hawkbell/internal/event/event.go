@@ -337,8 +337,13 @@ type Container struct {
 
 // Repo describes the source repository of the session's working directory.
 type Repo struct {
-	Root   string `json:"root,omitempty"`
-	Remote string `json:"remote,omitempty"` // credentials stripped
+	Root string `json:"root,omitempty"`
+	// Remote is the repository's URL, credentials stripped. It is written
+	// only when the agent's own telemetry reports it (Claude Code
+	// OpenTelemetry, vcs.repository.url.full). A remote hawkbell reads from
+	// a repository's files to apply privacy.exclude.repos is set only on
+	// records that are then dropped, and is never written.
+	Remote string `json:"remote,omitempty"`
 	Branch string `json:"branch,omitempty"`
 }
 

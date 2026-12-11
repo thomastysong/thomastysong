@@ -115,7 +115,11 @@
 // server key, and needs at least one entry that declares something to
 // launch), write.exec_keys (git exec-sink keys written to a git config:
 // core.fsmonitor, core.sshcommand, core.askpass, alias.shell, filter.clean,
-// credential.helper (an absolute program) ...); output.markers, output.hidden_unicode,
+// credential.helper (a helper given by its absolute path, other than a
+// plain git-credential-* program outside temporary directories and .git),
+// credential.helper.shell (a "!" helper other than the ones the GitHub and
+// GitLab command-line tools and the AWS CLI write) ...; GitExecKeys);
+// output.markers, output.hidden_unicode,
 // output.secret_kinds, output.untrusted (the result of a web fetch or
 // search, an MCP or browser tool, a read under node_modules, vendor,
 // Downloads or tmp, `gh issue|pr view`, `gh api`, or a shell download) and

@@ -27,8 +27,11 @@
 //     notices the new file by its identity and opens it.
 //   - Row caps on every table (RowCaps). ATC materialises the whole table for
 //     every query, whatever the WHERE clause: about 12 MB of osquery memory
-//     per 10,000 rows, and the watchdog kills the worker near 300,000. The
-//     oldest rows are evicted in the transaction that would exceed a cap.
+//     per 10,000 rows, and the watchdog kills the worker near 300,000.
+//     Rows beyond a cap are evicted in the transaction that added them:
+//     the oldest first, except that the rows a shipped Fleet policy fails
+//     on go last, and the detections table drops an account's rows beyond
+//     its newest share before anyone else's (evict.go).
 //   - Timestamps are fixed-width RFC 3339 UTC strings (TimeFormat), because
 //     every ATC column is TEXT and only fixed-width strings compare
 //     correctly as text. An unset time is the empty string.

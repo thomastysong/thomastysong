@@ -305,7 +305,10 @@
 //     refreshed at most hourly while records keep coming, and deleted with
 //     the other session state retention.spool after its last write. No
 //     note is written for an account exclusion, and none is read or
-//     written while no path or repository is excluded.
+//     written while no path or repository is excluded. While any path or
+//     repository exclusion is configured, a note keeps its session
+//     excluded even when the exclusion that wrote it has since been
+//     removed (exclude.go dropExcluded): it errs on the private side.
 //   - An excluded record gets no guard decision, in a session that is
 //     noted as excluded as well: the reply is empty and the agent proceeds.
 //     Exclusion is a decision not to look, so a session that began in an
@@ -359,8 +362,11 @@
 // content, as the spool contract requires, for the daemon to re-detect.
 // Health records from the supervisor and findings from in-hook detection
 // are also appended, but the daemon's spool reader accepts only activity
-// from a user-writable spool and counts the rest as forged_kind; they are
-// meant for daemonless consumers (Fluent Bit on the spool, `hawkbell ci`).
+// from a user-writable spool and counts the rest as forged_kind. It reads
+// every line it accepts as source hook, and counts a line that states
+// another source as forged_source (spool reader.go). The health records
+// and findings are meant for daemonless consumers (Fluent Bit on the
+// spool, `hawkbell ci`).
 // A daemonless shipper must not ship activity-*.ndjson from the spool: those
 // lines are pre-redaction and carry local content.
 //

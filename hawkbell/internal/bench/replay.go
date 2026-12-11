@@ -382,8 +382,11 @@ func relTo(roots []string, p string) string {
 	return filepath.Base(p)
 }
 
-// sampleHits keeps every labelled hit (up to a cap) and n evenly spaced
-// unlabelled ones, and counts labels over the kept samples.
+// sampleHits keeps every labelled hit (up to a cap) and visits n evenly
+// spaced positions over all hits, keeping the unlabelled hit at each; a
+// position that holds a labelled hit adds nothing, so fewer than n
+// unlabelled hits can be kept and one between the positions is not shown.
+// It counts labels over the kept samples.
 func sampleHits(rule string, hits []hitRef, byID map[string]replayEvent, labels map[string]Label, n int, aliases []Alias) ([]ReplaySample, map[string]int) {
 	var out []ReplaySample
 	counts := map[string]int{}

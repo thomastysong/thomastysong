@@ -610,3 +610,58 @@ The difference is within the noise of a busy machine: the change adds no
 cost that shows at this resolution. No run exited non-zero, every record
 was written, and no spool had a `hook_worker_timeout` record or an
 unlocked file.
+
+## Long command lines (2026-12-10, before and after the shell analysis budgets)
+
+Some long command lines used to cost the shell analysis seconds of CPU: a
+long working directory joined to every operand, a long value expanded at
+every use, or such a line run through `eval` again and again. The
+analysis now has deterministic budgets for its work, for the directories
+it joins to operands and for the values it expands
+(`internal/shellx/core.go`; they went in with commit d855918, together
+with other analyser changes). The figures below were taken on the build
+with the budgets and on the build before it, both built `CGO_ENABLED=0
+-trimpath -ldflags '-s -w'`, on the shared 4-vCPU build machine.
+
+Hook latency, `tools/hooklatency` -n 300 with
+`internal/hookio/testdata/claude/PreToolUse.json`, the build before the
+budgets passed as `-alt` so both run in the same rounds. Machine load was
+not recorded, so compare the two columns of a row only. p50 / p90 / p99 in
+ms, direct exec:
+
+| case | with the budgets | before |
+|---|---|---|
+| observe, supervised | 7.74 / 9.56 / 12.07 | 8.19 / 10.48 / 12.14 |
+| guard, supervised | 12.93 / 15.97 / 19.00 | 13.26 / 15.94 / 19.85 |
+| detect-in-hook, supervised | 15.50 / 19.38 / 23.68 | 15.59 / 19.30 / 23.17 |
+| kill switch | 3.30 / 3.96 / 5.10 | 3.17 / 3.95 / 5.30 |
+
+For an ordinary command the difference is within noise; none of the 9,000
+runs exited non-zero.
+
+CPU time (user plus system) of one `hawkbell detect` process over a spool
+file holding the hook record of one command line, one run of each:
+
+| command line | bytes | before | with the budgets |
+|---|---|---|---|
+| `npm test` (control) | 8 | 0.05 s | 0.05 s |
+| `cd` to an 8 KB path, then `rm` with 11,000 operands `f` | 30,007 | 3.04 s | 0.11 s |
+| the same with 3,700 distinct file names | 33,906 | 4.77 s | 0.23 s |
+| `cd` to a 30 KB path, then `rm` with 110,000 operands `f` | 250,007 | 5.40 s | 0.12 s |
+| `X=` an 8 KB path, then `rm` with 7,000 operands `$X/a` | 43,006 | 2.31 s | 0.25 s |
+| the 8 KB `cd` and `rm` line in a variable, `eval` 5 times | 30,066 | 6.36 s | 0.12 s |
+| the same, `eval` 20 times | 30,231 | 22.31 s | 0.20 s |
+| `cd d;>f` 25,000 times | 199,999 | 3.92 s | 0.53 s |
+
+A later commit (06e2148) also charges text that is analysed again
+(`eval`, `sh -c`, decoded payloads) to the work budget, so these are not
+the figures of the code as it is now. The worst case measured after that
+change, and the costs the budgets do not bound (rule regexes and path
+classification over long path lists), are in
+[docs/LIMITATIONS.md](../../docs/LIMITATIONS.md). The guard deadline
+(`guard.deadline`, 150 ms by default) counts shell analysis in: an event
+whose analysis alone outlasts it has no rule evaluated
+([internal/rules/doc.go](../rules/doc.go)). In the hook the supervisor
+waits no longer than that deadline from its own start, so a worker still
+analysing is killed, the agent gets "ask" on an event it gates, and a
+second worker records the call without rules ([doc.go](doc.go)).

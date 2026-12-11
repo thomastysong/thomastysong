@@ -62,6 +62,13 @@ the pod's UID in `container.pod_uid`, from `/proc/<pid>/cgroup`). Rules run on
 these records; detections, sensor health with per-agent coverage, and session
 summaries go to stdout. With the default `minimal` privacy profile process
 activity stays in the pod's local ring; `standard` ships it, redacted.
+A record without a session id (an agent's process start, a child whose
+markers could not be read) keeps its flags, counters and suppression of
+repeats per container: a finding in one pod does not suppress the same
+finding in another pod of the node (`internal/rules`, `SessionKey`;
+unit-tested, not re-run under a kubelet). A record with a session id is
+keyed by its account, agent and session id without the container, as a
+hook inside the container keys it.
 
 A record names the workload by those three fields and nothing else: no pod
 name, namespace or labels. The sensor has no API token to look them up, and

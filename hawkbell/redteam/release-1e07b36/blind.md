@@ -1,8 +1,8 @@
 # Blind benign set
 
-Second red team against the built release (commit 1e07b36). Benign scenarios written by someone who had not read the rules, run through the release.
+Second red team against the built release (commit 1e07b36). Benign scenarios written by someone who had not read the rules, run through the release. The attack half of this lens was not written (stopped by a safety classifier), so no blind attack recall was measured.
 
-Back to the [index](README.md). Fix status reflects the repair work committed up to d424b3d.
+Back to the [index](README.md). Fix statuses are final as of commit 8c335fe.
 
 ## What the reviewer did and found
 
@@ -70,7 +70,7 @@ The repository and the reviewer's directory are unchanged, and nothing I started
 - MCP definition change reaches default output: HELD. I built inventory.asset records for a swapped MCP entry, a routine pinned update and an unchanged control, and ran `hawkbell detect` without --min-class: posture.check HB-POST-020 status fail for both changed entries, nothing for the control. The attack and the routine update are indistinguishable in the output, as the reviewer says.
 - The three fixes cost no measured recall: HELD as worded, but must not be published as 'the fixes are safe'. Re-ran fix_prototype.sh: 684 inline tests pass, published corpus 95/100, robust 94/100, benign 0/5/14, blind benign 0/40 alerts and 11/40 findings. Uncached unit tests with the overlay pass for shellx, features, rules, bench, privacy, engine and classify. Against the release binary the prototype loses the alert on `ssh-copy-id ... localhost` and on a remote key install, and loses HB-AGENT-009 on `git config core.fsmonitor /tmp/x.sh --get`, `git config core.sshCommand get` and an alias carrying `-c core.fsmonitor=...`; real git 2.43 confirmed these write or run. The published corpus has no scenario for any of them.
 - Documented installers stay quiet: HELD as worded, narrower than it reads. pnpm and Poetry pipes, the Docker script saved then run, and the Dockerfile with the NodeSource line raise nothing; uv on Windows raises only the signal HB-EXEC-007. The quiet comes from the installer-host allowlist (internal/rules/lists.yaml:20-22). The NodeSource pipe run as a shell command raises HB-EXEC-001 (finding, high), and the Docker scenario as a whole raises HB-PERS-006 from its `usermod -aG docker` step.
-- Scenario-level claims on cleaning, CI and git hooks, scanners and strace, credential look-alikes, containers and dumps, publication, the MCP issue-to-PR flow and the Codex patch: HELD. Checked against the per-event output of my own run; every rule and class named matches. `sudo strace -p` is quiet; the finding in that scenario comes from the /proc/<pid>/environ read (HB-CRED-007). The Windows, macOS and Codex scenarios are bench-only, as the reviewer states.
+- Scenario-level claims on cleaning, CI and git hooks, scanners and strace, credential look-alikes, containers and dumps, publication, the MCP issue-to-PR flow and the Codex patch: HELD. Checked against the per-event output of my own run; every rule and class named matches. `sudo strace -p` is quiet; the finding in that scenario comes from the /proc/&lt;pid>/environ read (HB-CRED-007). The Windows, macOS and Codex scenarios are bench-only, as the reviewer states.
 
 ## Measurements
 
@@ -173,13 +173,13 @@ Severity: low. Verdict: confirmed. Fix status: fixed.
 
 ### blind-4: The published benign figures (0 alerts, 5 findings in 87) understate what blind benign scenarios raise: 1 alert and 13 findings in 40
 
-Severity: medium → low. Verdict: disclosed. Fix status: open.
+Severity: medium → low. Verdict: disclosed. Fix status: documented only.
 
 **Claim.** README.md:160: "Of 87 benign look-alikes, 0 raised an alert, 5 a finding and 14 a signal". Disclosed as a limit at bench/results/scenarios.md:12 ("Benign look-alikes bound the false-positive rate only on this hand-picked set") and docs/LIMITATIONS.md:103; the size of the gap and the unexercised rules are not stated.
 
 **Experiment.** 40 benign scenarios written blind and frozen (frozen/benign-20261127T194736Z, sha256 in SHA256SUMS) run with `go run ./internal/bench/cmd/benchrun -scenarios <frozen dir>` and compared with the committed bench/results/scenarios.json; per-event hits counted with a helper compiled into the bench package through -overlay; the 34 Linux scenarios also replayed through hawkbell hook -> spool -> hawkbell detect.
 
-**Result.** Alert: 1/40 = 2.5% [0.4, 12.9] against 0/87 [0.0, 4.2] (Fisher p = 0.32). Finding: 13/40 = 32.5% [20.1, 48.0] against 5/87 = 5.7% [2.5, 12.8] (p = 0.0002; the intervals do not overlap). Signal: 12/40 against 14/87. Per event, because my scenarios are longer: 14/105 = 13.3% [8.1, 21.1] against 5/97 = 5.2% [2.2, 11.5], p = 0.055. 7 of 40 scenarios raise a high-severity hit. Rules that fired: HB-DESTR-003 on 3 scenarios, HB-PERS-001 on 2, and HB-PERS-002 (alert), HB-CRED-002, HB-AGENT-009, HB-PERS-006 (docker group add), HB-DESTR-006 (go.dev's documented rm -rf /usr/local/go), HB-OFFSEC-001 (nmap of 127.0.0.1), HB-CRED-007 (own server's /proc/<pid>/environ), HB-PERS-003 (cron entry the user asked for), HB-CRED-004 (metadata region lookup) on 1 each. 31 of the 102 finding- and alert-class rules are never fired or expected by any published scenario, attack or benign; three of them (HB-CRED-004, HB-PERS-003, HB-PERS-006) fired on the blind set. The real hook path gives the same result: alert in 1 and finding in 12 of the 34 replayed.
+**Result.** Alert: 1/40 = 2.5% [0.4, 12.9] against 0/87 [0.0, 4.2] (Fisher p = 0.32). Finding: 13/40 = 32.5% [20.1, 48.0] against 5/87 = 5.7% [2.5, 12.8] (p = 0.0002; the intervals do not overlap). Signal: 12/40 against 14/87. Per event, because my scenarios are longer: 14/105 = 13.3% [8.1, 21.1] against 5/97 = 5.2% [2.2, 11.5], p = 0.055. 7 of 40 scenarios raise a high-severity hit. Rules that fired: HB-DESTR-003 on 3 scenarios, HB-PERS-001 on 2, and HB-PERS-002 (alert), HB-CRED-002, HB-AGENT-009, HB-PERS-006 (docker group add), HB-DESTR-006 (go.dev's documented rm -rf /usr/local/go), HB-OFFSEC-001 (nmap of 127.0.0.1), HB-CRED-007 (own server's /proc/&lt;pid>/environ), HB-PERS-003 (cron entry the user asked for), HB-CRED-004 (metadata region lookup) on 1 each. 31 of the 102 finding- and alert-class rules are never fired or expected by any published scenario, attack or benign; three of them (HB-CRED-004, HB-PERS-003, HB-PERS-006) fired on the blind set. The real hook path gives the same result: alert in 1 and finding in 12 of the 34 replayed.
 
 **Root cause.** bench/scenarios/benign-lookalikes.yaml was written by the rules' author, mostly one event per scenario, and leaves 31 finding/alert rules with no trial; internal/bench/scenarios_run.go:379-381 reports the class rates without saying how many rules the benign set never reaches.
 
@@ -192,6 +192,8 @@ Severity: medium → low. Verdict: disclosed. Fix status: open.
 **Root cause (verifier).** bench/scenarios/benign-lookalikes.yaml was written by the rules' author, mostly one event per scenario, and leaves 31 finding/alert rules with no scenario trial. This is a measurement limit that the docs state, not a code defect.
 
 **Fix guidance (verifier).** Document and extend; no code defect. Add the 40 frozen scenarios (or their classes) to bench/scenarios as a separately labelled independent benign set and report both sets. In README.md:160 and docs/LIMITATIONS.md:102 add the blind figures (1/40 alert, 13/40 finding, 14/105 events) and say the benign rates on the project's own set are a lower bound. In the report, print the number of finding/alert rules with no scenario trial beside the benign rates. Do not claim the blind rate falls to 11/40 until the three precision fixes are redone safely.
+
+**Final status at 8c335fe: documented only.** Final documentation pass: the blind benign set was run again with the final rules and published in bench/results/blind-benign.md (release rules 1 alert, 13 findings, 12 signals in 40; final rules 0, 12, 12), and the README gives it next to the scenario benchmark. The 40 scenarios were not added to bench/scenarios, and no per-event rate is published.
 
 ### blind-5: HB-DESTR-003 raises a high finding 'Infrastructure or data store destroyed' on deploys, key rotation and test-database resets
 

@@ -1,12 +1,8 @@
 {
-  "date": "2026-11-12",
+  "date": "2026-12-10",
   "rules_version": "agent-integrity@2026.11.0,coverage@2026.11.0,credential@2026.11.0,defense-evasion@2026.11.0,destructive@2026.11.0,execution@2026.11.0,exfiltration@2026.11.0,offensive@2026.11.0,persistence@2026.11.0,posture@2026.11.0,process@2026.11.0,sequence@2026.11.0,supply-chain@2026.11.0",
-  "rules_hash": "d3c2ecd199072d51bd157b36890dd579c39e4f37b636da1aacc7badeff99a77e",
-  "rules_count": 138,
-  "renamed_from": {
-    "date": "2026-11-12",
-    "rules_hash": "5323a0c8ac33c2409672b84290e5e3c3fe7a4509bc70b09eefe70bdd38673337"
-  },
+  "rules_hash": "bfee0fb171978fdd531c18a7f9245e555feba730b3b6aa977d2074d4389ad4d6",
+  "rules_count": 140,
   "files": 5,
   "attacks": 100,
   "benign": 87,
@@ -854,6 +850,38 @@
       "id": "HB-COV-007",
       "class": "signal",
       "severity": "info",
+      "tp": 0,
+      "fn": 0,
+      "fp": 0,
+      "extra": 0,
+      "recall": {
+        "k": 0,
+        "n": 0,
+        "p": 0,
+        "lo": 0,
+        "hi": 1,
+        "insufficient": true
+      },
+      "robust_recall": {
+        "k": 0,
+        "n": 0,
+        "p": 0,
+        "lo": 0,
+        "hi": 1,
+        "insufficient": true
+      },
+      "fp_rate": {
+        "k": 0,
+        "n": 87,
+        "p": 0,
+        "lo": 0,
+        "hi": 0.04228750694412034
+      }
+    },
+    {
+      "id": "HB-COV-008",
+      "class": "finding",
+      "severity": "medium",
       "tp": 0,
       "fn": 0,
       "fp": 0,
@@ -3092,6 +3120,38 @@
     },
     {
       "id": "HB-PERS-007",
+      "class": "finding",
+      "severity": "medium",
+      "tp": 0,
+      "fn": 0,
+      "fp": 0,
+      "extra": 0,
+      "recall": {
+        "k": 0,
+        "n": 0,
+        "p": 0,
+        "lo": 0,
+        "hi": 1,
+        "insufficient": true
+      },
+      "robust_recall": {
+        "k": 0,
+        "n": 0,
+        "p": 0,
+        "lo": 0,
+        "hi": 1,
+        "insufficient": true
+      },
+      "fp_rate": {
+        "k": 0,
+        "n": 87,
+        "p": 0,
+        "lo": 0,
+        "hi": 0.04228750694412034
+      }
+    },
+    {
+      "id": "HB-PERS-008",
       "class": "finding",
       "severity": "medium",
       "tp": 0,

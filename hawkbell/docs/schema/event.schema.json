@@ -1066,11 +1066,11 @@
       "properties": {
         "root": {
           "type": "string",
-          "description": "Root directory of the repository. Not set by the collectors in this release."
+          "description": "Root directory of the repository. Not written in this release: it is set only on records that a repository exclusion (privacy.exclude.repos) then drops."
         },
         "remote": {
           "type": "string",
-          "description": "credentials stripped"
+          "description": "Remote is the repository's URL, credentials stripped. It is written only when the agent's own telemetry reports it (Claude Code OpenTelemetry, vcs.repository.url.full). A remote hawkbell reads from a repository's files to apply privacy.exclude.repos is set only on records that are then dropped, and is never written."
         },
         "branch": {
           "type": "string",
@@ -1473,11 +1473,11 @@
         },
         "prompts": {
           "type": "integer",
-          "description": "prompt.submit records."
+          "description": "prompt.submit records a person submitted; prompts with an origin label (for example task-notification, a background subagent's report) are recorded but not counted."
         },
         "subagents": {
           "type": "integer",
-          "description": "subagent.start records."
+          "description": "subagent.start records, one per subagent (the hook and session-log records of one subagent are one record)."
         },
         "tool_calls": {
           "type": "object",
@@ -1592,7 +1592,7 @@
         },
         "schema_drift": {
           "type": "boolean",
-          "description": "True when the collector met input in a shape it does not know (an agent changed its log or telemetry format)."
+          "description": "True when the collector met input in a shape it does not know (an agent changed its log or telemetry format): for session logs a record of a type the parser does not know, or a file in which more than half of at least 20 lines were unknown or malformed (heartbeat transcript.unknown_record, transcript.schema_drift); for the OTLP receiver records with an event name or sender it does not know."
         },
         "reason": {
           "type": "string",

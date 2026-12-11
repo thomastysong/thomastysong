@@ -6,34 +6,38 @@
 //	go run ./internal/bench/cmd/benchrun -replay /root/.claude/projects -home /root \
 //	    -labels bench/replay-labels.yaml -before bench/results/benign-replay-before.json -out bench/results
 //
-// The committed reports were made before the project was renamed from its
-// working name (spoor) to hawkbell, and are regenerated with two more flags.
-// -old-name reads a corpus recorded before the rename with the old name
-// rewritten as the repository was (bench.RewriteOldName); the report's
-// Corpus line says so. -renamed-from names the report the appended review
-// was written for, as committed before the rename: benchrun compares the
-// new report with it (bench.CompareRenamed) and fails when they differ;
-// when they agree, the report's header says which report the review
-// describes and that every number in the tables is the same. Earlier
-// reports given with -before join on their rule ids read as the current
-// ones (SPR-<PACK>-<NNN> as HB-<PACK>-<NNN>). The commands:
+// The committed replay reports read session logs recorded before the
+// project was renamed from its working name (spoor) to hawkbell. -old-name
+// reads such a corpus with the old name rewritten as the repository was
+// (bench.RewriteOldName); the report's Corpus line says so. Earlier reports
+// given with -before join on their rule ids read as the current ones
+// (SPR-<PACK>-<NNN> as HB-<PACK>-<NNN>).
 //
-//	S=<scratch directory>; for n in release-benign-replay benign-replay scenarios; do
-//	  git show 253369f:spoor/bench/results/$n.json > $S/$n.before-rename.json; done
+// -renamed-from names a report made before the rename that an appended
+// review was written for: benchrun compares the new report with it
+// (bench.CompareRenamed) and fails when they differ; when they agree, the
+// report's header says which report the review describes and that every
+// number in the tables is the same. The committed reports were checked
+// this way until the second red team's repairs. They were regenerated on
+// 2026-12-10 with the code after those repairs (140 rules); each differs
+// from the report made before the rename (the scenario report only in its
+// rule count and the rows of two new rules without a hit), so they were
+// written without -renamed-from, and their notes say what changed. The
+// commands:
+//
+//	S=<scratch directory>
 //	go run ./internal/bench/cmd/benchrun -replay <snapshot taken 10:27:00Z> -home /root -samples 5 -old-name \
 //	    -alias "$S=\$S" -alias "<temp root>=\$T" -alias "<session id>=<session>" \
 //	    -alias "<checkout of this repository>=\$REPO" -alias "<research checkout>=\$ADR" \
 //	    -corpus-name "snapshot of /root/.claude/projects taken 2026-11-12T10:27:00Z" \
 //	    -labels bench/replay-labels.yaml -prefix release- \
-//	    -renamed-from $S/release-benign-replay.before-rename.json \
 //	    -replay-notes bench/results/release-benign-replay-notes.md -out bench/results
 //	go run ./internal/bench/cmd/benchrun -replay <snapshot taken 04:28:51Z> -home /root -samples 5 -old-name \
 //	    <the same -alias flags> -corpus-name "snapshot of /root/.claude/projects taken 2026-11-12T04:28:51Z" \
 //	    -labels bench/replay-labels.yaml -before bench/results/benign-replay-before.json \
-//	    -renamed-from $S/benign-replay.before-rename.json \
 //	    -replay-notes bench/results/benign-replay-notes.md -out bench/results
 //	go run ./internal/bench/cmd/benchrun -scenarios bench/scenarios -scenario-notes bench/results/scenarios-notes.md \
-//	    -renamed-from $S/scenarios.before-rename.json -out bench/results
+//	    -out bench/results
 package main
 
 import (

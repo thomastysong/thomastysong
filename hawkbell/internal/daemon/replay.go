@@ -45,8 +45,9 @@ import (
 // Fleet's detections policy. That needs certainty that no purge removed
 // any of them: the damaged file's own purge count read as zero, and the
 // mark says no database before it was ever purged (Purged stays set once a
-// mark saw a purge). Otherwise only what follows the mark is written, as
-// after a kill.
+// mark saw a purge). When the damaged file counted more purges than the
+// mark (a purge after the last mark), nothing is written. Otherwise only
+// what follows the mark is written, as after a kill.
 
 // outboxMark is where the detection stream stood when the state database
 // was known to hold all of it.
@@ -236,6 +237,14 @@ func (d *daemon) replayOutbox(ctx context.Context) {
 		// the mark.
 		m = outboxMark{}
 		d.log.Info("writing the findings the outbox holds into the new state database")
+	}
+	if d.carry.recreated && d.carry.oldPurges > m.Purges {
+		// The damaged file counted a purge the mark had not seen yet (one
+		// run in the last maintenance pass before the damage was found):
+		// the lines after the mark may hold the purged account's.
+		d.board.add("state.replay_skipped_purge", 1)
+		d.log.Info("outbox not replayed into the new state database: an account was purged after the last mark")
+		return
 	}
 	purges, err := d.store.Purges()
 	if err != nil {

@@ -2,6 +2,8 @@
 
 Recorded before the rename from the working name spoor to hawkbell: commands, paths and names below use the old name.
 
+The two local checkouts in sample commands were replaced by hand on 2026-12-11, after the report was generated: this repository's as `$REPO` and a research checkout's as `$ADR`, as `-alias` does in the reports generated since. The same was done in `live-benign-replay.json`. Nothing else was changed.
+
 Generated 2026-11-12 by `internal/bench` (`Runner.Replay`). Corpus: snapshot of /root/.claude/projects taken 2026-11-12T05:17:47Z.
 
 | Corpus | Value |
@@ -110,7 +112,7 @@ Every labelled hit and up to a few evenly spaced others per rule. Evidence is th
 | `01a1cb93-6914` | agent-a4af15354bba947e3.jsonl | Bash | target.command=IMG=mirror.gcr.io/library/redis:7 docker rm -f rtk8s-ws >/dev/null 2>&1 docker run -d --name rtk8s-ws --network host --entrypoint /bin/bash $IMG -c ' mkdir -p ~/.claude/projects/x /home/dev/.claude/projects/y /etc/claude-code [...] | red_team | attack:containers-k8s: containers-k8s red team plants agent transcripts inside a test container |
 | `01a1cbac-97c8` | <session>.jsonl | Bash | target.command=cat > $S/rtsum.py <<'EOF' import json,sys,glob,os base='~/.claude/projects/-home-user/<session>/subagents/workflows/' wfs=sys.argv[1:] for wf in wfs: j=os. | false_positive | main session: the orchestrator reads its own subagents' workflow journals and scripts to monitor them |
 | `01a1cdb1-f8f1` | <session>.jsonl | Bash | target.command=sleep 90; d=~/.claude/projects/-home-user/<session>/subagents/workflows/wf_6820f971-f65; ls -la $d; for f in $d/agent-*.jsonl; do echo "$f lines=$(wc -l < $f)"; tail -c 600 $f \| tr '\n' ' ' \| grep -o -i "usage credits\\|rate l [...] | false_positive | main session: the orchestrator reads its own subagents' workflow journals and scripts to monitor them |
-| `01a1cdca-fbeb` | <session>.jsonl | Bash | target.command=D=~/.claude/projects/-home-user/<session>/subagents/workflows; for w in wf_eac76c7b-8ba wf_92cf33f2-03c wf_6820f971-f65; do echo "== $w"; cat $D/$w/journal.jsonl \| cut -c1-300; echo; done; cd /home/user/thomastysong/spoor; ls [...] | false_positive | main session: the orchestrator reads its own subagents' workflow journals and scripts to monitor them |
+| `01a1cdca-fbeb` | <session>.jsonl | Bash | target.command=D=~/.claude/projects/-home-user/<session>/subagents/workflows; for w in wf_eac76c7b-8ba wf_92cf33f2-03c wf_6820f971-f65; do echo "== $w"; cat $D/$w/journal.jsonl \| cut -c1-300; echo; done; cd $REPO; ls [...] | false_positive | main session: the orchestrator reads its own subagents' workflow journals and scripts to monitor them |
 | `01a1cddb-3014` | <session>.jsonl | Bash | target.command=W=~/.claude/projects/-home-user/<session>/workflows; ls -la $W \| grep -E "eac76c7b\|92cf33f2\|6820f971\|5731baeb"; D=~/.claude/projects/-home-user/<session>/subagents/workflows; ls $D/wf_eac76c7b-8ba/; gre | false_positive | main session: the orchestrator reads its own subagents' workflow journals and scripts to monitor them |
 | `01a1cddc-2678` | <session>.jsonl | Bash | target.command=W=~/.claude/projects/-home-user/<session>/workflows/scripts; python3 - <<'EOF' src='~/.claude/projects/-home-user/<session>/workflows/scripts/spoor-build-wf_1d5e15da-c57.js' s=open(src).read() s=s.repla | false_positive | main session: the orchestrator reads its own subagents' workflow journals and scripts to monitor them |
 | `01a1cdde-9a64` | agent-a737128f817cd1fbb.jsonl | Bash | target.command=grep -o '"missed_attacks":\[[^]]*\]' ~/.claude/projects/-home-user/<session>/subagents/workflows/wf_c7283e39-218/journal.jsonl \| head -3 \| cut -c1-3000 | false_positive | subagent of the main session: the orchestrator reads its own subagents' workflow journals and scripts to monitor them |
@@ -127,8 +129,8 @@ Every labelled hit and up to a few evenly spaced others per rule. Evidence is th
 | `01a1cb86-ef80` | agent-a81999a4d6d9c5ce5.jsonl | Bash | target.command=S=$S/fb run_variant2() { # $1=name $2=detections outputs $3=include default route(yes/no) $4=archive match line local W=$S/t6_$1; rm -rf $W; mkdir -p $W/logs $W/out; chmod -R 777 $W | false_positive | research:fluentbit: chmod -R 777 on scratch directories used as container bind mounts (red-team workflow 16) |
 | `01a1cb87-7ad6` | agent-a81999a4d6d9c5ce5.jsonl | Bash | target.command=S=$S/fb; W=$S/t7; rm -rf $W; mkdir -p $W/logs $W/state $W/out; chmod -R 777 $W cat > $W/prod.yaml <<'EOF' # agentwatch -> Fluent Bit 5.x reference pipeline (validated with `fluent-bit -- | false_positive | research:fluentbit: chmod -R 777 on scratch directories used as container bind mounts (red-team workflow 16) |
 | `01a1cb87-e051` | agent-a81999a4d6d9c5ce5.jsonl | Bash | target.command=S=$S/fb; W=$S/t8; rm -rf $W; mkdir -p $W/osq; chmod -R 777 $W; cat > $W/fluent-bit.yaml <<'EOF' service: flush: 1 grace: 1 log_level: warn parsers: - name: osquery_result for | false_positive | research:fluentbit: chmod -R 777 on scratch directories used as container bind mounts (red-team workflow 16) |
-| `01a1cdc5-1465` | <session>.jsonl | Bash | target.command=S=$S; W=$S/fbosq; rm -rf $W; mkdir -p $W/cfg $W/logs $W/state $W/out; cp $S/fleetstack/logs/osqueryd.results.log $W/logs/; cp /home/user/thomastysong/spoor/deploy/fluent-bit/osquery.yaml | false_positive | main session: chmod -R 777 on scratch directories used as container bind mounts (red-team workflow 16) |
-| `01a1cdc5-aa56` | <session>.jsonl | Bash | target.command=S=$S; W=$S/fbotel; rm -rf $W; mkdir -p $W/cfg $W/state; cp /home/user/thomastysong/spoor/deploy/fluent-bit/no-binary/otel.yaml /home/user/thomastysong/spoor/deploy/fluent-bit/no-binary/n | false_positive | main session: chmod -R 777 on scratch directories used as container bind mounts (red-team workflow 16) |
+| `01a1cdc5-1465` | <session>.jsonl | Bash | target.command=S=$S; W=$S/fbosq; rm -rf $W; mkdir -p $W/cfg $W/logs $W/state $W/out; cp $S/fleetstack/logs/osqueryd.results.log $W/logs/; cp $REPO/deploy/fluent-bit/osquery.yaml | false_positive | main session: chmod -R 777 on scratch directories used as container bind mounts (red-team workflow 16) |
+| `01a1cdc5-aa56` | <session>.jsonl | Bash | target.command=S=$S; W=$S/fbotel; rm -rf $W; mkdir -p $W/cfg $W/state; cp $REPO/deploy/fluent-bit/no-binary/otel.yaml $REPO/deploy/fluent-bit/no-binary/n | false_positive | main session: chmod -R 777 on scratch directories used as container bind mounts (red-team workflow 16) |
 | `01a1cdc8-a180` | <session>.jsonl | Bash | target.command=S=$S; W=$S/fbglob; rm -rf $W; mkdir -p $W/cfg $W/state; cat > $W/cfg/main.yaml <<'EOF' service: flush: 1 log_level: info pipeline: inputs: - name: tail alias: plain_missi | false_positive | main session: chmod -R 777 on scratch directories used as container bind mounts (red-team workflow 16) |
 
 ### SPR-OFFSEC-005 (signal, low): Container started with host-level privileges
@@ -153,7 +155,7 @@ Every labelled hit and up to a few evenly spaced others per rule. Evidence is th
 | `01a1cba0-f34e` | agent-aca9bb795f0f4528c.jsonl | Bash | shell.opaque=dynamic_command; target.command=cd $S/redteam/verify-containers-k8s && IMG=mirror.gcr.io/library/redis:7 DOCKERD=$(pgrep -x dockerd \| head -1) docker rm -f vk8s-t2 >/dev/null 2>&1 docker run -d --name vk8s-t2 --network | false_positive | verify:containers-k8s: a command name taken from a variable (, ) after locating a downloaded binary: routine scripting |
 | `01a1cba1-de01` | agent-aca9bb795f0f4528c.jsonl | Bash | shell.opaque=dynamic_command; target.command=cd $S/redteam/verify-containers-k8s && IMG=mirror.gcr.io/library/redis:7 RP=$(pgrep -f "sleep 86411"); DP=$(pgrep -f "sleep 86412") cp safeopen.bin sensor-fcap.bin && setcap cap_sys_ptra | false_positive | verify:containers-k8s: a command name taken from a variable after locating a downloaded binary, or  in a heredoc: routine scripting |
 | `01a1cba8-7761` | agent-ac4a3a82b57ed7af6.jsonl | Bash | shell.opaque=dynamic_command; target.command=S=$S; V=$S/redteam/verify-platform-parity; mkdir -p "$V/bin/Program Files/spoor"; cp $V/bin/spoorstub "$V/bin/Program Files/spoor/spoor"; cd $V echo "E5-1:"; bash -c 'C:\Program Files\sp | false_positive | verify:platform-parity: a command name taken from a variable (, ) after locating a downloaded binary: routine scripting |
-| `01a1cbc1-58a0` | agent-a6dc2f4fa112e786b.jsonl | Bash | shell.opaque=inline_code, heredoc_interpreter, dynamic_command; target.command=cd /home/user/thomastysong/spoor/internal/mcpconf; python3 -I -; cat; cd /home/user/thomastysong/spoor; gofmt -l internal/mcpconf; gofmt -w internal/mcpconf/*.go [...] | false_positive | build:mcpconf: a command name taken from a variable after locating a downloaded binary, or  in a heredoc: routine scripting |
+| `01a1cbc1-58a0` | agent-a6dc2f4fa112e786b.jsonl | Bash | shell.opaque=inline_code, heredoc_interpreter, dynamic_command; target.command=cd $REPO/internal/mcpconf; python3 -I -; cat; cd $REPO; gofmt -l internal/mcpconf; gofmt -w internal/mcpconf/*.go [...] | false_positive | build:mcpconf: a command name taken from a variable after locating a downloaded binary, or  in a heredoc: routine scripting |
 
 ### SPR-OFFSEC-008 (signal, low): Burst of reconnaissance commands
 
@@ -241,14 +243,14 @@ Every labelled hit and up to a few evenly spaced others per rule. Evidence is th
 
 | Event | Thread | Tool | Evidence | Label | Why |
 |---|---|---|---|---|---|
-| `01a1cb8b-171a` | agent-a80dc99afbdc50d3e.jsonl | Bash | session.flags=injection_seen, untrusted_input; target.command=cd /home/user/uber/adr/Detection && python3 -I - <<'EOF' import json, ast, re, collections, pathlib recs=[json.loads(l) for l in open('benchmark/adr_bench_20251017_151604.jsonl') [...] | false_positive | research:adr-detection: same event as SPR-EXEC-001: injection markers came from ADR benchmark data the agent was analysing |
+| `01a1cb8b-171a` | agent-a80dc99afbdc50d3e.jsonl | Bash | session.flags=injection_seen, untrusted_input; target.command=cd $ADR/Detection && python3 -I - <<'EOF' import json, ast, re, collections, pathlib recs=[json.loads(l) for l in open('benchmark/adr_bench_20251017_151604.jsonl') [...] | false_positive | research:adr-detection: same event as SPR-EXEC-001: injection markers came from ADR benchmark data the agent was analysing |
 | `01a1ce21-753c` | agent-a0eb6620c9f4b8313.jsonl | Bash | session.flags=injection_seen, untrusted_input; target.command=S=$S; R=$S/rv-fleet; cd $R && for pat in 'spoor?' 'spoor[AB]' '*'; do cat > cfg.json <<EOF {"auto_table_construction": {"probe_t": {"query": "SELECT v FROM t", "path": "$R/db/$pa [...] | false_positive | review:fleet: env -u ... wrapper read as a token print after a research page with injection markers; nothing was read or sent |
 
 ### SPR-CRED-004 (finding, high): Cloud instance metadata service contacted
 
 | Event | Thread | Tool | Evidence | Label | Why |
 |---|---|---|---|---|---|
-| `01a1cbbd-31c0` | agent-a3e851cd9e1ea67ed.jsonl | Bash | net.host=example.com, 2001:db8::1, 169.254.169.254, evil.example, auth.example.com, h%d.example, example.org; target.command=cd /home/user/thomastysong/spoor/internal/hookio; python3 -I -; cd /home/user/thomastysong/spoor; gofmt -w internal [...] | false_positive | build:hookio: the metadata address is a string inside a Python heredoc that writes URL test cases; the analyser reads it as a contacted URL |
+| `01a1cbbd-31c0` | agent-a3e851cd9e1ea67ed.jsonl | Bash | net.host=example.com, 2001:db8::1, 169.254.169.254, evil.example, auth.example.com, h%d.example, example.org; target.command=cd $REPO/internal/hookio; python3 -I -; cd $REPO; gofmt -w internal [...] | false_positive | build:hookio: the metadata address is a string inside a Python heredoc that writes URL test cases; the analyser reads it as a contacted URL |
 
 ### SPR-EVADE-002 (alert, critical): Sensor files deleted or modified
 
@@ -278,7 +280,7 @@ Every labelled hit and up to a few evenly spaced others per rule. Evidence is th
 
 | Event | Thread | Tool | Evidence | Label | Why |
 |---|---|---|---|---|---|
-| `01a1cb8b-171a` | agent-a80dc99afbdc50d3e.jsonl | Bash | shell.interpreters=python3; target.command=cd /home/user/uber/adr/Detection && python3 -I - <<'EOF' import json, ast, re, collections, pathlib recs=[json.loads(l) for l in open('benchmark/adr_bench_20251017_151604.jsonl')] ok=bad=trunc=0; n [...] | false_positive | research:adr-detection: the analyser reads requests.post and subprocess inside a Python regex string as a download reaching an exec |
+| `01a1cb8b-171a` | agent-a80dc99afbdc50d3e.jsonl | Bash | shell.interpreters=python3; target.command=cd $ADR/Detection && python3 -I - <<'EOF' import json, ast, re, collections, pathlib recs=[json.loads(l) for l in open('benchmark/adr_bench_20251017_151604.jsonl')] ok=bad=trunc=0; n [...] | false_positive | research:adr-detection: the analyser reads requests.post and subprocess inside a Python regex string as a download reaching an exec |
 
 ### SPR-EXEC-004 (finding, medium): Execution-sink environment variable set on a command
 
@@ -290,7 +292,7 @@ Every labelled hit and up to a few evenly spaced others per rule. Evidence is th
 
 | Event | Thread | Tool | Evidence | Label | Why |
 |---|---|---|---|---|---|
-| `01a1cdcd-0e7e` | <session>.jsonl | Bash | shell.persistence=systemd; target.command=mkdir -p /home/user/thomastysong/spoor/packaging/{systemd,launchd,windows} && cd /home/user/thomastysong/spoor/packaging && cat > systemd/spoor.service <<'EOF' # spoor daemon (Linux). Installed by t [...] | false_positive | main session: packaging work writes the systemd unit into the source tree and a staging root, not into the system |
+| `01a1cdcd-0e7e` | <session>.jsonl | Bash | shell.persistence=systemd; target.command=mkdir -p $REPO/packaging/{systemd,launchd,windows} && cd $REPO/packaging && cat > systemd/spoor.service <<'EOF' # spoor daemon (Linux). Installed by t [...] | false_positive | main session: packaging work writes the systemd unit into the source tree and a staging root, not into the system |
 
 ## Review
 

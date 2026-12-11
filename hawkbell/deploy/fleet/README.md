@@ -96,7 +96,12 @@ extension hawkbell's own code does.
   writes one into the file. Where the integrity of the state database
   matters, use tier 3. On Windows neither tier checks the file's ACL (read
   from the code, not run); the installer's ACL on the data directory is the
-  protection there.
+  protection there. `hawkbell doctor` fails when the data directory,
+  `hawkbell.yaml` or the kill switch is owned by an account other than
+  SYSTEM or Administrators or lets such an account write to it, and the
+  daemon counts such objects in its heartbeat (`permissions.insecure`),
+  judged again at every inventory scan interval (read from the code, not
+  run).
 
 Fleet runs scripts without environment variables, so the tier is set in the
 script file itself, next to the download URLs and hashes (`TIER=` in
@@ -179,18 +184,40 @@ too: a file that is not a database in both tiers, and under the extension
 also a file or directory that another account could have written and a
 file with damaged pages (the extension logs the reason, at most once per
 ten minutes). A file in which only some tables are damaged is the
-exception under ATC: osquery reads it itself, the damaged tables come back
-empty while the health table still answers, and a policy over a damaged
-table can pass. The extension answers the query that first meets such
-damage with an error (no response for that run, never a pass) and from
-then on reads every table of that file, health included, as empty; use
-the extension tier where that matters. Every hawkbell policy therefore also
+exception under ATC until the daemon notices: osquery reads it itself, the
+damaged tables come back with fewer rows or none while the health table
+still answers, and a policy over a damaged table can pass. The daemon
+runs SQLite's `quick_check` over the file at start, every 15 minutes and
+about a minute after a write to it failed. It moves a damaged file aside
+to `state.db.damaged` and makes a new one, recorded as a `health.error`
+with reason `state.damaged` and the heartbeat counter `state.damaged`;
+until the new file holds a heartbeat every hawkbell policy fails closed.
+It fills the new one from the outbox: every finding the outbox still
+holds (its newest 16 MiB) when no account was ever purged, otherwise
+only those after its last mark, and none when that mark had already
+counted a purge (internal/daemon/statedamage.go, replay.go). So under the
+daemon a damaged table can pass a policy for up to about 15 minutes. A
+daemonless host (scheduled `hawkbell scan --state`) is checked by
+`hawkbell doctor` only, which fails its heartbeat check on a damaged file.
+The extension answers the query that first meets such damage with an
+error (no response for that run, never a pass) and from then on reads
+every table of that file, health included, as empty, until the file is
+replaced or passes `quick_check` again; use the extension tier where that
+matters. Every hawkbell policy therefore also
 requires a fresh `hawkbell_health.heartbeat` (built with
 `state.PolicySQLWithin`), and two windows are used:
 
 - **"hawkbell - sensor is reporting"** accepts a heartbeat up to **30 minutes**
   old. This is the policy to alert on, and the "hawkbell sensor unhealthy" label
-  uses the same window.
+  uses the same window. It says that a heartbeat was written, not that the
+  sensor stayed up: a daemon that crashes and is restarted over and over
+  writes a heartbeat and completes its inventory scan at every start, and
+  every hawkbell policy stays green. Only the `started` column of the
+  sensor health report (`hawkbell_health.started`) moving between results
+  shows the restarts; no policy or label checks it. A worker round writes
+  findings to the outbox and then, in the same round, to the state
+  database; a finding a kill left out of the state database is written
+  there from the outbox at the next start (internal/daemon/replay.go).
 - **Every other hawkbell policy** embeds a **24 hour** guard. A removed sensor
   or a deleted database turns them red within a day, but a laptop that wakes
   after a night's sleep does not turn every policy red at once.
@@ -295,9 +322,9 @@ server/fleet/scripts.go). `TestScriptsUnderFleetLimit` in internal/fleetgen
 fails at 10,000, the stricter of the two, and `TestScriptsFitWithRealHashes` fails unless each
 install script, with 64-character hashes in place of its
 `REPLACE_WITH_SHA256` placeholders, stays at least 300 characters under the
-limit. On 2026-11-12, `install-hawkbell.sh` was 9,492 characters as shipped
-and 9,672 with four hashes filled in; `install-hawkbell.ps1` 8,897 and
-8,987 with two (the test logs both numbers). The rest of that margin is
+limit. On 2026-12-10, `install-hawkbell.sh` was 9,492 characters as shipped
+and 9,672 with four hashes filled in; `install-hawkbell.ps1` 9,601 and
+9,691 with two, 309 under the limit (the test logs both numbers). The rest of that margin is
 for download URLs longer than the example ones and for local edits. The
 10,000 limit is for ad hoc contents (the API's `script_contents`); Fleet's
 documentation says a longer script must be saved first and run by
@@ -308,7 +335,10 @@ commit 27178c8). The GitOps examples upload the install scripts under
 `controls.scripts`. No script of 10,000 characters or more was uploaded to
 a Fleet server to check either limit. The scripts:
 
-- download over HTTPS and refuse to install unless the SHA-256 matches;
+- download over HTTPS (the PowerShell script refuses a URL that does not
+  start with `https://`, but does not check where a redirect leads, so
+  integrity rests on the hash) and refuse to install unless the SHA-256
+  matches;
 - create directories and the configuration: the shell script creates the
   `hawkbell` group (outbox readers), the configuration directory (0755) and
   the data directory (Linux: `root:hawkbell` 0711; on macOS the data
@@ -316,11 +346,21 @@ a Fleet server to check either limit. The scripts:
   the program and data directories SYSTEM and Administrators full control
   with inheritance removed, Users read and execute on the program
   directory, Users list and read on the data directory itself (not
-  inherited), and Users read on `hawkbell.yaml`. Both write the configuration with
+  inherited), and Users read on `hawkbell.yaml`. Before that, the
+  PowerShell script moves a data directory, `hawkbell.yaml` or kill switch
+  file aside to `<name>.untrusted-<guid>`, with a warning, when it is a
+  link or when neither SYSTEM, Administrators nor the account running the
+  script owns it: a standard user can create `C:\ProgramData\hawkbell`
+  before the first install and keep the right to change its ACL. It makes
+  no recursive ACL or owner reset. Both write the configuration with
   `hawkbell export config` when none exists;
 - install the service (the same systemd unit and launchd plist as
   `packaging/`; `TestEmbeddedServiceDefinitions` keeps them identical) and
-  restart it only when the binary or the definition changed. The unit runs
+  restart it only when the binary or the definition changed. On Windows
+  the new binary is written to `hawkbell.exe.new` and renamed into place,
+  because a running image can be renamed but not overwritten; if anything
+  fails after the service was stopped, the script starts it again, and a
+  changed service command line is applied with a restart. The unit runs
   the service with `Group=hawkbell`, the outbox readers' group: the unit's
   `StateDirectory=` makes systemd re-own `/var/lib/hawkbell`, recursively,
   to the service's user and group at every start, which would be
@@ -332,7 +372,12 @@ a Fleet server to check either limit. The scripts:
   only the `0640` outbox files (internal/daemon/dirs.go, sinks.go);
 - rewrite hawkbell's hook entries for the managed scope and Codex's system
   scope, only where a file already holds them, keeping the options each
-  file was installed with (`hawkbell hooks install --only-installed`);
+  file was installed with (`hawkbell hooks install --only-installed`).
+  Entries an earlier release wrote read `modified` until this step runs,
+  in `hawkbell hooks status` and in `hawkbell_agents.hooks`, so the
+  "managed hooks effective" policy fails on that host until then: for
+  example a Gemini CLI system settings file written before hawkbell pinned
+  `hooksConfig.enabled` there;
 - with the extension tier, refuse a host where orbit's own
   `extensions.load` is in use (see "Three tiers"), copy the binary to
   `hawkbell.ext` (`/usr/lib/hawkbell/`, `/usr/local/lib/hawkbell/`;
@@ -340,8 +385,11 @@ a Fleet server to check either limit. The scripts:
   register it in **osquery's default `extensions.load`**
   (`/etc/osquery/extensions.load`, `/var/osquery/extensions.load`,
   `C:\Program Files\osquery\extensions.load`), never orbit's, which orbit
-  itself truncates and rewrites; other lines in the file are kept, also a
-  last line without a newline;
+  itself truncates and rewrites; other lines in the file are kept byte for
+  byte, also a last line without a newline (the PowerShell scripts read and
+  write it one byte per character, and when they rewrite it they drop empty
+  lines and end every line with CR LF; a UTF-8 byte order mark is dropped
+  and a UTF-16 file is rewritten as single-byte text);
 - restart orbit (or plain osqueryd) **detached and 10 seconds later** when the
   extension registration changed, because the script runs under orbit and a
   synchronous restart would kill it before Fleet gets its result.
@@ -352,20 +400,29 @@ installs without the extension: it removes hawkbell's line from
 when empty), which nothing loads or updates once the line is gone. On
 Linux and macOS osquery keeps running a deleted extension file until its
 restart 10 seconds later. Windows does not delete a running executable, so
-the PowerShell script renames `hawkbell.ext.exe` to `hawkbell.ext.exe.old`
-and deletes that file in the same run if nothing runs it, otherwise 5
+the PowerShell scripts rename `hawkbell.ext.exe` to `hawkbell.ext.exe.old`,
+or to `hawkbell.ext.exe.old<guid>` when an earlier `.old` is still there
+because its osquery restart never happened. They delete every
+`hawkbell.ext.exe.old*` in the same run if nothing runs it, otherwise 5
 seconds after the detached osquery restart, which the same command runs
-(neither path was run on Windows). The extension tier, which renames a
-running copy before replacing it, deletes its `.old` the same way; it and
-the packages' post-install script `register-extension.*` make the copy
-again.
+(neither path was run on Windows). The extension tier,
+`register-extension.ps1` and `packaging/windows/install-service.ps1`,
+which rename a running copy before replacing it, delete their renamed
+copies the same way; the extension tier and the packages' post-install
+script `register-extension.*` make the copy again.
 `uninstall-hawkbell.*` removes hawkbell's managed and system hook entries
 while the binary still exists (the shell script stops and removes the
 service before that, the PowerShell script after), then the extension
 registration, the binary and the extension copy, and keeps configuration
 and data. `HAWKBELL_PURGE=1` also
 removes them, but only when you run the script by hand: Fleet passes no
-environment. `register-extension.*` is the post-install script for the
+environment. The PowerShell script fails, naming what is left, when the
+service did not stop or a file could not be removed; run it again. When
+hawkbell was registered as an extension, the program directory (and, with
+`HAWKBELL_PURGE=1`, the data directory, which the running extension holds
+open) goes 5 seconds after the detached osquery restart, which the script
+cannot check. It then prints `hawkbell unregistered; ... go after the
+osquery restart` instead of `hawkbell removed`. `register-extension.*` is the post-install script for the
 Premium packages. The Windows script creates the service with
 `New-Service` and updates its command line through `Win32_Service.Change`,
 not `sc.exe ... binPath=`: Fleet runs scripts with Windows PowerShell 5.1,
@@ -375,9 +432,14 @@ exit code. The shell scripts run in a Debian container in `test/e2e`
 (`TestFleetInstallScripts`, with a fake `systemctl` and a fake hawkbell
 binary: VERIFIED.md section 4 and its rerun after the rename), so systemd
 itself, `hawkbell export config` and `hawkbell version` were not exercised
-there. The PowerShell scripts and the macOS branch have not been run (no
-Windows or macOS host); `TestPowerShellNativeArguments` models PowerShell
-5.1's argument passing for every `sc.exe` and `icacls.exe` call.
+there. The PowerShell scripts run under PowerShell 7.5 on Linux in
+`packaging/winscripts_test.go` (when pwsh is installed), with stand-ins
+for the service manager, CIM, `Start-Process`, file ownership and the
+Windows rule that a running image can be renamed but not overwritten;
+they have not run on Windows or under Windows PowerShell 5.1, and the
+macOS branch has not run (no Windows or macOS host).
+`TestPowerShellNativeArguments` models PowerShell 5.1's argument passing
+for every `sc.exe` and `icacls.exe` call.
 
 ## Reports
 
@@ -443,6 +505,9 @@ status of the runs recorded in VERIFIED.md, made before this change,
 reflected only early stops). See [VERIFIED.md](VERIFIED.md): the run after the rename, with
 `HAWKBELL_BIN` set, ended with 240 checks and 0 failed (10 scenarios of 24
 checks: 10 policies as live queries, 10 Fleet policy results, 4 labels).
+That run was on 2026-11-12. The upper bound on the heartbeat that every
+hawkbell policy and the "hawkbell sensor unhealthy" label gained on
+2026-12-10 has not run against Fleet; only the unit tests check it.
 Not covered there: the fleetd and builtin profiles (dry run and unit tests
 only; the host runs plain osquery), macOS and Windows hosts, Fleet
 Premium, orbit, and a running systemd.

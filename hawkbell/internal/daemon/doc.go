@@ -9,8 +9,9 @@
 // pipeline (which processes what is queued, releases held records and
 // writes a last heartbeat), flushes and closes the sinks and the state
 // database, and returns. It stops the same way, and starts again in the
-// same process, when it moves a damaged state database aside (see State). Status reads the same installation from disk for
-// `hawkbell doctor` without talking to a running daemon.
+// same process, when it moves a damaged state database aside (see State).
+// Status reads the same installation from disk for `hawkbell doctor`
+// without talking to a running daemon.
 //
 // # What runs
 //
@@ -81,7 +82,9 @@
 //     worst a forged note does is hide telemetry of sessions the forger
 //     could have attributed to itself, as it can by switching its exporter
 //     off. Notes never drop hook or session-log records. Counted as
-//     ingest.excluded and exclude.note_matched.
+//     ingest.excluded and exclude.note_matched. A note counts whatever
+//     privacy.exclude holds now, for as long as the file is there (the
+//     hook deletes it retention.spool, default 72 h, after its last write).
 //   - Adapters: numbat NDJSON files from sources.adapters, with the file
 //     owner as the user. As for transcripts, files that exist when their
 //     pattern is first looked at start at their end; files that appear later
@@ -107,6 +110,14 @@
 //     container names a path in its own namespace, which in the sensor's
 //     names one of the sensor's directories; it is skipped and counted
 //     (scan.project_foreign_ns).
+//     When privacy.exclude.repos is set, the scanner also looks up the
+//     repository of each collected record's directories before the
+//     pipeline takes it (scan.go, package gitremote: the repository's own
+//     files are read, only those the record's account owns, and no git is
+//     run) and marks the records of an excluded repository, which the
+//     pipeline then drops like any other excluded record. Not in host_root
+//     mode, and for a process record only when its directory is the same
+//     directory in the sensor's view (exclude.repo_foreign_ns).
 //   - Hook state: hookinstall.Status per user, refreshed with the scans,
 //     answers the pipeline's Hooked.
 //   - Bundle: the installed signed bundle is loaded at start (embedded packs,
@@ -167,9 +178,10 @@
 //     (carried over that restart) with a health.error of reason
 //     state.damaged; a check that could not run counts state.check_errors.
 //     The new database is filled from the outbox: the whole retained stream
-//     (the newest 16 MiB) when no account was ever purged, the findings
-//     after the mark otherwise (the mark remembers a purge once it has seen
-//     one). A file that cannot be moved aside (on Windows, read from the
+//     (the newest 16 MiB) when no account was ever purged, nothing when the
+//     damaged file counted a purge after the mark, the findings after the
+//     mark otherwise (the mark remembers a purge once it has seen one). A
+//     file that cannot be moved aside (on Windows, read from the
 //     code, while another process holds it open) is left alone; the daemon
 //     runs without a state database, so every Fleet policy fails closed on
 //     a heartbeat that ages, and retries on every maintenance pass.
@@ -184,6 +196,10 @@
 //     shipped unit (MemoryHigh=256M, MemoryMax=512M) gives about 230 MiB;
 //     the start-up log line names the limit it follows (follows). cgroup v1
 //     has no memory.high, and its memory.soft_limit_in_bytes is not read.
+//     The memory.high path was measured only with emulated cgroup v2 files
+//     on a cgroup v1 host, not on a real cgroup v2 host. On macOS and
+//     Windows no limit is read and the runtime gets none unless GOMEMLIMIT
+//     sets one (memlimit_other.go; read from the code).
 //     A poll of the hook spools reads at most 8 MiB of lines and the line
 //     that reaches it, with the unlocked lines up to the newest record it
 //     read; the rest waits in the spool (spool.byte_limited), and the next
@@ -229,7 +245,8 @@
 // counts the objects an account other than SYSTEM and Administrators can
 // change (permissions.insecure) and those it could not confirm as
 // administrator-only (permissions.unconfirmed), and each problem is logged
-// as a warning once, naming the path. Elsewhere these counters are absent.
+// as a warning once, naming the path. Elsewhere nothing is judged and both
+// counters are written as 0.
 // UNVERIFIED: the Windows code is compiled and vetted only; it has not run
 // on Windows hardware.
 //

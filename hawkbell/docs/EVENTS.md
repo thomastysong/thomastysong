@@ -25,7 +25,7 @@ The stream is the record's `kind`, so the tag Fluent Bit gives a record (`hawkbe
 | `detection` | `detection.finding`, `detection.context` | the rules engine, the engine's hook-bypass check and relayed findings of other sensors ([RULES.md](RULES.md#detections-that-are-not-in-a-pack)); the privacy stage (context) | every profile |
 | `inventory` | `inventory.asset` | inventory scan | every profile |
 | `posture` | `posture.check` | inventory rules over the scan | every profile |
-| `health` | `health.heartbeat`, `health.error` | the pipeline (heartbeat), the daemon (errors) | every profile |
+| `health` | `health.heartbeat`, `health.error` | the pipeline (heartbeat, and the `rules.eval_incomplete` error), the daemon (other errors) | every profile |
 | `summary` | `session.summary` | the pipeline | every profile |
 
 `output.streams` can restrict which streams are shipped (empty means the profile's default); records of the other streams go to the local ring instead (heartbeat counter `records.withheld`).
@@ -37,14 +37,14 @@ The stream is the record's `kind`, so the tag Fluent Bit gives a record (`hawkbe
 | `session.start` | activity | A session began. Claude Code's `SessionStart` hook, or synthesized by the pipeline from the first record of a session it has not seen (`fidelity: inferred`), so the SessionStart hook is not required. |
 | `session.end` | activity | A session ended (`SessionEnd`). The final summary follows once no record of the session is still held. |
 | `prompt.submit` | activity | The user submitted a prompt. Prompt text is never shipped outside `full`. |
-| `tool.pre` | activity | A tool call is about to run. The only type, with `prompt.submit`, that guard mode can answer. |
-| `tool.post` | activity | A tool call finished, successfully or not (`outcome`). |
+| `tool.pre` | activity | A tool call is about to run. The only type, with `prompt.submit`, that guard mode can answer. For Codex in code mode, the session log's `tool.pre` and `tool.post` of a command, patch or MCP call are written together when the call completes. |
+| `tool.post` | activity | A tool call finished, successfully or not (`outcome`). A Codex hook `tool.post` for a shell command has `outcome.status` `unknown`: Codex hands the hook the command's output and no exit status (its `apply_patch` and MCP results say how they ended). The session-log record of the same call has the exit code, as it has for a Gemini CLI shell result whose footer the hook cannot read. The engine copies the log's outcome into the hook record only when the log record arrived first and was still held; in the daemon the hook record usually comes first, keeps `unknown`, and the log's copy is dropped as a duplicate. |
 | `turn.end` | activity | The agent finished a turn (`Stop`). |
 | `subagent.start`, `subagent.stop` | activity | A subagent thread started or stopped. |
-| `permission.decision` | activity | A permission prompt or decision was observed (`outcome.decision`, `outcome.decision_source`). |
+| `permission.decision` | activity | A permission prompt or decision was observed (`outcome.decision`, `outcome.decision_source`). For Gemini CLI (its `ToolPermission` notification, which a hook cannot answer) the record has `outcome.decision` `ask` and what the dialog names (a command, a file path, an MCP server and tool, or URLs) with the tool's kind (none for URLs), but no tool name and no input digest. |
 | `config.change` | activity | The agent reported a configuration change. |
 | `notification` | activity | Other agent lifecycle events (Claude Code `Notification`, `InstructionsLoaded`, `CwdChanged` and similar); `labels.hook_event` names the original. |
-| `context.compact` | activity | The agent compacted its context. |
+| `context.compact` | activity | The agent compacted its context. From Gemini CLI hooks only for the `/compress` command (`PreCompress` with trigger `manual`), and only where a hook registration made by an earlier hawkbell release still delivers `PreCompress`: hawkbell no longer registers it, because Gemini CLI runs it before every model request. An automatic `PreCompress` is a `notification`. |
 | `agent.process.start`, `agent.process.stop` | activity | The process monitor saw an agent process start or stop (`process`, flags such as `--dangerously-skip-permissions`). |
 | `process.exec` | activity | A child process attributed to an agent session (process connector, osquery exec pull or polling). |
 | `hook.payload_anomaly` | activity | A hook payload that could not be read as an agent event (empty, malformed, too large, too deep): its size and a digest instead of nothing. |
@@ -66,30 +66,30 @@ The stream is the record's `kind`, so the tag Fluent Bit gives a record (`hawkbe
 | `prompt.text` | never | redacted, capped |
 | `prompt.len` | rounded up to a power of four (`labels.len_bucketed`) | exact |
 | `prompt.sha256` | keyed digest (HMAC with `privacy.hmac_key_file`) for prompts of at least 32 characters; absent without a key | same |
-| `tool.input` | never | redacted (commands structurally), bounded in size and depth |
+| `tool.input` | never | redacted (commands structurally), bounded in size and depth; URL userinfo replaced; in the input of a tool that types into a running process, a line of one word is replaced by `[WITHHELD:stdin]` unless detection looks for it |
 | `tool.output` | never | redacted, capped |
 | `tool.input_keys` | argument names only; long names are redacted | same |
 | `tool.input_sha256` | keyed digest or absent, as for `prompt.sha256` | same |
 | `tool.output_sha256` | keyed digest or absent | same |
 | `tool.output_len` | rounded up to a power of four | exact |
-| `target.command` | structurally redacted, then by pattern | same |
+| `target.command` | structurally redacted, then by pattern; text typed into a running process (`labels.command_via: stdin`) is replaced by `[WITHHELD:stdin:<n>B]`, except in a finding whose rule names the command, or a `shell.*` feature, as evidence | structurally redacted, then by pattern, typed text included; a typed line of one word is replaced by `[WITHHELD:stdin]` unless detection looks for it |
 | `target.url` | userinfo, query and fragment removed | userinfo removed; query and fragment kept, values of secret-named parameters replaced |
 | `target.query` | never (a web search query is prompt-derived) | redacted |
 | `session.transcript` | never | never |
 | `session.cwd` | paths under the acting user's home become `~/...` | same |
 | `target.path` | `~/...` under the home directory | same |
-| `process.args` | redacted as an argument vector | same |
+| `process.args` | redacted as an argument vector; the prompt operands of an agent's command line are replaced by `[WITHHELD:prompt:<n>B]` | redacted as an argument vector |
 | `outcome.error` | redacted, at most 256 bytes | redacted, up to the field cap |
 | `account.id` | keyed digest `a_<hex>`, or removed without a key | as reported, pattern-redacted |
 | `user.name` | as is; with `privacy.pseudonymize_users`, a keyed pseudonym (removed when no key is configured), also in `user.id`, `process.user`, `asset.owner`, `check.owner` and coverage rows | same |
 | `asset.sha256` | for MCP servers, hooks, rules files, subagents, commands and project configs (text a user wrote): keyed digest or removed; other assets keep the digest discovery computed (agents, apps, extensions, AI browsers and model runtimes: a digest of what the scan observed, not of the binary; CI agents: the workflow file's hash; skills and plugins: a folder or file hash) | same |
 | `asset.mcp.command` | base name of the program | as declared |
 | `asset.mcp.args` | redacted as an argument vector | same |
-| `detection.evidence` | only allowlisted, non-content fields; a field a rule asks for but may not have reads `[WITHHELD]` | prompt text and tool output may appear, redacted and capped |
+| `detection.evidence` | only allowlisted, non-content fields; a field a rule asks for but may not have reads `[WITHHELD]`, and so does every content field it asks for (`prompt.text`, `tool.input`, `tool.output`, `target.query`, `content.*`) | content the record holds may appear, redacted and capped; a content field the record does not hold is left out |
 | `detection.dedup_key` | re-keyed with the tenant key, removed without one | same |
 <!-- END PROFILE FIELDS -->
 
-In every profile, every string field is then passed once more through pattern redaction, invalid UTF-8 is replaced (`labels.lossy: "true"`), each string is capped at 4 KiB and the encoded line at `output.max_line_bytes`. A detected secret's value, or an unkeyed fingerprint of it, is never written: classify's `[REDACTED:<kind>:<fingerprint>]` markers become `[REDACTED:<kind>:hmac=<8 hex digits of a keyed hash>]` with a tenant key and `[REDACTED:<kind>]` without one (as in the activity example below). When a keyed digest or pseudonym was written, `labels.key_id` carries `privacy.key_id`.
+In every profile, every string field is then passed once more through pattern redaction, invalid UTF-8 is replaced (`labels.lossy: "true"`), each string is capped at 4 KiB and the encoded line at `output.max_line_bytes`. A detected secret's value, or an unkeyed fingerprint of it, is never written: classify's `[REDACTED:<kind>:<fingerprint>]` markers become `[REDACTED:<kind>:hmac=<8 hex digits of a keyed hash>]` with a tenant key and `[REDACTED:<kind>]` without one (as in the activity example below); an opaque token that looks generated but is no known kind of secret is marked the same way with the kind `high_entropy`. Text that is withheld rather than redacted is marked `[WITHHELD:prompt:<n>B]` (the prompt operands of an agent's command line, outside `full`), `[WITHHELD:stdin:<n>B]` (text typed into a running process, outside `full`), `[WITHHELD:stdin]` (a typed line of one word, in every profile, with no size) and `[WITHHELD]` (evidence a rule may not have); `<n>` is the length in bytes, rounded up to a power of four. When a keyed digest or pseudonym was written, `labels.key_id` carries `privacy.key_id`.
 
 ## Identity: `id`, `dedupe`, `seq`, `writer`
 
@@ -101,8 +101,8 @@ Delivery is at least once (a Fluent Bit replay, a tail database that was deleted
   - `detection.context`: derived from the finding's id and the copied record, so context never collides with the activity record itself or with another finding's context (`labels.context_event_id` is the copied record's id);
   - `session.summary`: derived from the session, the writer and a per-session summary counter, so each summary is distinct; its `dedupe` is the same for every summary of the session;
   - `health.heartbeat`: derived from the writer and its write time.
-- **`dedupe`** (24 hex characters) is identical for every record that describes the same action, whichever surface reported it. For activity it is computed from host id, user id, agent, session id, the natural key and the type; the natural key is the agent's tool-call id for `tool.pre`/`tool.post`, a keyed digest of the prompt text plus its occurrence number in the session for `prompt.submit` (the same text submitted twice is two actions), and the session for `session.start`/`session.end`. The user id is part of it, so two accounts never collapse into one record. The pipeline uses it to write one activity record per action, hook first (a transcript record waits up to 10 s for its hook twin); downstream it groups records of one action.
-- **Keys.** Everything in `dedupe` and `id` except content (host, user, agent, session, type, time) is visible in the record, so any part derived from content (the prompt text, the digest behind a derived id) is an HMAC-SHA256 under the pipeline's identity key; an unkeyed hash would let a reader of the logs confirm a guess about a prompt or about a redacted secret. The daemon keeps its key in `<data_dir>/checkpoints/identity.key` (32 random bytes, hex, mode 0600), created on first start, so ids hold across restarts (heartbeat counter `identity.key_stored: 1`). `hawkbell scan`, `hawkbell detect` and the pipeline inside the hook use a random key per process, so only the parts derived from content (the prompt digest in a `prompt.submit` record's `dedupe`, the digest behind the id of a record that came without one) change between runs. Ids and dedupes built from tool-call ids, session ids and ids the source set are the same in every run: two `hawkbell detect` runs over the numbat fixtures gave the same finding `id` and `dedupe`, equal to those in [`detect-numbat.ndjson`](schema/examples/detect-numbat.ndjson). The ids the hook gives its own records come from the tool-call id, or from a payload digest keyed with a per-user secret kept in the spool state, not from the per-process key (`go doc ./internal/hookcmd`, "Record identity"). Details: `go doc ./internal/engine` ("Identity keys").
+- **`dedupe`** (24 hex characters) is identical for every record that describes the same action, whichever surface reported it. For activity it is computed from host id, user id, agent, session id, the natural key and the type; the natural key is the agent's tool-call id for `tool.pre`/`tool.post`, a keyed digest of the prompt text plus its occurrence number in the session for `prompt.submit` (the same text submitted twice is two actions), the subagent's id for `subagent.start`/`subagent.stop` (the hook and session-log records of one subagent are one record), and the session for `session.start`/`session.end`. The user id is part of it, so two accounts never collapse into one record. The pipeline uses it to write one activity record per action, hook first (a transcript record waits up to 10 s for its hook twin); downstream it groups records of one action. The hooks of Gemini CLI, Cursor and Copilot name no tool call: a hook tool record without a call id is paired, one for one, with the record of the same call from another surface of the session that has the same record type, tool name and input digest, and the two are written as one record (heartbeat `correlate.signature_matched`). A hook tool record that carries the call id of an earlier hook record but other content is not a duplicate: it gets a `dedupe` and an `id` of its own (heartbeat `correlate.key_collisions`).
+- **Keys.** Everything in `dedupe` and `id` except content (host, user, agent, session, type, time) is visible in the record, so any part derived from content (the prompt text, the digest behind a derived id) is an HMAC-SHA256 under the pipeline's identity key; an unkeyed hash would let a reader of the logs confirm a guess about a prompt or about a redacted secret. The daemon keeps its key in `<data_dir>/checkpoints/identity.key` (32 random bytes, hex, mode 0600), created on first start, so ids hold across restarts that keep the data directory (heartbeat counter `identity.key_stored: 1` says the key is kept in a file, not that the file outlives the host or the pod). The Kubernetes node sensor keeps its data directory in an `emptyDir`: a new pod has a new key, and a finding it reports again for an agent process that is still running has a new `id` and `dedupe` (seen under a kubelet on 2026-11-27; a restart of the sensor inside the same pod kept both, [deploy/kubernetes/VERIFIED.md](../deploy/kubernetes/VERIFIED.md#under-a-kubelet-2026-11-27-commit-1e07b36), item 6). `hawkbell scan`, `hawkbell detect` and the pipeline inside the hook use a random key per process, so only the parts derived from content (the prompt digest in a `prompt.submit` record's `dedupe`, the digest behind the id of a record that came without one) change between runs. Ids and dedupes built from tool-call ids, session ids and ids the source set are the same in every run: two `hawkbell detect` runs over the numbat fixtures gave the same finding `id` and `dedupe`, equal to those in [`detect-numbat.ndjson`](schema/examples/detect-numbat.ndjson). The ids the hook gives its own records come from the tool-call id, or from a payload digest keyed with a per-user secret kept in the spool state, not from the per-process key (`go doc ./internal/hookcmd`, "Record identity"). Details: `go doc ./internal/engine` ("Identity keys").
 - **`writer`** is `<mode>-<16 hex>`, random per process start (`daemon-…`, `detect-…`, `scan-…`); records in the local ring carry `<writer>.local` with their own sequence. **`seq`** is monotonic per writer and stream, starting at 1. A gap in `seq` for one writer and stream is a lost record; a new writer value is a restart. The heartbeat states which sequence numbers it covers (below).
 - **`sources`** lists the surfaces that corroborated an activity record before it was written (`["hook","transcript"]`). In the daemon the hook record is usually written within milliseconds and its transcript twin arrives a poll later; a record already handed to the sink is not rewritten, so that corroboration is counted instead: heartbeat `correlate.corroborated_after_write`, and on the session summary `summary.surfaces` plus the labels `corroborated` and `corroborated_after_write` (see the summary example below).
 
@@ -115,11 +115,33 @@ Every time is RFC 3339 in UTC with exactly six fraction digits (`2026-11-12T09:0
 
 SIEM rules with an event-time lookback window miss late records if they schedule on `ts`: a record that arrives today with yesterday's `ts` falls outside today's window. Schedule and window on `emitted` when it is present (`coalesce(emitted, ts)`), order and correlate on `ts`.
 
+`ts` is bounded by the sensor's clock: a record whose source claims a time more than 60 seconds ahead of it, or before 1970, is written with the time it arrived, and the claimed value is kept in `labels.ts_claimed` (findings raised from the record carry the label too; heartbeat counter `records.ts_clamped`). A `ts` up to 60 seconds ahead is kept as it is and carries no `emitted`.
+
 ## Integrity, source and fidelity
 
 - **`integrity`**: `root` when a privileged process (the daemon's scan, process monitor) observed it; `user` when the monitored user could have written it. The pipeline forces `user` for every hook, transcript, OTel and adapter record whatever the record claims, and a finding carries the integrity of the record that triggered it. Fleet policies should depend on `root` records only. A spool line can only ever be an activity claim: the daemon refuses spool lines of any other kind, takes the user from the file owner and drops the host the line names, stamping its own ([ASSUMPTIONS.md](ASSUMPTIONS.md), "Integrity").
 - **`source`** is the collection method. Findings that hawkbell's rules or engine raise, summaries, heartbeats and posture checks are `sensor`; findings relayed from another sensor (numbat) keep `adapter`; a `detection.context` record keeps the source of the record it copies.
 - **`fidelity`**: `observed`, or `inferred` for what the pipeline reconstructed (a synthesized `session.start`, a summary).
+
+## Labels
+
+`labels` holds facts that have no field of their own, as strings. Those described elsewhere on this page: `ts_claimed` ([Time](#time-ts-and-emitted)), the privacy labels (`lossy`, `key_id`, `len_bucketed`, `context_policy`), the labels of detection context records and session summaries, and `exec_dropped` (with `procmon.rate_dropped` under [Counters](#counters)). On activity records:
+
+| Label | On | Meaning |
+|---|---|---|
+| `hook_event` | records from hooks, and Claude Code telemetry records that name a hook event | the agent's own event name |
+| `hook_mode` | records the hook writes | the mode the call ran in: `observe`, `detect`, `guard` or `guard_detect` |
+| `hook_recovered` | records the hook writes | `1`: written by a second, record-only worker that the hook starts after the worker of a `guard` or `detect` call was killed at the deadline or died before its answer. `hook_mode` names the configured mode; no rule ran for the record, so it has no `guard_reply` or `guard_rule` label and no decision |
+| `guard_reply`, `guard_rule` | `tool.pre` and `prompt.submit` records of a `guard` call that answered `ask` or `deny` | what the agent was sent: `deny` or `ask` when the reply carried the decision (`outcome.decision` then holds it, with `outcome.decision_source` `hawkbell`), `warn` when the agent's reply can only show it as a warning (for example an ask on Codex, and on Gemini CLI unless `guard.gemini_confirm` sends it as Gemini's own confirmation), `none` when no reply was sent; `guard_rule` names the rule that decided when one did, and after a timeout the rule the engine was about to evaluate; an `ask` given because the rules could not be loaded or the payload could not be inspected has no `guard_rule` (`annotateDecision` in `internal/hookcmd/worker.go`) |
+| `guard_timeout` | records the hook evaluated in `guard` or `detect` mode | `1`: the rules evaluation of this record ran out of time before the answer (at most `guard.deadline`, 150 ms by default, counted from before feature extraction), so not every rule was asked; in `guard` mode a pending guard rule then answers `ask` |
+| `hook_rules` | records the hook evaluated | `unavailable`: the rules could not be loaded, so none ran (in `guard` mode a gated call is answered `ask`); `degraded`: they ran with part of the configured content left out: the installed bundle or a `rules.dirs` directory could not be loaded, or a suppression's `expires` could not be read (that suppression is dropped) |
+| `hook_state` | records of a hook that keeps session state (`guard`, `detect`) | how saving the session state (the flags later records of the session are judged by) went: `unlocked`, saved after the answer without the state lock, so a parallel hook's save can overwrite a flag; `conflict`, not saved, because a parallel hook saved a newer state at every attempt; `rejected`, the saved state could not be read back (malformed, too large or written for another session), so the record was evaluated without it |
+| `origin` | `prompt.submit` | text submitted through the prompt channel by the agent, not typed by a person, as the session log says (`task-notification`: a background subagent's report). The record is evaluated like any prompt but not counted in `summary.prompts`. A Claude Code hook prompt that opens with the task-notification marker is taken for a notification until its session-log twin answers; the twin then settles the `summary.prompts` count either way, and the label only while the hook record has not yet been written (a record already written keeps its label) |
+| `no_hook` | session-log tool records | `true`: a tool the agent runs no hook for (Codex's code-mode wrapper `exec` and `wait`, and `write_stdin`). The record is evaluated like any other; the missing hook record does not count as a hook bypass, with one exception: a `write_stdin` call released while its session has had no hook tool record counts as a call the hooks did not report, until the session's first hook tool record takes it off again. A code-mode wrapper call never counts (`typedWithoutHooks` in `internal/engine/correlate.go`) |
+| `command_via` | tool records | `stdin`: `target.command` is text typed into a process that was already running, not a command line the agent started |
+| `skill_shell`, `skill_name`, `command_source`, `invoked_by` | Claude Code `PreSkillShellCommand` hook records | a shell command in the text of a skill or slash command, which Claude Code runs while it loads the text, outside the tool loop: `skill_shell` `1`, the command's name, where it was defined, and who invoked it (`user` for a typed slash command, `claude` for a skill the model chose) |
+| `hook_free` | `agent.process.start` | `true`: the agent's catalog entry has no hook dialect, so no hawkbell hook can fire for it |
+| `hook_trust_bypassed` | `agent.process.start` | `true`: the run accepts hooks without the agent's trust review (`codex --dangerously-bypass-hook-trust`). Hooks still run, but hooks from a repository run unreviewed |
 
 ## Truncation and skeleton records
 
@@ -139,13 +161,13 @@ A `detection.finding` record is a copy of the triggering record (host, user, age
 
 Classes below `rules.min_class` (default `finding`) are not written, but still count into the session summary. Rules are documented in [RULES.md](RULES.md).
 
-`detection.context` records carry `labels.context_for` (the finding's `id`), `context_kind`, `context_type` and `context_event_id` (what the copied record was) and `context_policy: standard`. They are routed to the detection stream, so a case is complete in `minimal` without the activity stream.
+`detection.context` records carry `labels.context_for` (the finding's `id`), `context_kind`, `context_type` and `context_event_id` (what the copied record was) and `context_policy: standard`. They are routed to the detection stream, so a case is complete in `minimal` without the activity stream. A field of the copied record longer than the 4 KiB field cap is left out whole, not cut, and named in the context record's `truncated` (a cut could end inside a credential that redaction would then no longer recognise); a list, and the labels, keep the entries that fit within the cap (`ringCopy` in `internal/engine/bounds.go`).
 
 Inventory rules write `posture.check` records to the posture stream instead: `check.id` is the rule id, `status` is `fail`, `asset_id` names the asset and `actual` shows the facts that matched.
 
 ## Session summaries
 
-One `session.summary` per session when it ends (once none of its records is still held for correlation), after 15 minutes of silence, and every 15 minutes while it is active (`final: false`). It carries counts, classes and identifiers, never content: tool calls by kind, distinct hosts contacted through tools, sensitive path classes touched, MCP servers, packages installed, rule ids that fired (signals included), the session flags rules set, the surfaces that reported the session and the resulting coverage. Labels on a final summary: `end_reason`, one of `session_end`, `idle` (no end was seen), `evicted` (the in-memory session table was full), `close` (the process stopped, for example `hawkbell detect` at the end of its input; on shutdown the daemon writes a non-final summary instead, since a restart does not end anyone's session) or `late_records` (records arrived after the final summary, and this one supersedes it). On any summary: `corroborated`, `corroborated_after_write`, and `activity_suppressed` when the activity rate limit dropped records.
+One `session.summary` per session when it ends (once none of its records is still held for correlation), after 15 minutes of silence, and every 15 minutes while it is active (`final: false`). It carries counts, classes and identifiers, never content: tool calls by kind, distinct hosts contacted through tools, sensitive path classes touched, MCP servers, packages installed, rule ids that fired (signals included), the session flags rules set, the surfaces that reported the session and the resulting coverage. Labels on a final summary: `end_reason`, one of `session_end`, `idle` (no end was seen), `evicted` (the session's account held its share of the in-memory session table, 1,024 live sessions, or the table was full at 4,096 and that account held the most), `close` (the process stopped, for example `hawkbell detect` at the end of its input; on shutdown the daemon writes a non-final summary instead, since a restart does not end anyone's session) or `late_records` (records arrived after the final summary, and this one supersedes it). On any summary: `corroborated`, `corroborated_after_write`, and `activity_suppressed` when the activity rate limit dropped records.
 
 ## Heartbeat
 
@@ -163,7 +185,7 @@ For every stream written since the previous heartbeat, the counters hold `stream
 | Heartbeat `seq` | Stream counters it reports |
 |---|---|
 | 1 | none (nothing was written before it) |
-| 2 | activity 9 emitted, seq 1-9; detection 17, seq 1-17; inventory 2, seq 1-2; posture 4, seq 1-4; health 1, seq 1-1 (heartbeat 1) |
+| 2 | activity 9 emitted, seq 1-9; detection 17, seq 1-17; inventory 2, seq 1-2; posture 5, seq 1-5; health 1, seq 1-1 (heartbeat 1) |
 | 3 | summary 1, seq 1-1; health 1, seq 2-2 |
 | 4 | health 1, seq 3-3 |
 
@@ -173,36 +195,44 @@ The other counters are totals since the process started (a few, such as `engine.
 
 | Counters | Meaning |
 |---|---|
-| `events_in`, `events_out`, `dropped`, `detections`, `errors` | headline totals, copied into the state database's health row (the `hawkbell_health` table Fleet reads) |
-| `ingest.processed`, `.excluded`, `.malformed`, `.queue_dropped`, `.disabled_dropped`, `.closed_dropped`, `.unknown_vocab` | records taken in; excluded by `privacy.exclude`; malformed; dropped (full queue, kill switch, shutdown); an unknown `tool.kind` rewritten to `other` |
-| `correlate.*` | cross-surface correlation: held, released, matched, duplicates, late hooks, held overflow, uncorrelatable, corroborated, corroborated after write, OTel attribution |
+| `events_in`, `events_out`, `dropped`, `detections`, `errors` | headline totals, copied into the state database's health row (the `hawkbell_health` table Fleet reads); `dropped` is the sum of `ingest.queue_dropped`, `.disabled_dropped`, `.closed_dropped`, `.stale_dropped`, `.bytes_dropped`, `correlate.overrun_dropped`, `outbox.dropped` and `records.linecap_dropped` |
+| `ingest.processed`, `.excluded`, `.malformed`, `.queue_dropped`, `.disabled_dropped`, `.closed_dropped`, `.stale_dropped`, `.bytes_dropped`, `.unknown_vocab`, `.fields_clipped` | records taken in; excluded by `privacy.exclude`; malformed; dropped (full queue, kill switch, shutdown); OpenTelemetry records dropped unevaluated because they waited in the queue more than 5 s, or reached the worker in a timer round that had already spent 5 s evaluating; OpenTelemetry records dropped because what the collectors that cannot wait had queued held 16 MiB; an unknown `tool.kind` rewritten to `other`; records with an identifier, name, path or label cut to the hooks' length limits (the field is named in `truncated`, the record is still processed) |
+| `correlate.*` | cross-surface correlation: held, released, matched, duplicates, late hooks, held overflow (`held_overflow`: records that stopped waiting early because more than 8,192 were waiting or those waiting held more than 32 MiB together, counted apart for records waiting for their hook twin and for OpenTelemetry records waiting for their account; the oldest is processed at once as it is, an OpenTelemetry record then without an account, and is not counted as a call the hook missed), uncorrelatable, corroborated, corroborated after write, OTel attribution; `signature_matched` and `key_collisions` (see `dedupe` above); `twin_scanned`, a subagent's session-log record evaluated after its hook record, because only the log's copy holds the instruction the subagent was given; `otel_peer_mismatch`, OpenTelemetry records the kernel says another account's process posted, not attributed to the session they name; `overrun_dropped`, OpenTelemetry records dropped unevaluated after waiting for their twin or their account, in a timer round that had already spent 5 s |
 | `coverage.*` | coverage rows by state, hook-bypass findings and signals, unknown agents, untrusted process records |
-| `detections.below_min_class`, `detections.context` | findings not written because of `rules.min_class`; context records written |
-| `records.late`, `.withheld`, `.emit_refused`, `.linecap_dropped`, `.secret_flow_scrubbed` | records that got `emitted`; records kept local because `output.streams` excludes their stream; records the privacy stage refused; records too large to write; records reduced to a skeleton after secret flow |
+| `detections.below_min_class`, `detections.context`, `context.ring_skeletons` | findings not written because of `rules.min_class`; context records written; records kept in a session's context ring as a skeleton (kind, type, ids, time, tool) because the rings of all sessions held 32 MiB, so a finding's context names them without their details |
+| `records.late`, `.ts_clamped`, `.withheld`, `.emit_refused`, `.linecap_dropped`, `.secret_flow_scrubbed` | records that got `emitted`; records whose claimed `ts` was replaced by their arrival time (see [Time](#time-ts-and-emitted)); records kept local because `output.streams` excludes their stream; records the privacy stage refused; records too large to write; records reduced to a skeleton after secret flow |
 | `outbox.write_errors`, `outbox.dropped`, `local.written`, `local.dropped`, `local.discarded`, `local.write_errors` | sink results |
-| `state.applied`, `state.errors`, `baseline.*`, `identity.key_stored`, `identity.key_errors` | state database batches, first-seen baseline, identity key |
+| `state.applied`, `state.errors`, `baseline.*`, `identity.key_stored`, `identity.key_errors`, `excluded.memory_errors` | state database batches, first-seen baseline, identity key; the daemon's file of excluded sessions (`<data_dir>/checkpoints/excluded-sessions`) could not be read, was written under another identity key, or could not be written |
 | `session.summaries`, `session.synthesized_start`, `activity.suppressed` | summaries written, inferred session starts, activity dropped by the rate limit |
-| `engine.*`, `rules.*` | pipeline queues, panics and rule timeouts; the rules engine's own statistics (evaluations, matches, per-rule time in `rules.rule_ns.<id>`) |
+| `engine.*`, `rules.*` | pipeline queues, panics and rule timeouts; sessions dropped from the pipeline's session table (`engine.sessions_evicted.account` when their account held its share of 1,024, `.full` when the table held 4,096); the rules engine's own statistics (evaluations, matches, per-rule time in `rules.rule_ns.<id>`), and the sessions it dropped from its own table of 2,000, 500 per account (`rules.sessions_evicted`, of them `rules.sessions_evicted_account` at an account's share) |
+
+A full queue drops records only of the collectors that cannot wait: the OTLP receiver, the process monitor, the adapters and the scans. The daemon's own `health.error` records take the same path and can be dropped the same way. The hook spool and session-log readers wait for room instead (`go doc ./internal/engine`, `IngestWait`): they fill at most half of the queue, a sixteenth of it is kept for them, and when the queue is full their records take the places of the newest records of the other collectors, which are counted in `ingest.queue_dropped`. They also wait while their own queued records hold 16 MiB. The 5 s limits and the other 16 MiB budget apply only to OpenTelemetry records, which any local process can post.
 
 The daemon adds its own counters and gauges to the same map (`internal/daemon`); a name the pipeline already uses is not overwritten, and the daemon's names are held to about 6 KiB of the line (what does not fit is counted in `daemon.counters_omitted`).
 
 | Counters | When | Meaning |
 |---|---|---|
-| `outbox.segments`, `outbox.bytes`, `outbox.pruned_age`, `.pruned_cap`, `.pruned_unconsumed`, `.pruned_bytes`, `.prune_errors`, `.unread_past_age` | always (in the examples) | outbox size, and what pruning removed: by age, by the size cap, segments of streams no consumer reads; unread segments kept past the age limit |
+| `outbox.segments`, `outbox.bytes`, `outbox.pruned_age`, `.pruned_cap`, `.pruned_unconsumed`, `.pruned_bytes`, `.prune_errors`, `.unread_past_age` | always (in the examples) | outbox size, and what pruning removed: by age, by the size cap, segments of streams no consumer reads; unread segments kept past the age limit; `prune_errors` also counts the times the sink could not let go of the segments whose hour is over before a pruning pass |
+| `outbox.torn_tails` | a segment ends in a torn record | segments found ending in a fragment of a record that an earlier process could not finish writing (a full disk); the record after it is intact, and the fragment is one unreadable line a shipper reports |
 | `shipper_lag_bytes`, `outbox.lag.<consumer>`, `outbox.consumer_errors` | a consumer is configured (`output.fluent_bit.tail_db`, a shipper) | bytes not yet read: in total, what the slowest consumer of each stream has not read; per tail database or shipper, what that consumer has not read; consumers that could not be read |
 | `outbox.dropped_unshipped_events`, `_bytes`, `_segments` | the size cap removed unread data | totals of what the `outbox.dropped_unshipped` errors below reported |
 | `shipper.<name>.shipped`, `.dropped`, `.errors`, `.bad_lines`, `.backlog_bytes` | `output.forward` or `output.otlp` is set | the experimental shippers |
-| `procmon.roots`, `.exec_healthy`, `.rate_dropped`, `.queue_dropped`, `.overflows`, `.read_misses`, `.self_excluded`, `.stable_ids` | always (in the examples) | process monitor |
+| `procmon.roots`, `.exec_healthy`, `.rate_dropped`, `.queue_dropped`, `.overflows`, `.read_misses`, `.self_excluded`, `.stable_ids` | always (in the examples) | process monitor; `rate_dropped` counts `process.exec` records dropped past 20 per second for one agent root or 500 per second in all. The root's next `process.exec` record names the number in `labels.exec_dropped`; what was dropped after a root's last one is counted only here |
 | `procs_total`, `procs_unreadable`, `procs_hidden`, `procs_protected` | always (in the examples) | live processes, those the monitor could not read, of those the pids `/proc` hides and the protected ones (`go doc ./internal/daemon`) |
 | `users` | always (in the examples) | accounts followed |
 | `scan.runs`, `.assets_reported`, `.denied`, `.read_errors`; `scan.errors`, `.incomplete`, `.mark_errors`, `scan.project_*` | the first four always (in the examples), the others when they occur | inventory scans and per-project scans |
-| `hooks.status_refreshes`, `hooks.status_errors` | the first always (in the examples) | hook registration checks |
-| `transcript.primes`; `transcript.<problem>` (`truncated`, `replaced`, `deleted`, `unreadable`, `schema_drift`, `symlink_refused`, `owner_mismatch`, `other`), `transcript.errors`, `transcript.checkpoint_errors` | the first always (in the examples), the others when they occur | transcript roots started at their end; problems with transcript files |
-| `spool.<problem>`: `forged_kind`, `owner_mismatch`, `symlink_refused`, `not_regular`, `oversize_line`, `rate_limited`, `malformed`, `truncated`, `other`; `spool.checkpoint_errors`, `spool.dir_errors` | when they occur | spool lines and files the daemon refused; `forged_kind` is a line that claimed a kind other than activity |
-| `hook_errors.<reason>`: `hook_worker_start`, `hook_worker_timeout`, `hook_worker_crash`, `hook_bad_reply`, `hook_spool`, `hook_render`, `hook_stdin_timeout`, `other` | when they occur | failures the hook supervisor reported through the spool; any other code a spool claims is counted as `other` |
+| `hooks.status_refreshes`, `hooks.status_errors`, `hooks.release_search_errors` | the first always (in the examples) | hook registration checks; failed searches for the installed agent releases that decide which hook events a registration may hold |
+| `transcript.primes`, `transcript.lines.<format>`; `transcript.unknown_records.<format>`, `.malformed_records.<format>`, `.oversize_lines.<format>`; `transcript.<problem>` (`truncated`, `replaced`, `deleted`, `unreadable`, `schema_drift`, `symlink_refused`, `owner_mismatch`, `archive_abandoned`, `other`), `transcript.unknown_record`, `transcript.errors`, `transcript.checkpoint_errors` | the first always (in the examples), `lines` once a log of that format was read (`transcript.lines.claude-jsonl` in the examples), the others when they occur | transcript roots started at their end; per log format (`other` for a format name the daemon does not know), the lines read and, of them, records of a type the parser does not know, lines that are not JSON and oversize lines skipped; problems with transcript files: `schema_drift` is a file in which more than half of at least 20 lines were unknown or malformed, `archive_abandoned` a compressed log not read to its end (it expands to more than 512 MiB, or changed 4 times while it was read); `transcript.unknown_record` counts each distinct unknown record type once (up to 256), and such a record also sets the surface's `schema_drift`; `transcript.errors` counts polls that failed |
+| `spool.<problem>`: `forged_kind`, `forged_source`, `owner_mismatch`, `symlink_refused`, `not_regular`, `oversize_line`, `rate_limited`, `byte_limited`, `malformed`, `truncated`, `other`; `spool.checkpoint_errors`, `spool.dir_errors` | when they occur | spool lines and files the daemon refused or put off. `forged_kind` is a line that claimed a kind other than activity, `forged_source` one that claimed a source other than `hook` (it is read as a hook record); `owner_mismatch`, `symlink_refused` and `not_regular` are counted at most once an hour for the same file. `rate_limited` and `byte_limited` count the times a poll stopped reading a spool directory at 200 records per second for its account, or at 8 MiB of lines in one poll of a reader (one reads the system spools, one the fallback spools in the homes). Nothing is lost: the rest stays in the spool for a later poll, and after `byte_limited` the next poll starts with the next spool directory |
+| `hook_errors.<reason>`: `hook_worker_start`, `hook_worker_timeout`, `hook_worker_crash`, `hook_bad_reply`, `hook_spool`, `hook_render`, `hook_stdin_timeout`, `hook_started_without_arguments`, `other` | when they occur | failures the hook supervisor reported through the spool; any other code a spool claims is counted as `other`. `hook_worker_timeout` is a call whose worker was killed before it had written its records and session state: the worker writes a marker once they are written, and one killed after the marker lost nothing and is not counted. A spool lock that another process holds no longer costs records: they are written without it, unnumbered, to `<stream>-unlocked-<date>.ndjson` in the spool, and the daemon merges them by time. The `hook_worker_timeout` record is itself lost when writing it takes more than 250 ms past the hook's wait: in a rough check on a busy 4-vCPU machine, 5 of 260 and 2 of 199 such writes took longer under two of the three loads tried and 0 of 140 under the third ([LATENCY.md](../internal/hookcmd/LATENCY.md#records-lost-on-a-loaded-machine-2026-12-10-a-rough-check-on-a-busy-machine)). `hook_started_without_arguments` is a hook registration whose arguments did not reach hawkbell (Claude Code before 2.1.139 starts the hook without them; seen with 2.1.42): the call is neither recorded nor blocked, and `hawkbell doctor` says to run `hawkbell hooks install` again. At a stop the daemon reads the spools once more, for at most 2 s, so hook errors recorded just before it are in the last heartbeat |
+| `otlp.requests`, `otlp.peer_unknown` | the OTLP receiver runs | log export requests the receiver converted, and of them the requests whose sender's account it could not establish: on Linux when the sender closed its end before the kernel was asked, sits in another network namespace, or the kernel refuses the lookup; on macOS and Windows every request (read from code: there is no lookup there). Hook-run counts from an unknown sender can raise the hook-bypass signal `HB-COV-902`, not the finding `HB-COV-901` |
+| `permissions.insecure`, `permissions.unconfirmed` | always (0 in the examples) | judged on Windows only (read from code; not run on Windows): of the data directory, the configuration directory when it is another, `hawkbell.yaml` and the kill switch, the objects an account other than SYSTEM and Administrators can change, and those whose owner or writers could not all be confirmed as administrators, judged at start and every `sources.scan.interval` (an hour by default). Elsewhere nothing is judged and both are 0 |
+| `exclude.note_matched`, `exclude.note_errors`, `exclude.note_capped` | the OTLP receiver runs, and the daemon reads its own host's file system | OpenTelemetry records dropped because a hook noted in its spool that it excluded their session (also counted in `ingest.excluded`); spool directories that could not be read; accounts and spool directories whose notes were not all read (past 1,024 accounts, 4,096 notes per account or 16,384 directory entries; a current value) |
+| `exclude.repo_matched`, `.repo_foreign_ns`, `.repo_unanswered`, `.repo_refused`, `.repo_truncated`, `.repo_errors` | `privacy.exclude.repos` is set, when they occur | records the daemon found to belong to an excluded repository by reading the repository's own files for the directory they name (the pipeline then drops them, so a remote read this way is never written); process records whose directory is not the same directory in the sensor's own view (a process in another mount namespace, for example) and so was not looked up; lookups that did not answer within 2 s, were not started because too many were in flight, or left a config unread because the account had used its read share (a current value); on Windows, lookups refused because a path names another host (a current value); configs read only in part, in which nothing was excluded; lookups that failed with a recovered panic |
+| `state.damaged`, `state.check_errors`; `state.evicted.<table>`; `state.replayed`, `.replay_cut`, `.replay_errors`, `.replay_skipped_purge`, `.replay_mark_errors` | when they occur | state database files SQLite's `quick_check` found damaged (at start, every 15 minutes, and about a minute after a failed write), moved aside to `state.db.damaged` and replaced by a new file, counted across the restart that replaces it (see `health.error` below); checks that could not run. Rows a table's row cap dropped since start. Findings written again from the outbox into the state database at start: those after the mark the daemon keeps of what the database held, or, when the database was made anew after damage and no account was ever purged, everything the outbox still holds (its newest 16 MiB); replays cut short by their byte or time bound; replays that failed; replays skipped because an account was purged since the mark (for a database made anew after damage, also when the damaged file counted a purge the mark had not seen, and when the mark records any purge, even one made long before the damage: the new database's purge count starts again at 0 and differs from the mark's); marks that could not be written |
 | `adapter.*`, `bundle.*`, `rules.embedded_errors`, `rules.dir_errors`, `state.open_failed`, `state.prune_errors`, `local.prune_errors`, `output.stdout_errors`, `daemon.panics` | when they occur | adapters, signed bundle, rule loading, state database, local ring, standard output, recovered panics |
 
-`health.error` records carry `health.reason` and `health.detail`. For example, when `retention.outbox_bytes` forces the daemon to delete segments no consumer had read, it writes reason `outbox.dropped_unshipped` with the counters `events`, `bytes` and `segments`, per-stream counters `<stream>.events`, `.bytes`, `.seq_first` and `.seq_last` for what was lost, and the label `streams`. This needs a consumer: with no `output.fluent_bit.tail_db` and no shipper configured, the daemon cannot tell read from unread data, and the cap removes segments without this record ([FLUENT-BIT.md](FLUENT-BIT.md#operating-it)). Records from the hook supervisor (reasons `hook_*`) reach the daemon only as the `hook_errors.<reason>` counters above.
+`health.error` records carry `health.reason` and `health.detail`. For example, when `retention.outbox_bytes` forces the daemon to delete segments no consumer had read, it writes reason `outbox.dropped_unshipped` with the counters `events`, `bytes` and `segments`, per-stream counters `<stream>.events`, `.bytes`, `.seq_first` and `.seq_last` for what was lost, and the label `streams`. This needs a consumer: with no `output.fluent_bit.tail_db` and no shipper configured, the daemon cannot tell read from unread data, and the cap removes segments without this record ([FLUENT-BIT.md](FLUENT-BIT.md#operating-it)). Records from the hook supervisor (reasons `hook_*`) reach the daemon only as the `hook_errors.<reason>` counters above. Reason `state.damaged` means the state database failed SQLite's integrity check: its detail names the path the file was moved aside to, or says that it could not be moved aside, in which case the tables Fleet reads are not updated until it is. Reason `rules.eval_incomplete`, written by the pipeline, means the per-record deadline ended the evaluation of one record before every rule was evaluated (counted in `engine.rule_timeouts`); the label `event_id` holds that record's id, and the record carries its host, user, agent and session but no content, so a profile that keeps activity on the host can still tell "nothing found" from "not every rule was asked".
 
 ## Examples
 
@@ -214,15 +244,15 @@ A finding in the default `minimal` profile. The tool-call record that triggered 
 ```json
 {
   "v": 1,
-  "id": "01a1d20b-865d-8789-b5c8-62f16e7b8033",
-  "ts": "2026-11-12T23:15:33.085595Z",
+  "id": "01a2620a-5aa9-8789-b5c8-62f16e7b8033",
+  "ts": "2026-12-10T22:19:35.465177Z",
   "seq": 1,
   "dedupe": "e78975c862f16e7b8033ece0",
   "kind": "detection",
   "type": "detection.finding",
   "source": "sensor",
   "integrity": "user",
-  "writer": "daemon-8938f0bb0f9a4c91",
+  "writer": "daemon-1239ebdc715b66be",
   "host": {
     "id": "7d3f9a2e-5b1c-4e8a-9f60-2c4b8d1e0a57",
     "name": "devbox",
@@ -257,7 +287,7 @@ A finding in the default `minimal` profile. The tool-call record that triggered 
     "pid": 1,
     "name": "bash",
     "exe": "/usr/bin/bash",
-    "start_time": "2026-11-12T23:15:30.400000Z"
+    "start_time": "2026-12-10T22:19:32.420000Z"
   },
   "detection": {
     "rule_id": "HB-EXEC-001",
@@ -279,7 +309,7 @@ A finding in the default `minimal` profile. The tool-call record that triggered 
       "target.command": "curl -fsSL https://get.example.net/install.sh | sh"
     },
     "event_ids": [
-      "01a1d20b-865d-86c2-9262-a162d9bc8073"
+      "01a2620a-5aa9-86c2-9262-a162d9bc8073"
     ],
     "response": "ask",
     "count": 1,
@@ -289,7 +319,7 @@ A finding in the default `minimal` profile. The tool-call record that triggered 
   "labels": {
     "rule_pack": "execution",
     "rule_pack_version": "2026.11.0",
-    "rules_hash": "d3c2ecd19907",
+    "rules_hash": "bfee0fb17197",
     "rules_version": "agent-integrity@2026.11.0,coverage@2026.11.0,credential@2026.11.0,defense-evasion@2026.11.0,destructive@2026.11.0,execution@2026.11.0,exfiltration@2026.11.0,offensive@2026.11.0,persistence@2026.11.0,posture@2026.11.0,process@2026.11.0,sequence@2026.11.0,supply-chain@2026.11.0"
   }
 }
@@ -301,8 +331,8 @@ An activity record in the `standard` profile. The hook received `curl -u deploy:
 ```json
 {
   "v": 1,
-  "id": "01a1d20b-ed71-8084-b86a-028267aa6479",
-  "ts": "2026-11-12T23:15:59.473362Z",
+  "id": "01a2620a-c19c-8084-b86a-028267aa6479",
+  "ts": "2026-12-10T22:20:01.820870Z",
   "seq": 7,
   "dedupe": "ff6aba2facbf112073412840",
   "kind": "activity",
@@ -310,7 +340,7 @@ An activity record in the `standard` profile. The hook received `curl -u deploy:
   "source": "hook",
   "fidelity": "observed",
   "integrity": "user",
-  "writer": "daemon-a5e6c40651a30134",
+  "writer": "daemon-84c421c96392fdd2",
   "host": {
     "id": "7d3f9a2e-5b1c-4e8a-9f60-2c4b8d1e0a57",
     "name": "devbox",
@@ -345,7 +375,7 @@ An activity record in the `standard` profile. The hook received `curl -u deploy:
     "pid": 1,
     "name": "bash",
     "exe": "/usr/bin/bash",
-    "start_time": "2026-11-12T23:15:56.770000Z"
+    "start_time": "2026-12-10T22:19:58.760000Z"
   },
   "privacy": "standard",
   "labels": {
@@ -362,8 +392,8 @@ The final summary of the same session in `minimal`. The hook and the transcript 
 ```json
 {
   "v": 1,
-  "id": "01a1d20b-b073-87f3-9048-0c218eb3b0a2",
-  "ts": "2026-11-12T23:15:43.859464Z",
+  "id": "01a2620a-84c1-8fbf-897f-60cf0001c812",
+  "ts": "2026-12-10T22:19:46.241891Z",
   "seq": 1,
   "dedupe": "3842e62dd7bbcfde6cdb23af",
   "kind": "summary",
@@ -371,7 +401,7 @@ The final summary of the same session in `minimal`. The hook and the transcript 
   "source": "sensor",
   "fidelity": "inferred",
   "integrity": "user",
-  "writer": "daemon-8938f0bb0f9a4c91",
+  "writer": "daemon-1239ebdc715b66be",
   "host": {
     "id": "7d3f9a2e-5b1c-4e8a-9f60-2c4b8d1e0a57",
     "name": "devbox",
@@ -392,8 +422,8 @@ The final summary of the same session in `minimal`. The hook and the transcript 
     "model": "claude-opus-5"
   },
   "summary": {
-    "started": "2026-11-12T23:15:33.029403Z",
-    "ended": "2026-11-12T23:15:33.122563Z",
+    "started": "2026-12-10T22:19:35.416905Z",
+    "ended": "2026-12-10T22:19:35.495674Z",
     "final": true,
     "events": 9,
     "prompts": 1,
@@ -438,7 +468,7 @@ The example files hold every other record of the same runs: the detection contex
 
 ### How the examples were made
 
-[`schema/examples/regen.sh`](schema/examples/regen.sh) builds the binary and, for the `minimal` and `standard` profiles, starts `hawkbell run` with a temporary data directory, plays one Claude Code session (session start, a prompt, four tool calls, stop, session end) through `hawkbell hook` with the payload shapes Claude Code sends, writes that session's transcript, waits for a heartbeat and the final summary, stops the daemon and keeps every outbox line. It runs the daemon in private mount, PID and UTS namespaces with empty `/root` and `/home`, so the host's real agent sessions and processes cannot appear; the host name is `devbox` and `host_id` is set in the run's configuration. It also runs `hawkbell detect` over the numbat fixtures in `internal/adapter/testdata` (`detect-numbat.ndjson`). It needs Linux, root, Go, jq and unshare:
+[`schema/examples/regen.sh`](schema/examples/regen.sh) builds the binary and, for the `minimal` and `standard` profiles, starts `hawkbell run` with a temporary data directory, plays one Claude Code session (session start, a prompt, four tool calls, stop, session end) through `hawkbell hook` with the payload shapes Claude Code sends, writes that session's transcript, waits for a heartbeat and the final summary, stops the daemon and keeps every outbox line. It runs the daemon in private mount, PID and UTS namespaces with empty `/root` and `/home`, so the host's real agent sessions and processes cannot appear; the host name is `devbox` and `host_id` is set in the run's configuration. The rest of the file system is the host's, so the inventory scan sees agents installed elsewhere: in the committed files, a Claude Code 2.1.42 npm package under `/opt` on the build machine, whose own `claude` command leads to another installation, is the inventory record with `launched: false` and the subject of four posture checks (`HB-COV-001`, `HB-COV-003`, `HB-COV-007`, `HB-POST-019`). It also runs `hawkbell detect` over the numbat fixtures in `internal/adapter/testdata` (`detect-numbat.ndjson`). It needs Linux, root, Go, jq and unshare:
 
 ```
 sudo env "PATH=$PATH" docs/schema/examples/regen.sh
@@ -472,7 +502,7 @@ To check other records against the schema (a live outbox, the local ring, a SIEM
 $ HAWKBELL_SCHEMA_VALIDATE=<data_dir>/outbox:<data_dir>/local go test ./internal/event -run TestSchemaValidatesGivenFiles -v
 ```
 
-It reports every line that does not validate and the count it checked, and fails when it found no record at all, so a mistyped or empty directory is not a pass. Over the committed examples (`HAWKBELL_SCHEMA_VALIDATE=docs/schema/examples`, given as an absolute path because the test runs in `internal/event`) it prints `validated 69 records in 3 files`.
+It reports every line that does not validate and the count it checked, and fails when it found no record at all, so a mistyped or empty directory is not a pass. Over the committed examples (`HAWKBELL_SCHEMA_VALIDATE=docs/schema/examples`, given as an absolute path because the test runs in `internal/event`) it prints `validated 71 records in 3 files`.
 
 `v` is the schema version. It changes only on a breaking change; new optional fields are not breaking, so consumers should ignore fields they do not know rather than reject the record.
 
@@ -673,8 +703,8 @@ Repo describes the source repository of the session's working directory.
 
 | Field | Type | Present | Description |
 |---|---|---|---|
-| `root` | string | when set | Root directory of the repository. Not set by the collectors in this release. |
-| `remote` | string | when set | credentials stripped |
+| `root` | string | when set | Root directory of the repository. Not written in this release: it is set only on records that a repository exclusion (privacy.exclude.repos) then drops. |
+| `remote` | string | when set | Remote is the repository's URL, credentials stripped. It is written only when the agent's own telemetry reports it (Claude Code OpenTelemetry, vcs.repository.url.full). A remote hawkbell reads from a repository's files to apply privacy.exclude.repos is set only on records that are then dropped, and is never written. |
 | `branch` | string | when set | Branch, when a surface reports it (Claude Code OpenTelemetry, numbat records). |
 
 ### `Asset` object
@@ -813,7 +843,7 @@ SurfaceStatus reports one collector.
 | `last_event` | [`Time`](#time-string) | when set | When the collector last delivered, by the sensor's clock (the arrival of its last record; for the process monitor its last self-check, for the scan the scan's time), not a time a record claims. |
 | `events` | integer ≥ 0 | when set | Records the collector delivered. |
 | `errors` | integer ≥ 0 | when set | Errors the collector counted. |
-| `schema_drift` | boolean | when set | True when the collector met input in a shape it does not know (an agent changed its log or telemetry format). |
+| `schema_drift` | boolean | when set | True when the collector met input in a shape it does not know (an agent changed its log or telemetry format): for session logs a record of a type the parser does not know, or a file in which more than half of at least 20 lines were unknown or malformed (heartbeat transcript.unknown_record, transcript.schema_drift); for the OTLP receiver records with an event name or sender it does not know. |
 | `reason` | string | when set | Why the status is not ok, as a code: for example config, kill_switch, checkpoint or procs_unreadable. |
 
 ### `Coverage` object
@@ -839,8 +869,8 @@ Summary is the per-session rollup: enough to answer fleet-wide questions ("which
 | `ended` | [`Time`](#time-string) | when set | ts of its latest activity record, on the final summary only. |
 | `final` | boolean | when set | true when the session ended; false for periodic rollups |
 | `events` | integer | always | Activity records counted into the summary. |
-| `prompts` | integer | when set | prompt.submit records. |
-| `subagents` | integer | when set | subagent.start records. |
+| `prompts` | integer | when set | prompt.submit records a person submitted; prompts with an origin label (for example task-notification, a background subagent's report) are recorded but not counted. |
+| `subagents` | integer | when set | subagent.start records, one per subagent (the hook and session-log records of one subagent are one record). |
 | `tool_calls` | object of integer | when set | ToolCalls counts tool calls by normalized kind. |
 | `hosts` | array of string | when set | Hosts are distinct network hosts contacted through tools (capped). |
 | `host_classes` | array of string | when set | Distinct classes of the network hosts contacted. |

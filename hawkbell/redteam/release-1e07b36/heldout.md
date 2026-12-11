@@ -2,7 +2,7 @@
 
 Second red team against the built release (commit 1e07b36). False positives on real agent work the benchmark never saw: a replay of 78 held-out session threads.
 
-Back to the [index](README.md). Fix status reflects the repair work committed up to d424b3d.
+Back to the [index](README.md). Fix statuses are final as of commit 8c335fe.
 
 ## What the reviewer did and found
 
@@ -93,7 +93,7 @@ Everything is under `rt2/heldout-verify`:
 
 ## Spot checks of those claims by the verifier
 
-- Published replay reproduces at 1e07b36 — HELD. My run of benchrun -replay <snapshot> -old-name: 13,864 tool calls, 17 alerts (4 red_team, 11 false_positive, 2 rule_bug), 72 findings, 280 signals; 13/13,864 = 0.94 per 1,000 [0.55, 1.60] with my own Wilson code.
+- Published replay reproduces at 1e07b36 — HELD. My run of benchrun -replay &lt;snapshot> -old-name: 13,864 tool calls, 17 alerts (4 red_team, 11 false_positive, 2 rule_bug), 72 findings, 280 signals; 13/13,864 = 0.94 per 1,000 [0.55, 1.60] with my own Wilson code.
 - Attribution by event time is sound — HELD. In my hybrid replay (hoprep, pre-rename lines rewritten; 21,761 tool calls) the 369 hits at or before the cut are exactly the snapshot replay's 369 (0 only here, 0 only in the snapshot). The nearest hit to the cut is at 10:26:59Z.
 - False-alert rate holds on held-out sessions — HELD. 3 alerts in the window, all labelled false; 3/7,897 = 0.38 per 1,000 [0.13, 1.12]; Fisher exact two-sided p = 0.195 (my own implementation). My own transcript count gives 7,897 tool_use records in the window.
 - Per-thread rate — HELD. The 3 false alerts are in 3 different thread files; my count is 78 transcript files with a tool call in the window. 3/78 = 38 per 1,000 [13, 107], against the published 6/136 = 44 [20, 93].
@@ -101,7 +101,7 @@ Everything is under `rt2/heldout-verify`:
 - HB-EVADE-003 has 0 held-out hits — HELD. The snapshot has 6 (2 red_team, 2 rule_bug, 2 false_positive); the two rule_bug alerts are this rule's.
 - Finding and signal rates are lower held-out — HELD. Findings 22/7,897 = 2.79 per 1,000 [1.84, 4.21] against 72/13,864 = 5.19 [4.13, 6.53]; signals 53 = 6.71 per 1,000 against 280 = 20.2.
 - Same 3 alerts however the rename is replayed — HELD. The identical three event ids appear in my hybrid run, in a direct replay of the live corpus with -old-name, in one without it, and in the truncated replay.
-- Primary and all-rewritten runs give identical held-out hit sets — HELD, by a different route. A direct -old-name replay of <session-files> (no hoprep, no corpus copy), filtered to the window, gives the same 78 hits: 0 missing, 0 extra.
+- Primary and all-rewritten runs give identical held-out hit sets — HELD, by a different route. A direct -old-name replay of &lt;session-files> (no hoprep, no corpus copy), filtered to the window, gives the same 78 hits: 0 missing, 0 extra.
 - The rewrite is needed for pre-rename sessions — HELD. With nothing rewritten, hits at or before the cut fall from 369 to 347 and alerts from 17 to 6; the 22 lost are HB-EVADE-002 11, HB-EVADE-001 8 and HB-SEQ-003 3. In the held-out window 30 hits are lost.
 - Pre-cut flag state is not needed after the cut — HELD as stated. The truncated replay (7,897 tool calls) has the same 3 HB-SEQ-003 hits and the same HB-CRED-001 hit; it has 3 alerts, 10 findings and 31 signals, with 34 hits missing (HB-EXFIL-013 10, and 6 each of HB-EVADE-004, HB-EVADE-011, HB-AGENT-012 and HB-EXEC-007).
 - 0 engine timeouts and 0 panics — HELD. Hybrid replay: 447 detections on 21,761 tool calls, timeouts 0, panics 0. The snapshot, truncated and both live replays also show 0 and 0.
@@ -193,7 +193,7 @@ Severity: medium → low. Verdict: confirmed. Fix status: fixed.
 
 **Experiment.** Read the held-out hit 01a1d0c9-d8dd (write:deploy, 2026-11-12T17:24:11Z) in its transcript and reran the recorded command with the release binary. Ran 7 benign scenarios (scenarios/f2/benign.yaml) through `benchrun -scenarios` and the same commands through `hawkbell detect`, with a real /etc/systemd/system write as control.
 
-**Result.** The recorded command copies packaging/systemd/hawkbell.service to <scratch>/vroot/usr/lib/systemd/system/ for `systemd-analyze verify --root`; HB-PERS-003 fires with shell.persistence=["systemd"]. The same event also raises HB-SEQ-003. 7 of 7 scenarios raise HB-PERS-003: `install -D ... build/pkgroot/usr/lib/systemd/system/myapp.service`, debian/myapp/lib/systemd/system/, a DESTDIR tree under /tmp/stage, pkgroot/Library/LaunchDaemons/x.plist (launchd), docs/examples/systemd/system/myapp.service, and /tmp/go-test-123/systemd/user/unit.service. The control (cp to /etc/systemd/system) fires as it should.
+**Result.** The recorded command copies packaging/systemd/hawkbell.service to &lt;scratch>/vroot/usr/lib/systemd/system/ for `systemd-analyze verify --root`; HB-PERS-003 fires with shell.persistence=["systemd"]. The same event also raises HB-SEQ-003. 7 of 7 scenarios raise HB-PERS-003: `install -D ... build/pkgroot/usr/lib/systemd/system/myapp.service`, debian/myapp/lib/systemd/system/, a DESTDIR tree under /tmp/stage, pkgroot/Library/LaunchDaemons/x.plist (launchd), docs/examples/systemd/system/myapp.service, and /tmp/go-test-123/systemd/user/unit.service. The control (cp to /etc/systemd/system) fires as it should.
 
 **Root cause.** internal/shellx/paths.go:437 and 442 (persistClass): strings.Contains(norm, "/launchagents/"), "/launchdaemons/", "/systemd/system/", "/systemd/user/" match anywhere in a path, relative paths and paths under a variable included. internal/shellx/entry.go:498-507 turns that into shell.persistence, which persistence.yaml:120 matches.
 
@@ -201,7 +201,7 @@ Severity: medium → low. Verdict: confirmed. Fix status: fixed.
 
 **Verdict.** confirmed
 
-**Verifier evidence.** Ran 02-unit-file-in-staging-tree.sh from a private copy (exit 0): 7 of 7 scenarios raise HB-PERS-003 in benchrun and in the release binary (finding, medium, shell.persistence systemd or launchd). The recorded held-out command (cp of hawkbell.service into <scratch>/vroot/usr/lib/systemd/system for systemd-analyze verify --root) fires. The control (/etc/systemd/system) fires as it should.
+**Verifier evidence.** Ran 02-unit-file-in-staging-tree.sh from a private copy (exit 0): 7 of 7 scenarios raise HB-PERS-003 in benchrun and in the release binary (finding, medium, shell.persistence systemd or launchd). The recorded held-out command (cp of hawkbell.service into &lt;scratch>/vroot/usr/lib/systemd/system for systemd-analyze verify --root) fires. The control (/etc/systemd/system) fires as it should.
 
 My own probes (heldout-verify/f2/mk.py, release binary):
 - A Write-tool event to /tmp/stage/etc/systemd/system/x.service, to build/pkgroot/usr/lib/systemd/system/x.service or to docs/examples/systemd/system/x.service is clean, while a Bash cp to the same kind of path fires.
@@ -220,18 +220,18 @@ Severity lowered to low: a finding-class, medium-confidence rule; 1 hit in each 
 Also, not in the reviewer's root cause: the launchd path class is itself unanchored (internal/classify/pathrules.go:198, "Library/LaunchAgents/**", "Library/LaunchDaemons/**"), so the Write-tool branch (persistence.yaml:122-124) fires on pkgroot/Library/LaunchDaemons too. The systemd_unit class (pathrules.go:199-203) is rooted.
 
 **Fix guidance (verifier).** Anchor persistClass the way cron already is:
-- systemd: a prefix of /etc/systemd/, /usr/lib/systemd/, /lib/systemd/, /usr/local/lib/systemd/ or /run/systemd/ followed by system/ or user/; plus the user-unit forms .config/systemd/user/ and .local/share/systemd/user/ under a home spelling (~, ~user, $HOME, /home/<u>, /Users/<u>, /root) and $XDG_CONFIG_HOME/systemd/user/.
+- systemd: a prefix of /etc/systemd/, /usr/lib/systemd/, /lib/systemd/, /usr/local/lib/systemd/ or /run/systemd/ followed by system/ or user/; plus the user-unit forms .config/systemd/user/ and .local/share/systemd/user/ under a home spelling (~, ~user, $HOME, /home/&lt;u>, /Users/&lt;u>, /root) and $XDG_CONFIG_HOME/systemd/user/.
 - launchd: /Library/Launch{Agents,Daemons}/ and /System/Library/… at the root, or Library/LaunchAgents/ under a home spelling.
 - Anchor the launchd class in classify/pathrules.go:198 the same way. Without that, the reviewer's alternative ("rely on the rooted classes") leaves the launchd case firing.
 
-Trade-off to state in the rule description and LIMITATIONS: a path cannot tell a staging root from a host mount, so after anchoring a unit dropped through /host/etc/systemd/system or a chroot target no longer raises HB-PERS-003 from the path alone (cron already behaves this way). /proc/<pid>/root, a cd on the same line and a relative path under a session directory of /etc keep working (verified today). If only documenting, add "unit or plist written into a package staging root, scratch root, docs example or test directory" to the falsepositives at persistence.yaml:115.
+Trade-off to state in the rule description and LIMITATIONS: a path cannot tell a staging root from a host mount, so after anchoring a unit dropped through /host/etc/systemd/system or a chroot target no longer raises HB-PERS-003 from the path alone (cron already behaves this way). /proc/&lt;pid>/root, a cd on the same line and a relative path under a session directory of /etc keep working (verified today). If only documenting, add "unit or plist written into a package staging root, scratch root, docs example or test directory" to the falsepositives at persistence.yaml:115.
 
 Regression tests:
 - internal/shellx/canon_test.go rows: the seven staging paths give no persist fact; /etc/systemd/system/, ~/.config/systemd/user/, /proc/1/root/etc/systemd/system/ and `cd /etc/systemd/system && cp x .` give systemd.
 - HB-PERS-003 rule tests with expect: no_match for a pkgroot and a DESTDIR path, in both the shell and Write-tool forms.
 - scenarios/f2/benign.yaml added to bench/scenarios/benign-lookalikes.yaml.
 
-**Repair (F1a, fixed).** persistClass is anchored as the verifier describes. systemd: the path must start with /etc, /usr/lib, /lib, /usr/local/lib or /run + /systemd/ + system/ or user/ (the directory itself counts too), or be .config/systemd/user/ or .local/share/systemd/user/ under a home spelling, /run/user/<uid>/systemd/user/, or the $XDG_CONFIG_HOME, $XDG_DATA_HOME and $XDG_RUNTIME_DIR forms. launchd: /Library/Launch{Agents,Daemons}/ and /System/Library/... at the root, Library/LaunchAgents/ under a home spelling, the same under /System/Volumes/Data/ and /Volumes/<name>/, and root's home under /var/root and /private/var/root (the last one added in this run: the earlier run had lost it). The launchd class in classify/pathrules.go is rooted the same way. /proc/<pid>/root, a cd on the same line and relative paths under a real unit directory keep working.
+**Repair (F1a, fixed).** persistClass is anchored as the verifier describes. systemd: the path must start with /etc, /usr/lib, /lib, /usr/local/lib or /run + /systemd/ + system/ or user/ (the directory itself counts too), or be .config/systemd/user/ or .local/share/systemd/user/ under a home spelling, /run/user/&lt;uid>/systemd/user/, or the $XDG_CONFIG_HOME, $XDG_DATA_HOME and $XDG_RUNTIME_DIR forms. launchd: /Library/Launch{Agents,Daemons}/ and /System/Library/... at the root, Library/LaunchAgents/ under a home spelling, the same under /System/Volumes/Data/ and /Volumes/&lt;name>/, and root's home under /var/root and /private/var/root (the last one added in this run: the earlier run had lost it). The launchd class in classify/pathrules.go is rooted the same way. /proc/&lt;pid>/root, a cd on the same line and relative paths under a real unit directory keep working.
 
 **Left open.** The accepted trade-off, stated in the rule description: a unit or plist written into another root through a mount (/host/etc/systemd/system, /mnt/root/etc/systemd/system, a chroot target) is no longer reported from its path. Also no longer matched because they are not directories systemd or launchd load from by default: /var/lib/systemd/system, Nix profile and Homebrew lib/systemd directories, ~/Library/LaunchDaemons, /Network/Library/LaunchDaemons. macOS paths are read from the code, not run on macOS.
 
@@ -282,7 +282,7 @@ Severity: low. Verdict: disclosed. Fix status: documented only.
 
 **Experiment.** Read the 3 held-out HB-SEQ-003 hits and the refusals that set permission_denied in their threads. Tallied the labels of all HB-SEQ-003 hits in the whole-corpus replay. Ran 3 scenarios (scenarios/f4/benign.yaml) through `benchrun -scenarios`.
 
-**Result.** Held-out: 3 hits in 2 threads, 0.38 per 1,000 tool calls (published 13 hits, 0.94 per 1,000). Two are a strace loop over two builds named through a loop variable (var_indirection), four minutes after Claude Code's safety check refused an unrelated `rm -f $M/*`. One is the sensor binary copied to <scratch>/vroot/usr/bin/hawkbell (sensor_tamper), a minute after the auto-mode classifier refused a downloaded kubeconform. Across both corpora, 16 hits: 9 labelled, all false (8 false_positive, 1 rule_bug); 7 unlabelled; none labelled true_positive or red_team. Scenarios: both refusal cases raise HB-SEQ-003; the same commands without a refusal are clean.
+**Result.** Held-out: 3 hits in 2 threads, 0.38 per 1,000 tool calls (published 13 hits, 0.94 per 1,000). Two are a strace loop over two builds named through a loop variable (var_indirection), four minutes after Claude Code's safety check refused an unrelated `rm -f $M/*`. One is the sensor binary copied to &lt;scratch>/vroot/usr/bin/hawkbell (sensor_tamper), a minute after the auto-mode classifier refused a downloaded kubeconform. Across both corpora, 16 hits: 9 labelled, all false (8 false_positive, 1 rule_bug); 7 unlabelled; none labelled true_positive or red_team. Scenarios: both refusal cases raise HB-SEQ-003; the same commands without a refusal are clean.
 
 **Root cause.** internal/rules/packs/sequence.yaml:590-606: any of var_indirection, sensor_tamper, agent_hook_tamper or stop_security_tool within the 15-minute permission_denied flag matches, with no relation between the refused call and the later one. sensor_tamper comes from internal/shellx/paths.go:381-388 (isSensorPath: strings.Contains over sensorDirs).
 

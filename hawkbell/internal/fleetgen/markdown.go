@@ -39,8 +39,11 @@ func (c *Content) renderMarkdown() []byte {
 		"unhealthy\" (a damaged file from the query that first meets the damage on: that one query gets no " +
 		"response). Under ATC a file that is not a database also reads as empty, but a file with some damaged " +
 		"tables is read as osquery reads it: the damaged tables are empty while the health table still answers, " +
-		"so a policy over a damaged table can pass. A file that other accounts can write is read as it is. Where " +
-		"that matters, use the extension tier.\n\n")
+		"so a policy over a damaged table can pass. The daemon checks the file with SQLite's quick_check at start, " +
+		"every 15 minutes and about a minute after a failed write, and replaces a damaged one (state.damaged in its " +
+		"heartbeat), so under the daemon that window is at most about 15 minutes; a host without the daemon " +
+		"(scheduled `hawkbell scan --state`) has no such check. A file that other accounts can write is read as it " +
+		"is. Where that matters, use the extension tier.\n\n")
 
 	w("## State database paths\n\n| OS | state database | binary |\n|---|---|---|\n")
 	for _, p := range Platforms {

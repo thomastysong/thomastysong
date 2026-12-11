@@ -128,7 +128,10 @@
 // the merged view.
 // process.exec events are capped at 20 per second per agent root (500 per
 // second overall); the number dropped is attached as labels.exec_dropped to
-// the next event of that root and counted in Stats.RateDropped.
+// the next process.exec event of that root that passes the cap and counted
+// in Stats.RateDropped (the daemon's heartbeat counter procmon.rate_dropped).
+// Drops after an agent's last process.exec are therefore counted only
+// there, not on its agent.process.stop.
 //
 // # What is read and what is emitted
 //

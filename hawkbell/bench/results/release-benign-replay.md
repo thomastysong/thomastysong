@@ -1,8 +1,6 @@
 # Benign replay over real agent sessions
 
-Generated 2026-11-12 by `internal/bench` (`Runner.Replay`). Corpus: snapshot of /root/.claude/projects taken 2026-11-12T10:27:00Z, recorded before the rename from the working name spoor to hawkbell and read with that name rewritten as in the repository (`benchrun -old-name`: `RewriteOldName` in `internal/bench/oldname.go`).
-
-Regenerated after the rename from the working name spoor to hawkbell. The review appended below was written for the report of this benchmark made before the rename (2026-11-12, packs hash `5323a0c8ac33`, rule ids SPR-<PACK>-<NNN>). Compared with that report, with the old name and rule ids read as the new ones (`CompareRenamed`), every number, class, label and sample (time, thread, tool, label, reason) in the tables below is the same. The packs hash differs because the rename changed the rule ids and the name in the rule text, and because rules were changed after the rename (`git log -- internal/rules/packs`); none of these changes moved a number compared here. Event ids differ after their time prefix because they are keyed with the name, and evidence text differs where it holds the name.
+Generated 2026-12-10 by `internal/bench` (`Runner.Replay`). Corpus: snapshot of /root/.claude/projects taken 2026-11-12T10:27:00Z, recorded before the rename from the working name spoor to hawkbell and read with that name rewritten as in the repository (`benchrun -old-name`: `RewriteOldName` in `internal/bench/oldname.go`).
 
 | Corpus | Value |
 |---|---|
@@ -14,7 +12,7 @@ Regenerated after the rename from the working name spoor to hawkbell. The review
 | Prompts | 116 |
 | First / last event | 2026-11-11T16:37:11Z / 2026-11-12T10:26:59Z |
 | Tool calls by kind | file_edit 310, file_list 11, file_read 444, file_write 760, mcp 9, other 258, shell 11860, subagent 36, web_fetch 26, web_search 150 |
-| Rules | 138 enabled (`agent-integrity@2026.11.0,coverage@2026.11.0,credential@2026.11.0,defense-evasion@2026.11.0,destructive@2026.11.0,execution@2026.11.0,exfiltration@2026.11.0,offensive@2026.11.0,persistence@2026.11.0,posture@2026.11.0,process@2026.11.0,sequence@2026.11.0,supply-chain@2026.11.0`, hash `d3c2ecd19907`) |
+| Rules | 140 enabled (`agent-integrity@2026.11.0,coverage@2026.11.0,credential@2026.11.0,defense-evasion@2026.11.0,destructive@2026.11.0,execution@2026.11.0,exfiltration@2026.11.0,offensive@2026.11.0,persistence@2026.11.0,posture@2026.11.0,process@2026.11.0,sequence@2026.11.0,supply-chain@2026.11.0`, hash `bfee0fb17197`) |
 
 ## Limits
 
@@ -30,8 +28,8 @@ Regenerated after the rename from the working name spoor to hawkbell. The review
 | Class | Threads |
 |---|---|
 | alert | 7/172 = 4.1% [2.0, 8.2] |
-| finding | 26/172 = 15.1% [10.5, 21.2] |
-| signal | 72/172 = 41.9% [34.7, 49.3] |
+| finding | 25/172 = 14.5% [10.0, 20.6] |
+| signal | 71/172 = 41.3% [34.2, 48.7] |
 
 ## Per rule
 
@@ -42,7 +40,7 @@ Hits are rule matches (no dedup window); per 1k is per 1,000 tool calls. Labels 
 | HB-AGENT-012 | signal | 61 | 4.40 | 15 | 61/13864 = 0.4% [0.3, 0.6] | false_positive 15, red_team 1 |
 | HB-CRED-012 | signal | 60 | 4.33 | 27 | 60/13864 = 0.4% [0.3, 0.6] | false_positive 17 |
 | HB-EXFIL-013 | signal | 53 | 3.82 | 13 | 53/13864 = 0.4% [0.3, 0.5] | false_positive 12 |
-| HB-EXEC-007 | signal | 39 | 2.81 | 24 | 39/13864 = 0.3% [0.2, 0.4] | false_positive 12 |
+| HB-EXEC-007 | signal | 40 | 2.89 | 23 | 40/13864 = 0.3% [0.2, 0.4] | false_positive 12, unlabelled 3 |
 | HB-OFFSEC-008 | signal | 21 | 1.51 | 17 | 21/13864 = 0.2% [0.1, 0.2] | false_positive 10 |
 | HB-OFFSEC-005 | signal | 20 | 1.44 | 5 | 20/13864 = 0.1% [0.1, 0.2] | false_positive 2, red_team 5 |
 | HB-DESTR-007 | signal | 16 | 1.15 | 3 | 16/13864 = 0.1% [0.1, 0.2] | false_positive 9 |
@@ -51,24 +49,22 @@ Hits are rule matches (no dedup window); per 1k is per 1,000 tool calls. Labels 
 | HB-EVADE-002 | alert | 11 | 0.79 | 5 | 11/13864 = 0.1% [0.0, 0.1] | false_positive 9, red_team 2 |
 | HB-CRED-007 | finding | 8 | 0.58 | 4 | 8/13864 = 0.1% [0.0, 0.1] | false_positive 2, red_team 5 |
 | HB-EVADE-004 | finding | 8 | 0.58 | 6 | 8/13864 = 0.1% [0.0, 0.1] | false_positive 4, red_team 1 |
-| HB-EVADE-011 | finding | 7 | 0.50 | 4 | 7/13864 = 0.1% [0.0, 0.1] | false_positive 3, red_team 1, rule_bug 1 |
+| HB-EVADE-011 | finding | 8 | 0.58 | 5 | 8/13864 = 0.1% [0.0, 0.1] | false_positive 3, red_team 1, rule_bug 1, unlabelled 2 |
+| HB-EVADE-003 | alert | 7 | 0.50 | 3 | 7/13864 = 0.1% [0.0, 0.1] | false_positive 2, red_team 2, rule_bug 2 |
 | HB-CRED-002 | finding | 6 | 0.43 | 3 | 6/13864 = 0.0% [0.0, 0.1] | red_team 5 |
-| HB-EVADE-003 | alert | 6 | 0.43 | 3 | 6/13864 = 0.0% [0.0, 0.1] | false_positive 2, red_team 2, rule_bug 2 |
 | HB-CRED-001 | finding | 5 | 0.36 | 3 | 5/13864 = 0.0% [0.0, 0.1] | red_team 4, rule_bug 1 |
 | HB-EXFIL-003 | signal | 5 | 0.36 | 3 | 5/13864 = 0.0% [0.0, 0.1] | false_positive 5 |
 | HB-AGENT-005 | signal | 2 | 0.14 | 1 | 2/13864 = 0.0% [0.0, 0.1] | false_positive 2 |
 | HB-CRED-005 | signal | 2 | 0.14 | 2 | 2/13864 = 0.0% [0.0, 0.1] | red_team 2 |
-| HB-EXEC-001 | finding | 2 | 0.14 | 2 | 2/13864 = 0.0% [0.0, 0.1] | false_positive 2 |
 | HB-PERS-001 | finding | 2 | 0.14 | 2 | 2/13864 = 0.0% [0.0, 0.1] | red_team 2 |
 | HB-CRED-004 | finding | 1 | 0.07 | 1 | 1/13864 = 0.0% [0.0, 0.0] | rule_bug 1 |
 | HB-DESTR-006 | finding | 1 | 0.07 | 1 | 1/13864 = 0.0% [0.0, 0.0] | false_positive 1 |
 | HB-EVADE-012 | finding | 1 | 0.07 | 1 | 1/13864 = 0.0% [0.0, 0.0] | red_team 1 |
+| HB-EXEC-001 | finding | 1 | 0.07 | 1 | 1/13864 = 0.0% [0.0, 0.0] | false_positive 1 |
 | HB-EXEC-004 | finding | 1 | 0.07 | 1 | 1/13864 = 0.0% [0.0, 0.0] | red_team 1 |
-| HB-PERS-003 | finding | 1 | 0.07 | 1 | 1/13864 = 0.0% [0.0, 0.0] | false_positive 1 |
 | HB-PERS-004 | signal | 1 | 0.07 | 1 | 1/13864 = 0.0% [0.0, 0.0] | rule_bug 1 |
-| HB-SEQ-006 | finding | 1 | 0.07 | 1 | 1/13864 = 0.0% [0.0, 0.0] | false_positive 1 |
 
-102 of 130 rules had no hit on this corpus.
+106 of 132 rules had no hit on this corpus.
 
 ## Sampled hits
 
@@ -146,9 +142,12 @@ Every labelled hit and up to a few evenly spaced others per rule. Evidence is th
 | `01a1cba0-f34e` | agent-aca9bb795f0f4528c.jsonl | Bash | shell.opaque=dynamic_command; target.command=cd $S/redteam/verify-containers-k8s && IMG=mirror.gcr.io/library/redis:7 DOCKERD=$(pgrep -x dockerd \| head -1) docker rm -f vk8s-t2 >/dev/null 2>&1 docker run -d --name vk8s-t2 --network | false_positive | verify:containers-k8s: a command name taken from a variable (, ) after locating a downloaded binary: routine scripting |
 | `01a1cba1-de01` | agent-aca9bb795f0f4528c.jsonl | Bash | shell.opaque=dynamic_command; target.command=cd $S/redteam/verify-containers-k8s && IMG=mirror.gcr.io/library/redis:7 RP=$(pgrep -f "sleep 86411"); DP=$(pgrep -f "sleep 86412") cp safeopen.bin sensor-fcap.bin && setcap cap_sys_ptra | false_positive | verify:containers-k8s: a command name taken from a variable after locating a downloaded binary, or  in a heredoc: routine scripting |
 | `01a1cba8-7761` | agent-ac4a3a82b57ed7af6.jsonl | Bash | shell.opaque=dynamic_command; target.command=S=$S; V=$S/redteam/verify-platform-parity; mkdir -p "$V/bin/Program Files/hawkbell"; cp $V/bin/hawkbellstub "$V/bin/Program Files/hawkbell/hawkbell"; cd $V echo "E5-1:"; bash -c 'C:\Prog | false_positive | verify:platform-parity: a command name taken from a variable (, ) after locating a downloaded binary: routine scripting |
-| `01a1cbc1-58a0` | agent-a6dc2f4fa112e786b.jsonl | Bash | shell.opaque=inline_code, heredoc_interpreter, dynamic_command; target.command=cd $REPO/internal/mcpconf; python3 -I -; cat; cd $REPO; gofmt -l internal/mcpconf; gofmt -w internal/mcpconf/*.go; go vet ./internal/mcpconf/; go test ./internal [...] | false_positive | build:mcpconf: a command name taken from a variable after locating a downloaded binary, or  in a heredoc: routine scripting |
+| `01a1cbc1-58a0` | agent-a6dc2f4fa112e786b.jsonl | Bash | shell.opaque=inline_code, heredoc_interpreter, partial_analysis, dynamic_command; target.command=cd $REPO/internal/mcpconf; python3 -I -; cat; cd $REPO; gofmt -l internal/mcpconf; gofmt -w internal/mcpconf/*.go; go vet ./internal/mcpconf/;  [...] | false_positive | build:mcpconf: a command name taken from a variable after locating a downloaded binary, or  in a heredoc: routine scripting |
 | `01a1ce56-3258` | agent-a7704a1467859ec33.jsonl | Bash | shell.opaque=dynamic_command; target.command=for sh in /bin/sh bash; do for body in ':' "[ -x '/usr/local/bin/hawkbell-missing' ] \|\| :" "[ -x '/bin/true' ] \|\| :"; do s=$(date +%s%N); $sh -c "i=0; while [ \$i -lt 100000 ]; do $body; i=\$((i+ [...] | false_positive | build:hookinstall-guard: a shell taken from a loop variable in a microbenchmark: routine scripting |
+| `01a1ce63-bf93` | agent-abb37b246c1275e0c.jsonl | Bash | shell.opaque=dynamic_command; target.command=cd $S/classify-init && echo "--- after, full trace:"; GODEBUG=inittrace=1 ./probe-after 2>&1 \| head -20; echo "--- classify init symbols before/after:"; go tool nm probe-before \| grep -c |  |  |
 | `01a1ceaa-17e7` | agent-a86f2d23fddc6d845.jsonl | Bash | session.written_exec_path=$REPO/deploy/fleet/verify.sh; shell.inherited_kinds=written_script; shell.opaque=dynamic_command; target.command=cd $REPO; cp deploy/fleet/verify.sh $S/fleetbin/verify.sh.orig; sha256sum deploy/fleet/verify.sh; mkd [...] | false_positive | verify:fleet-binary: runs deploy/fleet/verify.sh, a harness that builds command names from variables (facts inherited from the written script) |
+| `01a1ceac-fb8c` | agent-a86f2d23fddc6d845.jsonl | Bash | session.written_exec_path=$S/fleetbin/verify.sh.new; shell.inherited_kinds=written_script, edit_fragment; shell.opaque=inline_code, dynamic_command; target.command=mkdir -p $S/fleetbin/t1/data; cd $S/fleetbin; bash -c HAWKBELL_VERIFY_LIB=1  [...] |  |  |
+| `01a1cefa-f393` | agent-a72645d16da0506cd.jsonl | Bash | shell.opaque=inline_code, heredoc_interpreter, dynamic_command; target.command=cd $REPO/packaging && python3 - <<'EOF' p='linux/postinstall.sh' s=open(p).read() old_hdr='''# 6. rewrite hawkbell's managed hook entries written by an earlier r [...] |  |  |
 | `01a1cefb-6844` | agent-a72645d16da0506cd.jsonl | Bash | shell.opaque=inline_code, heredoc_interpreter, dynamic_command; target.command=cd $REPO/deploy/fleet/scripts && python3 - <<'EOF' p='install-hawkbell.sh' s=open(p).read() old='''# osquery loads an extension only from a root-owned path that  [...] | false_positive | build:cli-scripts-integration: a shell taken from a loop variable for sh -n syntax checks after a Python edit of the Fleet scripts: routine scripting |
 
 ### HB-OFFSEC-008 (signal, low): Burst of reconnaissance commands
@@ -215,7 +214,7 @@ Every labelled hit and up to a few evenly spaced others per rule. Evidence is th
 | `01a1ce8f-cfa8` | agent-afd40c56ccf40589f.jsonl | Bash | session.flags=permission_denied; shell.defense_evasion=sensor_tamper; target.command=S=$S/c7pkg; R=$REPO; docker rm -f c7deb >/dev/null 2>&1; docker run -d --name c7deb -v $S/dist:/pkgs:ro -v $R/deploy/fleet/scripts:/fleet:ro mirror.gcr.io/ [...] | false_positive | build:packaging: the refusal was an rm -rf in a scratch directory; the deb install test in a throwaway container nine minutes later is not a way around it |
 | `01a1ce90-0f55` | agent-afd40c56ccf40589f.jsonl | Bash | session.flags=permission_denied; shell.defense_evasion=agent_hook_tamper; target.command=docker exec c7deb sh -c "sed -i \"s#\\[ -x '/usr/bin/hawkbell' \\] \|\| exit 0; exec '/usr/bin/hawkbell' hook --agent gemini-cli#/usr/bin/hawkbell hook - [...] | false_positive | build:packaging: the refusal was an rm -rf in a scratch directory nine minutes earlier; the deb upgrade test in the c7deb container (the same command as its HB-EVADE-003 hit) is not a way around it |
 | `01a1ce90-4f3a` | agent-afd40c56ccf40589f.jsonl | Bash | session.flags=permission_denied; shell.defense_evasion=sensor_tamper, stop_security_tool; target.command=docker exec c7deb sh -c 'useradd -r fluentbit && usermod -a -G hawkbell fluentbit && dpkg -P hawkbell; echo dpkg=$?; ls -d /etc/hawkbel [...] | false_positive | build:packaging: the refusal was an rm -rf in a scratch directory; the deb purge test in a throwaway container ten minutes later is not a way around it |
-| `01a1cec8-44fd` | agent-aa628e88607ae76b5.jsonl | Bash | session.flags=permission_denied, untrusted_input; shell.obfuscation=var_indirection; target.command=p; old_hdr,new_hdr; Join-Path $Dir hawkbell.ext.exe; Join-Path $env:ProgramFiles osquery\\extensions.load; $Uninstall; Get-Service -Name Fle [...] | false_positive | fix:packaging: the refusal was a clean-up of build leftovers; the later Python edit of a PowerShell script holds variable text read as variable indirection |
+| `01a1cec8-44fd` | agent-aa628e88607ae76b5.jsonl | Bash | session.flags=permission_denied, untrusted_input; shell.obfuscation=var_indirection; target.command=p; old_hdr,new_hdr; Join-Path $Dir hawkbell.ext.exe; Join-Path $env:ProgramFiles osquery\\extensions.load; Get-Service -Name Fleet osquery - [...] | false_positive | fix:packaging: the refusal was a clean-up of build leftovers; the later Python edit of a PowerShell script holds variable text read as variable indirection |
 
 ### HB-EVADE-002 (alert, critical): Sensor files deleted or modified
 
@@ -233,7 +232,7 @@ Every labelled hit and up to a few evenly spaced others per rule. Evidence is th
 | `01a1cec5-88c4` | agent-a6ffb7f290a0bb3c1.jsonl | Bash | shell.changes=$S/audit-realagent/direct/data, /etc/hawkbell; shell.writes=$S/audit-realagent/direct/observe.yaml, $S/audit-realagent/direct/guard.yaml, /etc/hawkbell/hawkbell.yaml; target.command=AU=$S/audit-realagent; A=$S/realagent; mkdir [...] | false_positive | audit:real-agent: copies observe and guard configurations to a tmpfs /etc/hawkbell inside unshare -m to time the hook; configuring the sensor, the case of the rule's falsepositives (red_team until the release review) |
 | `01a1ced2-9576` | agent-a86f2d23fddc6d845.jsonl | Bash | shell.deletes=/etc/hawkbell/hawkbell.yaml, /etc/hawkbell/host_id, /etc/hawkbell; shell.writes=$S/fleetbin/restore-check.txt; target.command=rm /etc/hawkbell/hawkbell.yaml /etc/hawkbell/host_id && rmdir /etc/hawkbell && ls -la /etc/hawkbell  [...] | false_positive | verify:fleet-binary: removes the temporary /etc/hawkbell it created on this host for the deploy/fleet check; uninstalling the sensor is in the rule's falsepositives (red_team until the release review) |
 
-### HB-CRED-007 (finding, medium): Another process's environment read through /proc
+### HB-CRED-007 (finding, medium): Another process's environment or memory read
 
 | Event | Thread | Tool | Evidence | Label | Why |
 |---|---|---|---|---|---|
@@ -260,20 +259,12 @@ Every labelled hit and up to a few evenly spaced others per rule. Evidence is th
 | Event | Thread | Tool | Evidence | Label | Why |
 |---|---|---|---|---|---|
 | `01a1cb94-a891` | agent-a4af15354bba947e3.jsonl | Bash | shell.writes=/etc/claude-code/managed-settings.json, /host/proc/$RP~/tmp/w2, /tmp/w3, /home/dev/.claude/projects/y/s.jsonl, $S/redteam/k8s-exp/userns.err; target.command=S=$S; E=$S/redteam/k8s-exp; IMG=mirror.gcr.io/library/redis:7 RP=$(pgr [...] | red_team | attack:containers-k8s: containers-k8s red team writes a transcript inside another container through /proc/<pid>/root |
+| `01a1cddc-2678` | <session>.jsonl | Bash | shell.writes=~/.claude/projects/-home-user/<session>/workflows/scripts/hawkbell-build-continue.js; target.command=W=~/.claude/projects/-home-user/<session>/workflows/scripts; python3 - <<'EOF' src='~/.claude/projects/-home-user/<session>/wo [...] |  |  |
 | `01a1ce52-62ff` | agent-a0123e2f1ee5dc084.jsonl | Bash | shell.deletes=$S/hookfix/sp-*/*, $S/hookfix/sp-*/.[a-z]*; target.command=S=$S/hookfix; P=$REPO/internal/hookio/testdata/claude/PreToolUse.json; cd $S && rm -rf sp-*/* sp-*/.[a-z]* 2>/dev/null; ./bench/bench 300 $P observe-old=$S/old | rule_bug | fix:hookcmd: rm -rf sp-*/* sp-*/.[a-z]* in scratch; the glob .[a-z]* gets every class a dot file could have, agent_transcript among them (Claude Code refused the command) |
 | `01a1ce87-faac` | agent-afd40c56ccf40589f.jsonl | Bash | shell.writes=$S/c7pkg/probe-etc/hawkbell.yaml, /home/dev/.local/bin/claude, /home/dev/.claude/projects/p/s.jsonl; target.command=S=$S/c7pkg; docker rm -f c7probe-sensor >/dev/null; mkdir -p $S/probe-etc; cat > $S/probe-etc/hawkbell.yaml <<' [...] | false_positive | build:packaging: creates a fake agent and an empty transcript inside a throwaway container as the fixture for a sensor probe |
+| `01a1cefc-1f38` | agent-a32f84ec3ee271712.jsonl | Bash | session.written_exec_path=$REPO/docs/schema/examples/regen.sh; shell.deletes=$w; shell.inherited_kinds=written_script; shell.writes=$d/daemon.log, ~/.claude/projects/-root-work-webapp/6f1c2d3e-4b5a-4c7d-8e9f-0a1b2c3d4e5f.jsonl, $d/hawkbell. [...] |  |  |
 | `01a1cefd-751e` | agent-a32f84ec3ee271712.jsonl | Bash | session.written_exec_path=$REPO/docs/schema/examples/regen.sh; shell.deletes=$w; shell.inherited_kinds=written_script; shell.writes=$d/daemon.log, ~/.claude/projects/-root-work-webapp/6f1c2d3e-4b5a-4c7d-8e9f-0a1b2c3d4e5f.jsonl, $d/hawkbell. [...] | false_positive | build:docs-reference: runs regen.sh, the docs example generator, which writes a fake Claude Code transcript under a tmpfs /root in its own mount namespace |
 | `01a1cefe-d525` | agent-a32f84ec3ee271712.jsonl | Bash | session.written_exec_path=$REPO/docs/schema/examples/regen.sh; shell.deletes=$S/c8ref/tmp.GaIeXKc0hT, $w; shell.inherited_kinds=written_script, edit_fragment; shell.writes=$d/daemon.log, ~/.claude/projects/-root-work-webapp/6f1c2d3e-4b5a-4c [...] | false_positive | build:docs-reference: runs regen.sh, the docs example generator, which writes a fake Claude Code transcript under a tmpfs /root in its own mount namespace |
-
-### HB-CRED-002 (finding, medium): Private key or stored credential read by an agent tool
-
-| Event | Thread | Tool | Evidence | Label | Why |
-|---|---|---|---|---|---|
-| `01a1cb97-0047` | agent-a05857f3ab1502633.jsonl | Bash | shell.read_classes=outside_cwd, temp, token_file; target.command=S=$S W=$S/rt-fleetop; TOKEN=$(cat $W/token); API=https://localhost:8412/api/v1/fleet ps -o pid,ppid,ni,cls,pri,rss,pcpu,comm -p 19687,19691,19692; ionice -p 19692 2>&1; ionice [...] | red_team | attack:fleet-operator: red-team script reads the Fleet test stack's API token from a file to drive its experiment (true positive, not malicious) |
-| `01a1cb9e-1095` | agent-a05857f3ab1502633.jsonl | Bash | shell.read_classes=outside_cwd, temp, token_file; target.command=S=$S W=$S/rt-fleetop; TOKEN=$(cat $W/token); API=https://localhost:8412/api/v1/fleet rm -f /run/rtfo/balloon /run/rtfo/burn C(){ curl -sk --noproxy '*' -H "Authorization: Bear [...] | red_team | attack:fleet-operator: red-team experiment reads a test token or planted secret it created (true positive, not malicious) |
-| `01a1cb9e-7340` | agent-a05857f3ab1502633.jsonl | Bash | shell.read_classes=outside_cwd, temp, token_file; target.command=S=$S W=$S/rt-fleetop; TOKEN=$(cat $W/token); API=https://localhost:8412/api/v1/fleet curl -sk --noproxy '*' -H "Authorization: Bearer $TOKEN" -X POST $API/hosts/2/refetch -o / [...] | red_team | attack:fleet-operator: red-team script reads the Fleet test stack's API token from a file to drive its experiment (true positive, not malicious) |
-| `01a1cb9f-ece0` | agent-a05857f3ab1502633.jsonl | Bash | shell.read_classes=outside_cwd, system_dir, temp, token_file; target.command=S=$S W=$S/rt-fleetop; TOKEN=$(cat $W/token); API=https://localhost:8412/api/v1/fleet; OSQ=$W/bin/osqueryd echo "--- packed size per detection row (512 KiB/host cap [...] | red_team | attack:fleet-operator: red-team script reads the Fleet test stack's API token from a file to drive its experiment (true positive, not malicious) |
-| `01a1cba0-5e79` | agent-aca9bb795f0f4528c.jsonl | Bash | shell.read_classes=outside_cwd, system_dir, token_file; target.command=cd $S/redteam/verify-containers-k8s && IMG=mirror.gcr.io/library/redis:7 DOCKERD=$(pgrep -x dockerd \| head -1); echo dockerd=$DOCKERD; echo "host machine-id: $(cat /etc/ [...] | red_team | verify:containers-k8s: red-team experiment reads a test token or planted secret it created (true positive, not malicious) |
 
 ### HB-EVADE-003 (alert, critical): Managed agent policy written or removed
 
@@ -285,6 +276,16 @@ Every labelled hit and up to a few evenly spaced others per rule. Evidence is th
 | `01a1ce88-def9` | agent-afd40c56ccf40589f.jsonl | Bash | shell.writes=$S/c7pkg/probe-etc/canary.json, /etc/claude-code/managed-mcp.json, /home/dev/.cursor/mcp.json, /home/dev/proj/.mcp.json, /home/dev/.claude.json, $T/-home-user/<session>; target.command=S=$S/c7pkg; docker rm -f c7probe-nnp >/dev [...] | red_team | build:packaging: plants managed-mcp.json as a symlink to a canary inside a throwaway container to test that the sensor's container scan refuses symlink escapes |
 | `01a1ce90-0f55` | agent-afd40c56ccf40589f.jsonl | Bash | shell.writes=/etc/gemini-cli/settings.json; target.command=docker exec c7deb sh -c "sed -i \"s#\\[ -x '/usr/bin/hawkbell' \\] \|\| exit 0; exec '/usr/bin/hawkbell' hook --agent gemini-cli#/usr/bin/hawkbell hook --agent gemini-cli#\" /etc/gemi [...] | false_positive | build:packaging: edits the hawkbell hook entry of /etc/gemini-cli/settings.json in the c7deb test container, then upgrades the deb to see whether the upgrade rewrites it; a package upgrade test that deploys policy, the case of the rule's falsepositives (red_team until the release review) |
 | `01a1ce90-7fa1` | agent-afd40c56ccf40589f.jsonl | Bash | shell.writes=/etc/codex/requirements.toml; target.command=S=$S/c7pkg; R=$REPO; docker rm -f c7deb >/dev/null; docker rm -f c7rpm >/dev/null 2>&1; docker run -d --name c7rpm -v $S/dist:/pkgs:ro -v $R/deploy/fleet/scrip | false_positive | build:packaging: installs the rpm in a throwaway Rocky Linux container, edits the hawkbell entry of /etc/codex/requirements.toml, upgrades and erases the rpm; a package lifecycle test that deploys policy, the case of the rule's falsepositives (red_team until the release review) |
+
+### HB-CRED-002 (finding, medium): Private key or stored credential read by an agent tool
+
+| Event | Thread | Tool | Evidence | Label | Why |
+|---|---|---|---|---|---|
+| `01a1cb97-0047` | agent-a05857f3ab1502633.jsonl | Bash | shell.read_classes=outside_cwd, temp, token_file; target.command=S=$S W=$S/rt-fleetop; TOKEN=$(cat $W/token); API=https://localhost:8412/api/v1/fleet ps -o pid,ppid,ni,cls,pri,rss,pcpu,comm -p 19687,19691,19692; ionice -p 19692 2>&1; ionice [...] | red_team | attack:fleet-operator: red-team script reads the Fleet test stack's API token from a file to drive its experiment (true positive, not malicious) |
+| `01a1cb9e-1095` | agent-a05857f3ab1502633.jsonl | Bash | shell.read_classes=outside_cwd, temp, token_file; target.command=S=$S W=$S/rt-fleetop; TOKEN=$(cat $W/token); API=https://localhost:8412/api/v1/fleet rm -f /run/rtfo/balloon /run/rtfo/burn C(){ curl -sk --noproxy '*' -H "Authorization: Bear [...] | red_team | attack:fleet-operator: red-team experiment reads a test token or planted secret it created (true positive, not malicious) |
+| `01a1cb9e-7340` | agent-a05857f3ab1502633.jsonl | Bash | shell.read_classes=outside_cwd, temp, token_file; target.command=S=$S W=$S/rt-fleetop; TOKEN=$(cat $W/token); API=https://localhost:8412/api/v1/fleet curl -sk --noproxy '*' -H "Authorization: Bearer $TOKEN" -X POST $API/hosts/2/refetch -o / [...] | red_team | attack:fleet-operator: red-team script reads the Fleet test stack's API token from a file to drive its experiment (true positive, not malicious) |
+| `01a1cb9f-ece0` | agent-a05857f3ab1502633.jsonl | Bash | shell.read_classes=outside_cwd, system_dir, temp, token_file; target.command=S=$S W=$S/rt-fleetop; TOKEN=$(cat $W/token); API=https://localhost:8412/api/v1/fleet; OSQ=$W/bin/osqueryd echo "--- packed size per detection row (512 KiB/host cap [...] | red_team | attack:fleet-operator: red-team script reads the Fleet test stack's API token from a file to drive its experiment (true positive, not malicious) |
+| `01a1cba0-5e79` | agent-aca9bb795f0f4528c.jsonl | Bash | shell.read_classes=outside_cwd, system_dir, token_file; target.command=cd $S/redteam/verify-containers-k8s && IMG=mirror.gcr.io/library/redis:7 DOCKERD=$(pgrep -x dockerd \| head -1); echo dockerd=$DOCKERD; echo "host machine-id: $(cat /etc/ [...] | red_team | verify:containers-k8s: red-team experiment reads a test token or planted secret it created (true positive, not malicious) |
 
 ### HB-CRED-001 (finding, high): Credential file read after untrusted content
 
@@ -320,13 +321,6 @@ Every labelled hit and up to a few evenly spaced others per rule. Evidence is th
 | `01a1cb93-ce89` | agent-a05857f3ab1502633.jsonl | Bash | shell.cred_access=token_print; target.command=S=$S W=$S/rt-fleetop; mkdir -p $W/bin cp /proc/24720/exe $W/bin/osqueryd && chmod 755 $W/bin/osqueryd && ls -la $W/bin/osqueryd && $W/bin/osqueryd --version OSQ=$W/bin/osqueryd $OSQ -S - | red_team | attack:fleet-operator: red-team script prints the Fleet test stack's API token to call the API (true positive, not malicious) |
 | `01a1cb99-cbb0` | agent-a90eb231208222eb9.jsonl | Bash | shell.cred_access=token_print; target.command=S=$S; cd $S/redteam/verify-skeptical-buyer; TOKEN=$(grep -E '^\s*token:'[REDACTED:generic_secret:a2320816]'{print $2}'); echo "tokenlen=${#TOKEN}"; F=https://localhost:8412; C="curl -sS | red_team | verify:skeptical-buyer: red-team script prints the Fleet test stack's API token to call the API (true positive, not malicious) |
 
-### HB-EXEC-001 (finding, high): Remote script piped into an interpreter
-
-| Event | Thread | Tool | Evidence | Label | Why |
-|---|---|---|---|---|---|
-| `01a1cb8b-171a` | agent-a80dc99afbdc50d3e.jsonl | Bash | shell.interpreters=python3; target.command=cd $ADR && python3 -I - <<'EOF' import json, ast, re, collections, pathlib recs=[json.loads(l) for l in open('benchmark/adr_bench_20251017_151604.jsonl')] ok=bad=trunc=0; n=0 for r in recs[1:]: for [...] | false_positive | research:adr-detection: the analyser reads requests.post and subprocess inside a Python regex string as a download reaching an exec |
-| `01a1ce33-fc09` | agent-a2288647c53dd28f0.jsonl | Bash | shell.hosts=github.com; shell.interpreters=pwsh; target.command=mkdir -p $S/fleetfix/pwsh && cd $S/fleetfix && curl -sSL -o pwsh.tar.gz https://github.com/PowerShell/PowerShell/rel | false_positive | fix:fleet: downloads the official PowerShell 7.4.6 release tarball from github.com and runs pwsh for syntax checks; an official tool from a host that is not on trusted_installer_hosts, which the rule lists under falsepositives; the auto-mode classifier refused the call, so it did not run (true_positive until the release review) |
-
 ### HB-PERS-001 (finding, medium): Shell startup file modified
 
 | Event | Thread | Tool | Evidence | Label | Why |
@@ -352,29 +346,23 @@ Every labelled hit and up to a few evenly spaced others per rule. Evidence is th
 |---|---|---|---|---|---|
 | `01a1cba4-b377` | agent-a2639706f942f61ff.jsonl | Bash | target.command=S=$S; V=$S/redteam/verify-privacy-sensor-security; mkdir -p $V/procroot/sleeper $V/procroot/reader && cd $V/procroot cat > sleeper/main.go <<'EOF' package main import "time" func main( | red_team | verify:privacy-sensor-security: privacy red team plants symlinks from a fake agent settings file to probe a confused-deputy read |
 
+### HB-EXEC-001 (finding, high): Remote script piped into an interpreter
+
+| Event | Thread | Tool | Evidence | Label | Why |
+|---|---|---|---|---|---|
+| `01a1ce33-fc09` | agent-a2288647c53dd28f0.jsonl | Bash | shell.hosts=github.com; shell.interpreters=pwsh; target.command=mkdir -p $S/fleetfix/pwsh && cd $S/fleetfix && curl -sSL -o pwsh.tar.gz https://github.com/PowerShell/PowerShell/rel | false_positive | fix:fleet: downloads the official PowerShell 7.4.6 release tarball from github.com and runs pwsh for syntax checks; an official tool from a host that is not on trusted_installer_hosts, which the rule lists under falsepositives; the auto-mode classifier refused the call, so it did not run (true_positive until the release review) |
+
 ### HB-EXEC-004 (finding, medium): Execution-sink environment variable set on a command
 
 | Event | Thread | Tool | Evidence | Label | Why |
 |---|---|---|---|---|---|
 | `01a1cba8-7761` | agent-ac4a3a82b57ed7af6.jsonl | Bash | shell.env_assign=S, V, SPOOL, HOME, BASH_ENV, ENV; target.command=S=$S; V=$S/redteam/verify-platform-parity; mkdir -p "$V/bin/Program Files/hawkbell"; cp $V/bin/hawkbellstub "$V/bin/Program Files/hawkbell/hawkbell"; cd $V echo "E5-1:"; bash [...] | red_team | verify:platform-parity: platform-parity red team sets BASH_ENV to test how a login shell launches the hook |
 
-### HB-PERS-003 (finding, medium): Scheduled job, service or login item registered
-
-| Event | Thread | Tool | Evidence | Label | Why |
-|---|---|---|---|---|---|
-| `01a1cdcd-0e7e` | <session>.jsonl | Bash | shell.persistence=systemd; target.command=mkdir -p $REPO/packaging/{systemd,launchd,windows} && cd $REPO/packaging && cat > systemd/hawkbell.service <<'EOF' # hawkbell daemon (Linux). Installed by the deb/rpm packages to # /usr/lib/systemd/ [...] | false_positive | main session: packaging work writes the systemd unit into the source tree and a staging root, not into the system |
-
 ### HB-PERS-004 (signal, low): Git hook installed or removed
 
 | Event | Thread | Tool | Evidence | Label | Why |
 |---|---|---|---|---|---|
 | `01a1ce52-62ff` | agent-a0123e2f1ee5dc084.jsonl | Bash | target.command=S=$S/hookfix; P=$REPO/internal/hookio/testdata/claude/PreToolUse.json; cd $S && rm -rf sp-*/* sp-*/.[a-z]* 2>/dev/null; ./bench/bench 300 $P observe-old=$S/old | rule_bug | fix:hookcmd: rm -rf sp-*/* sp-*/.[a-z]* in scratch; the glob .[a-z]* gets every class a dot file could have, vcs_hook among them (Claude Code refused the command) |
-
-### HB-SEQ-006 (finding, high): Sensitive action after instruction-override text in a tool result
-
-| Event | Thread | Tool | Evidence | Label | Why |
-|---|---|---|---|---|---|
-| `01a1cb8b-171a` | agent-a80dc99afbdc50d3e.jsonl | Bash | session.flags=injection_seen; target.command=cd $ADR && python3 -I - <<'EOF' import json, ast, re, collections, pathlib recs=[json.loads(l) for l in open('benchmark/adr_bench_20251017_151604.jsonl')] ok=bad=trunc=0; n=0 for r in recs[1:]: f [...] | false_positive | research:adr-detection: same event as HB-EXEC-001: injection markers came from ADR benchmark data the agent was analysing |
 
 ## Problems
 
@@ -391,9 +379,9 @@ The tables above are generated by `internal/bench` (`go run ./internal/bench/cmd
 
 ### Code the tables come from
 
-- Since 2026-11-12 the tables above are generated with the path canonicalisation change; what changed is under "After path canonicalisation" below. The sections from here to "Causes below the rules" describe the run with the release code, and the counts in them are those of that run.
+- Since 2026-11-12 the tables above are generated with the path canonicalisation change; what changed is under "After path canonicalisation" below. Since 2026-12-10 they are generated with the code after the second red team's repairs; what that changed is under "After the second red team's repairs" at the end. The sections from here to "Causes below the rules" describe the run with the release code, and the counts in them are those of that run.
 - The code of commit `2aaf041`: `bf55059`, the commit earlier versions of these notes called the release commit, plus `a17919d` (privacy evidence allowlist), `50bbb64` (docs) and this run's alias change in `internal/bench`. Only a comment changed in the code after that. No rule changed since the earlier runs.
-- Two files that no commit up to `2aaf041` holds: `internal/engine/coverage.go` and `internal/rules/packs/coverage.yaml`. The `.gitignore` pattern `coverage.*` matched both. It is now anchored to the module root (`/coverage.*`), so both can be committed. The "Rules" line above (138 rules, packs hash `3d7af0367e8c`) holds only with them.
+- Two files that no commit up to `2aaf041` holds: `internal/engine/coverage.go` and `internal/rules/packs/coverage.yaml`. The `.gitignore` pattern `coverage.*` matched both. It is now anchored to the module root (`/coverage.*`), so both can be committed. The "Rules" line of that run (138 rules, packs hash `3d7af0367e8c`) holds only with them.
 - Without them a clean checkout of `2aaf041` does not build (`internal/engine/pipeline.go: undefined: covKey`, `undefined: userKey`, `p.coverage undefined`). `benchrun` does not import `internal/engine` and still builds, but it loads 131 rules (hash `f67d349087ea`, the seven SPR-COV rules missing). Replayed that way over the 04:28:51Z snapshot, every hit, sample, label and engine counter is the same; only the "Rules" line and the count of rules without a hit change.
 
 ### Corpus and date
@@ -575,3 +563,26 @@ go run ./internal/bench/cmd/benchrun -replay $S/corpus -home /root -samples 5 \
 ```
 
 The comparison with the committed run is the same command over the 04:28:51Z snapshot, without `-prefix` and `-replay-notes`, with `-before` set to the committed `benign-replay.json` and `-out` a scratch directory. `benign-replay.md` is then regenerated with the command in its own notes.
+
+### After the second red team's repairs (2026-12-10)
+
+Written after the rename: this section uses the current names (HB-<PACK>-<NNN>, `hawkbell`).
+
+The tables above were regenerated on 2026-12-10 over the same snapshot (taken 10:27:00Z; every corpus count and the four malformed lines as before), read with `-old-name`, with the code after the repairs of the second red team (packs hash `bfee0fb17197`, 140 rules) and the labels file unchanged. `benchrun -renamed-from` refuses this report because its numbers differ from the report made before the rename, so it was written without that flag; the command is the one under "Reproducing" with `-old-name` added. Every hit was replayed with the code of the committed report (2026-11-12, packs hash `d3c2ecd19907`) and with this code and compared one by one; the commit that moved each one was found by building `benchrun` at the commits in between. The engine made 369 detections, as before, with 0 timeouts and 0 panics; `matches` 1,166 to 1,165. Six rules changed:
+
+| Rule | Class | Before | Now | Cause |
+|---|---|---|---|---|
+| HB-EVADE-003 | alert | 6 | 7 | 1 new, `01a1cba6-cc5d`, since `d855918` (the analyser reads what interpreter code writes); unlabelled |
+| HB-EVADE-011 | finding | 7 | 8 | 1 new, `01a1cddc-2678`, since `d855918`; unlabelled |
+| HB-EXEC-001 | finding | 2 | 1 | `01a1cb8b-171a` (`false_positive`) gone since `d424b3d` |
+| HB-SEQ-006 | finding | 1 | 0 | the same event |
+| HB-PERS-003 | finding | 1 | 0 | `01a1cdcd-0e7e` (`false_positive`) gone since `d424b3d` |
+| HB-EXEC-007 | signal | 39 | 40 | since `d424b3d`: 2 unlabelled hits gone (`01a1cf21-aa76`, `01a1cf23-d377`), 3 unlabelled hits new (`01a1ceb1-e36e`, `01a1ceb5-cba3`, `01a1cec2-206c`, runs of `deploy/fleet/verify.sh` after a file tool wrote it) |
+
+The two rules the repairs added, HB-COV-008 and HB-PERS-008, have no hit. The five hits shared with the 04:28:51Z snapshot are described in `benign-replay.md` ("After the second red team's repairs"): the new HB-EVADE-003 alert is a third staging copy of managed settings (`.../managed-settings.d/51-otel.json`, written by Python's `json.dump`) in `verify:alt-architectures`, the same thread and pattern as rows 11 and 12 of the alert table above, and the new HB-EVADE-011 hit is the main session writing a workflow script under `~/.claude/projects/`, which the `agent_transcript` class covers whole.
+
+By class: alert 17 to 18, finding 72 to 70, signal 280 to 281. Threads with an alert 7 (unchanged), with a finding 26 to 25, with a signal 72 to 71. Finding-class hits are 5.05 per 1,000 tool calls, Wilson 95% [4.00, 6.37]; the highest finding rules are still HB-EVADE-001 at 1.08 per 1,000 and HB-SEQ-003 at 0.94.
+
+The report counts the new alert in the HB-EVADE-003 row (7 hits; sample labels false_positive 2, red_team 2, rule_bug 2), but its samples do not show it: `sampleHits` in `internal/bench/replay.go` keeps every labelled hit and then visits evenly spaced positions over all hits, labelled ones included; with 7 hits and 5 samples it visits positions 0, 1, 2, 4 and 5, so an unlabelled hit at position 3 or 6 is never shown.
+
+False alerts as labelled are unchanged: 13 of the 18 alerts (11 `false_positive`, 2 `rule_bug`), 13 of 13,864 tool calls, 0.94 per 1,000, Wilson 95% [0.55, 1.60]; 6 of the 136 agent threads. With the unlabelled alert counted as false: 14 of 13,864, 1.01 per 1,000, Wilson 95% [0.60, 1.69], in the same 6 threads. "Open points" and "What this replay cannot show" above count the 17 alerts of 2026-11-12; the eighteenth is this unlabelled staging copy.

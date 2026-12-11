@@ -30,7 +30,10 @@
 //     openat, and must be regular files; a FIFO or device planted at a log
 //     path can neither block nor feed the reader;
 //   - when a root names its user's id, a file owned by anyone else is
-//     refused, judged on the open descriptor;
+//     refused, judged on the open descriptor; on Windows a file owned by
+//     the Administrators group or SYSTEM, the default owners of what an
+//     elevated process creates, counts as the user's (fs_windows.go
+//     ownerOK; read from the code, not run on Windows);
 //   - only complete, LF-terminated lines are parsed; a line longer than
 //     MaxLine is skipped without being buffered;
 //   - each line is decoded once with bounded bookkeeping, a parser never

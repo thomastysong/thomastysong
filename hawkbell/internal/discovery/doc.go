@@ -31,7 +31,10 @@
 //     catalogued editors (package.json publisher.name) and JetBrains plugin
 //     directories (META-INF/plugin.xml, read from the plugin jar's zip
 //     directory).
-//   - Per agent and user, Asset.Telemetry: hooks managed | user | missing |
+//   - Per agent and user, Asset.Telemetry (on a system-scope row, a
+//     machine-wide install no account has a state directory for or agent
+//     processes of an account whose home was not scanned, the hooks status
+//     of the managed tier alone): hooks managed | user | missing |
 //     modified | unsupported | disabled (is hawkbell's own hook entry present in
 //     the managed file or the user file, does it name another agent, is the
 //     managed file writable by non-administrators, is a hooks kill switch
@@ -59,11 +62,33 @@
 //     are reported on the project (hooks_disabled, and
 //     project:hooks_disabled on the agent). Folder trust is not read: in a
 //     folder the user marked untrusted Gemini CLI runs no settings hook,
-//     and the status here does not show it. For Claude
-//     Code, hawkbell's entry in the managed-settings.d drop-in is reported
-//     "modified" (Detail hooks_shadowed_by=mdm_policy) when an MDM policy
-//     is present: with the default managedSourcesBehavior first-wins the
-//     agent then ignores the file tier. A macOS profile that sets
+//     and the status here does not show it. For Claude Code,
+//     disableAllHooks in the managed files (managed-settings.json, then the
+//     managed-settings.d drop-ins in name order; the last that sets it as a
+//     boolean wins; which files count, how many and how large, decided by
+//     internal/hookinstall/hookswitch as for hooks status) makes the status
+//     "disabled", managed hooks included, and when set there voids the
+//     user's own; a user's disableAllHooks turns off user hooks only. A
+//     file in managed-settings.d that Claude Code does not merge (a hidden
+//     name, or an extension other than ".json" in that letter case) is not
+//     read for hooks either. hawkbell's managed hooks are reported
+//     "modified", not "managed", when a managed file that takes part could
+//     not be read (a link, which Claude Code follows; a file the scan
+//     refuses or cannot parse, or larger than hookswitch.MaxFileSize), when
+//     a non-administrator can change it or a directory it is in or would be
+//     created in (checked as hooks status checks them; the
+//     managed_policy_world_writable flag covers only the directories of
+//     managed files that exist), or
+//     when managed-settings.d holds more than hookswitch.MaxDropIns
+//     drop-ins, hookswitch.MaxEntries entries or more, or cannot be listed:
+//     hooks status reports a link or such a file or directory as
+//     insecure_permissions and lists a file it did not read as not checked.
+//     The switch is read once per scan and shared by every row. A drop-in
+//     other than hawkbell's that a non-administrator can change raises no
+//     managed_policy_world_writable flag. When an MDM policy is present,
+//     hawkbell's entry in the drop-in is reported "modified" (Detail
+//     hooks_shadowed_by=mdm_policy): with the default managedSourcesBehavior
+//     first-wins the agent then ignores the file tier. A macOS profile that sets
 //     managedSourcesBehavior to merge is honoured; the Windows policy value
 //     is not read, and server-managed policy cannot be seen from disk.
 //   - Settings posture: the catalog's Setting probes on managed, user and
@@ -72,8 +97,10 @@
 //     file are added as "project:<flag>" (and to the project_config asset),
 //     because a repository, not the user, chose them. Discovery adds
 //     managed_policy_missing and managed_policy_world_writable (a managed
-//     file, or the directory holding it, is not owned by root or is group or
-//     world writable; a sticky bit does not excuse a drop-in directory).
+//     file, the directory holding it, or a directory between that and /etc
+//     or /Library/Application Support, as hooks status checks them, is not
+//     owned by root or is group or world writable; a sticky bit does not
+//     excuse a drop-in directory).
 //   - Files in an account's home that the owner rule refuses (see Safety):
 //     a project_config asset each, risk flag untrusted_owner, with the
 //     reason in Detail["untrusted_owner"] and no hash (never read), and a
@@ -164,11 +191,19 @@
 //
 // # Differential inventory
 //
-// With Options.Prev (asset id -> SHA256 from the state store) records carry
-// Change new or changed; unchanged assets are returned only with
-// Options.Full. Assets of Prev that a complete scan did not see are
-// returned with Change removed (only the id is known, so Asset.Kind is
-// empty: downstream joins on the id). A scan is complete only when the
+// With Options.Prev (asset id -> what the state store recorded) records
+// carry Change new or changed; unchanged assets are returned only with
+// Options.Full, or with Options.Reassess marked Asset.PostureOnly so that
+// their inventory rules run again. For event.AssetKind.UserAuthored kinds
+// the privacy stage keys or removes SHA256 before it is stored, so the
+// scan compares Asset.ChangeDigest instead: an HMAC of SHA256 under
+// Options.ChangeKey (the host's identity key), which the store keeps and
+// returns in Prev and nothing ships. Without a usable key a random key
+// drawn once per process is used: each such asset reads changed once in
+// every such process, and once more in the first process that has the key
+// again. Assets of Prev that a complete scan did not see are returned with
+// Change removed (only the id is known, so Asset.Kind is empty: downstream
+// joins on the id). A scan is complete only when the
 // ledger shows no error, refusal or skip and it was not truncated: a
 // deadline or exhausted budget, an unreadable home, a parse error, a
 // config or item directory that became a symbolic link (dotfile and skill

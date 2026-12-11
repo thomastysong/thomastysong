@@ -38,7 +38,7 @@ const (
 	StatusModified    = "modified"             // hawkbell entries exist but differ from what PlanInstall would write
 	StatusForeignOnly = "foreign_only"         // the file holds hooks, none of them hawkbell's
 	StatusUnsupported = "unsupported"          // cannot be installed or cannot be read safely
-	StatusShadowed    = "shadowed"             // installed, but a higher-ranked policy source makes the agent ignore it
+	StatusShadowed    = "shadowed"             // installed, but a policy source or switch makes the agent ignore it or not run its hooks
 	StatusInsecure    = "insecure_permissions" // installed, but the file or its directory can be rewritten by a non-admin
 )
 

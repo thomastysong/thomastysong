@@ -59,7 +59,10 @@ func coexistProblem(t target, o Options, cur fileState, rel related, n *notes, n
 }
 
 // installNotes states the side effects and limits of the hook tier.
-func installNotes(t target, o Options, rel related, n *notes) {
+// selfOff is the switch for every hook in the file as the plan leaves it
+// (see hooksOffIn): install keeps a disableAllHooks it finds there, as it
+// keeps any key it does not own.
+func installNotes(t target, o Options, rel related, selfOff *bool, n *notes) {
 	for _, u := range rel.unread {
 		n.add("not checked for other sensors, policy or telemetry: " + u)
 	}
@@ -82,13 +85,16 @@ func installNotes(t target, o Options, rel related, n *notes) {
 			// document counts as present" and "Let an embedding host add
 			// policy".
 			n.add(`Claude Code treats this drop-in as an admin policy source: while it exists, the user-writable HKCU policy and settings passed by an embedding host are ignored unless parentSettingsBehavior is "merge"`)
-			if sh := shadowOf(t, o, rel, nil); sh.shadowed {
+			if sh := shadowOf(t, o, rel, selfOff); sh.shadowed {
 				n.add("installed but shadowed: " + sh.why)
 			} else {
 				n.add(`not visible from disk: server-managed settings outrank this file under the default managedSourcesBehavior "first-wins"`)
 			}
 		} else if rel.managedOnly != "" {
 			n.add("allowManagedHooksOnly in " + rel.managedOnly + " makes Claude Code ignore user hooks; install in the managed scope")
+		} else if sh := shadowOf(t, o, rel, selfOff); sh.shadowed {
+			// disableAllHooks in the managed files or the user's own.
+			n.add("installed but shadowed: " + sh.why)
 		}
 	case "codex":
 		// codex-rs/core/src/session/mod.rs build_hooks_config and

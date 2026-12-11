@@ -15,13 +15,16 @@
 #     with `fleetctl apply -f`, every name prefixed with $PREFIX, and deletes
 #     exactly those on exit;
 #   - for each scenario (healthy, planted findings, heartbeat 2 h old,
-#     heartbeat 25 h old, state database removed; with HAWKBELL_BIN also
-#     "hook", one real detection) writes the state database the host's
-#     osquery reads, runs every hawkbell_* table and every policy as a live
-#     query, triggers a host refetch and compares Fleet's own policy results
-#     and label membership with the expected ones;
+#     heartbeat 25 h old, heartbeat 6 h in the future, a file that is not a
+#     database at the state database path, state database removed; with
+#     HAWKBELL_BIN also "hook", one real detection) writes the state
+#     database the host's osquery reads, runs every hawkbell_* table and
+#     every policy as a live query, triggers a host refetch and compares
+#     Fleet's own policy results and label membership with the expected
+#     ones;
 #   - optionally (EXT_LOAD, EXT_BIN, OSQUERY_RESTART set) repeats the checks
-#     with the hawkbell osquery extension instead of ATC, then unregisters it.
+#     with the hawkbell osquery extension instead of ATC, for every scenario
+#     but the two old heartbeats, then unregisters it.
 #
 # The state database comes from the Fleet harness in test/e2e/fleet_test.go
 # (state.Store.Apply with real-shaped events). When HAWKBELL_BIN names a hawkbell
@@ -127,6 +130,8 @@ db_source() { # db_source SCENARIO: where the scenario's database comes from
 		echo "the hawkbell binary"
 	elif [ "$1" = removed ]; then
 		echo "nowhere, removed"
+	elif [ "$1" = notdb ]; then
+		echo "the harness, a file that is not a database"
 	else
 		echo "the harness"
 	fi
@@ -299,6 +304,12 @@ scenario() { # scenario NAME TIER
 	log "== scenario $sc ($tier), state database from $(db_source "$sc")"
 	build_db "$sc"
 	if [ "$sc" = removed ]; then echo "  state database removed: $(ls "$DB" 2>&1 | head -n 1)"; fi
+	if [ "$sc" = notdb ]; then
+		# Evidence that the file is there (a missing file reads the same):
+		# its size here and as the host's osquery sees it.
+		echo "  not a database: $(wc -c <"$DB" 2>&1) bytes, starts \"$(head -c 40 "$DB" 2>/dev/null | tr -c '[:print:]' '.')\""
+		echo "  osquery file table: $(live "SELECT size FROM file WHERE path = '${DB//\'/\'\'}'" | jq -c '.rows')"
+	fi
 	if table_scenario "$sc"; then tables; fi
 	echo "  policies evaluated as live queries (a row = pass):"
 	while IFS=$'\t' read -r name sql; do
@@ -354,13 +365,13 @@ log "harness wrote specs, merged agent options and expectations for DB $DB"
 fc apply -f "$WORK/atc-apply.yml" | sed 's/^/  /'
 fc apply -f "$WORK/specs.yml" | sed 's/^/  /'
 
-ATC_SCENARIOS="healthy planted stale stale25h removed"
-EXT_SCENARIOS="healthy planted removed"
+ATC_SCENARIOS="healthy planted stale stale25h future notdb removed"
+EXT_SCENARIOS="healthy planted future notdb removed"
 if [ -n "${HAWKBELL_BIN:-}" ]; then
 	log "hawkbell binary: $("$HAWKBELL_BIN" version)"
 	bin_bundle | sed 's/^/  /'
-	ATC_SCENARIOS="healthy hook planted stale stale25h removed"
-	EXT_SCENARIOS="healthy hook planted removed"
+	ATC_SCENARIOS="healthy hook planted stale stale25h future notdb removed"
+	EXT_SCENARIOS="healthy hook planted future notdb removed"
 fi
 
 log "== tier 2: ATC"

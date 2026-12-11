@@ -1,11 +1,14 @@
 package discovery
 
 import (
+	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/thomastysong/thomastysong/hawkbell/internal/event"
 )
@@ -87,14 +90,70 @@ func observationDigest(a *event.Asset) string {
 	return digestParts(parts...)
 }
 
-// changeDigest is what Prev is compared with: the asset's SHA256 (what the
-// state store keeps), which is the content or definition hash of declared
-// items and the observation digest of products.
-func changeDigest(a *event.Asset) string { return a.SHA256 }
+// changeDomain separates the change digest from every other value keyed
+// with the identity key.
+const changeDomain = "hawkbell/discovery/change/v1"
 
-// finish builds the result: inventory events with stable asset ids,
-// differential against Options.Prev, then the posture checks the scanner
-// itself produces (refused files), which are emitted on every scan.
+// minChangeKey is the shortest Options.ChangeKey used as given.
+const minChangeKey = 16
+
+// processChangeKey keys change digests when the caller has no persistent
+// key: random, drawn once per process. Tests replace it with another
+// newProcessChangeKey to stand for a new process.
+var processChangeKey = newProcessChangeKey()
+
+// newProcessChangeKey returns a function that draws a random key on its
+// first call and returns that key on every call after.
+func newProcessChangeKey() func() []byte { return sync.OnceValue(randomChangeKey) }
+
+func randomChangeKey() []byte {
+	k := make([]byte, 32)
+	_, _ = rand.Read(k) // never fails (crypto/rand aborts the process instead)
+	return k
+}
+
+func (s *scanner) changeKey() []byte {
+	if len(s.o.ChangeKey) >= minChangeKey {
+		return s.o.ChangeKey
+	}
+	return processChangeKey()
+}
+
+// assetChangeDigest is Asset.ChangeDigest: for a user-authored kind with a
+// definition hash, HMAC-SHA-256 under key of the asset id and that hash,
+// 32 hex digits. The privacy stage replaces such a hash with a keyed
+// digest under the tenant key, or removes it without one, so the value the
+// state database keeps in sha256 cannot be compared with a fresh scan; this
+// one can, and it names nothing a reader could test a guess against. Other
+// kinds keep their SHA256 through privacy and get no change digest.
+func assetChangeDigest(key []byte, a *event.Asset) string {
+	if !a.Kind.UserAuthored() || a.SHA256 == "" {
+		return ""
+	}
+	m := hmac.New(sha256.New, key)
+	for _, p := range []string{changeDomain, a.ID, strings.ToLower(a.SHA256)} {
+		_, _ = m.Write([]byte(p))
+		_, _ = m.Write([]byte{0})
+	}
+	return hex.EncodeToString(m.Sum(nil))[:32]
+}
+
+// sameAsPrev reports whether prev, the value Prev holds for the asset, is
+// what this scan found. The state store returns the change digest where it
+// has one, else the stored sha256: the observation digest of products, the
+// workflow hash of CI agents, the folder or file hash of skills and
+// plugins, which pass the privacy stage unchanged. A user-authored asset's
+// stored sha256 is keyed or empty and never equals its SHA256, so a row
+// without a change digest (written before there was one) reads as changed
+// once.
+func sameAsPrev(prev string, a *event.Asset) bool {
+	return prev == a.SHA256 || (a.ChangeDigest != "" && prev == a.ChangeDigest)
+}
+
+// finish builds the result: inventory events with stable asset ids and
+// change digests, differential against Options.Prev, then the posture
+// checks the scanner itself produces (refused files), which are emitted on
+// every scan.
 func (s *scanner) finish(fullScan bool) *Result {
 	var events, checks []*event.Event
 	seen := map[string]bool{}
@@ -107,6 +166,7 @@ func (s *scanner) finish(fullScan bool) *Result {
 		if seen[a.ID] {
 			continue
 		}
+		a.ChangeDigest = assetChangeDigest(s.changeKey(), a)
 		seen[a.ID] = true
 		if r.check != nil {
 			c := *r.check
@@ -119,12 +179,15 @@ func (s *scanner) finish(fullScan bool) *Result {
 			switch {
 			case !ok:
 				a.Change = event.ChangeNew
-			case prev != changeDigest(a):
+			case !sameAsPrev(prev, a):
 				a.Change = event.ChangeChanged
 			default:
 				a.Change = event.ChangeUnchanged
 				if !s.o.Full {
-					continue
+					if !s.o.Reassess {
+						continue
+					}
+					a.PostureOnly = true
 				}
 			}
 		} else {

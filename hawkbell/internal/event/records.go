@@ -24,6 +24,19 @@ const (
 	AssetProjectConfig AssetKind = "project_config"
 )
 
+// UserAuthored reports the kinds whose SHA256 is a hash of text a user
+// wrote (MCP launch lines with inline env values, hook commands, rules
+// files, subagents, commands, project configuration). Such a hash is a
+// lookup key for that text, so the privacy stage replaces it with a keyed
+// digest and the rule engine leaves it out of posture text.
+func (k AssetKind) UserAuthored() bool {
+	switch k {
+	case AssetMCPServer, AssetHook, AssetRulesFile, AssetSubagent, AssetCommand, AssetProjectConfig:
+		return true
+	}
+	return false
+}
+
 // Scope is where a configuration item is declared.
 type Scope string
 
@@ -86,6 +99,16 @@ type Asset struct {
 	// digits) instead, or no value without a key; see the profile table in
 	// docs/EVENTS.md.
 	SHA256 string `json:"sha256,omitempty"`
+	// ChangeDigest is what differential inventory compares for a
+	// UserAuthored kind: an HMAC of SHA256 under the host's identity key
+	// (discovery.Options.ChangeKey). The state database keeps it in a
+	// column osquery does not see; it is never serialized.
+	ChangeDigest string `json:"-"`
+	// PostureOnly marks an unchanged asset that a differential scan returns
+	// only so that its inventory rules run again (discovery.Options.Reassess):
+	// the pipeline writes the posture failures they report and no
+	// inventory record. Never serialized.
+	PostureOnly bool `json:"-"`
 	// Evidence lists how identity was established, e.g. "package:npm",
 	// "bundle_id", "path", "process", "signature". Two independent classes
 	// are required for Confidence "high".

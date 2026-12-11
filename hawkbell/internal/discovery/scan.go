@@ -68,6 +68,9 @@ type scanner struct {
 	// project names, shared by every user's decodes (nil: listing failed).
 	listCache     map[string][]dentry
 	listCacheSize int
+	// claudeSw holds Claude Code's managed switch by product id, read once
+	// per scan: it does not depend on the user (claudeHooksOff).
+	claudeSw map[string]claudeSwitch
 	// adminUID owns trustworthy managed files: "0" (root). Tests running
 	// unprivileged substitute their own uid, since they cannot create
 	// root-owned fixtures.

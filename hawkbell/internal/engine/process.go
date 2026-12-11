@@ -489,7 +489,9 @@ func (p *Pipeline) emitActivity(ev *event.Event, s *session, now time.Time) {
 }
 
 // inventory evaluates inventory rules (they yield posture failures) and
-// routes the asset.
+// routes the asset. An asset a differential scan returned only for its
+// rules (Asset.PostureOnly) gets its posture failures written and no
+// inventory record.
 func (p *Pipeline) inventory(ev *event.Event, now time.Time) {
 	p.observeInventory(ev, now)
 	features.Compute(ev, features.Context{})
@@ -498,7 +500,9 @@ func (p *Pipeline) inventory(ev *event.Event, now time.Time) {
 	if res.Timeout {
 		p.incomplete(ev, now)
 	}
-	p.emit(ev, now, true)
+	if ev.Asset == nil || !ev.Asset.PostureOnly {
+		p.emit(ev, now, true)
+	}
 	for _, d := range res.Detections {
 		claimedTS(ev, d)
 		p.ruleDetection(d, nil, now)

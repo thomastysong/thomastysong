@@ -122,11 +122,16 @@ const tsNote = " (fixed-width RFC 3339 UTC; empty when unset)"
 // descriptive columns, used to tell "changed" from "seen again"; removed_at
 // and removed_scan record a removal without deleting the row, so a
 // reappearing asset keeps its first_seen and Removed can report the loss.
+// change_digest is the asset's event.Asset.ChangeDigest (keyed with the
+// host's identity key; empty for kinds that have none), which Snapshot
+// returns for the next differential scan. Like every internal column it is
+// in neither the ATC query nor the extension's columns.
 var assetInternal = []ColumnDef{
 	text("owner_id", ""),
 	text("fp", ""),
 	text("removed_at", ""),
 	{Name: "removed_scan", Type: TypeInteger},
+	text("change_digest", ""),
 }
 
 // Tables defines every table. Order is the order of documentation and of the

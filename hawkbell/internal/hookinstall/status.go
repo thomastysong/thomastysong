@@ -395,10 +395,7 @@ func hooksOffIn(t target, data []byte) *bool {
 	}
 	switch t.dialect {
 	case "claude":
-		if _, v := d.root.member("disableAllHooks"); v != nil && v.kind == kindBool {
-			b := v.b
-			return &b
-		}
+		return claudeHooksOff(d)
 	case "gemini":
 		if on, ok := geminiHooksEnabled(d); ok {
 			off := !on

@@ -4,9 +4,11 @@ import (
 	"io/fs"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 
 	"github.com/thomastysong/thomastysong/hawkbell/internal/event"
+	"github.com/thomastysong/thomastysong/hawkbell/internal/hookinstall/hookswitch"
 )
 
 // A managed hook file is only as good as the agent's willingness to read
@@ -56,9 +58,15 @@ func shadowOf(t target, o Options, rel related, selfOff *bool) shadowReport {
 	switch {
 	case t.dialect == "claude" && t.scope == event.ScopeManaged:
 		claudeShadow(&r, o)
-		if !r.shadowed && rel.hooksOff != nil && *rel.hooksOff {
+		// The target is one of the managed files that merge, in its place
+		// in the order.
+		files := append(slices.Clip(rel.claudeManaged), hookswitch.File{Path: t.path, Off: selfOff})
+		if off, file, _ := hookswitch.ManagedOff(files); !r.shadowed && off {
+			if file == t.path {
+				file = "this file"
+			}
 			r.shadowed = true
-			r.why = "disableAllHooks in " + rel.hooksOffFile + " turns off every hook, managed ones included"
+			r.why = "disableAllHooks in " + file + " turns off every hook, managed ones included"
 		}
 		r.checked = append(r.checked, "disableAllHooks in the managed settings files")
 	case t.dialect == "claude" && t.scope == event.ScopeUser:

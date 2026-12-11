@@ -18,7 +18,7 @@
   critical: false
 - name: hawkbell - managed hooks effective for every AI agent
   description: 'Every installed agent whose hook protocol hawkbell speaks (claude-code, codex, copilot-cli, cursor, cursor-agent, gemini-cli) has hawkbell''s managed hooks in place and unmodified. User-scope hooks do not count: the user can remove them. Fails closed: it also fails when the sensor has not written a heartbeat in 24 hours or its database is missing, because a missing database reads as empty tables.'
-  resolution: Run `hawkbell hooks status` on the host, then `hawkbell hooks install --scope managed`. For 'shadowed', deliver the hooks through the higher-precedence policy source the agent reads.
+  resolution: Run `hawkbell hooks status` on the host, then `hawkbell hooks install --scope managed`. For 'shadowed', deliver the hooks through the higher-precedence policy source the agent reads, or remove the setting that turns hooks off (hooks status names the file).
   query: |-
     SELECT 1 WHERE EXISTS (SELECT 1 FROM hawkbell_health WHERE heartbeat >= strftime('%Y-%m-%dT%H:%M:%S.000000Z', 'now', '-86400 seconds') AND heartbeat <= strftime('%Y-%m-%dT%H:%M:%S.000000Z', 'now', '+300 seconds')) AND NOT EXISTS (SELECT 1 FROM hawkbell_agents
     WHERE change != 'removed'

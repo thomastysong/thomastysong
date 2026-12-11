@@ -208,28 +208,97 @@ func (s *scanner) scanManagedFacts() {
 }
 
 // checkManagedFile records a managed file that a non-administrator could
-// have written: it or its directory is not owned by root, or either is
-// group or world writable (the CVE-2026-35603 class). A sticky bit does not
-// excuse a writable directory: in a drop-in directory such as
-// managed-settings.d, adding a new file is the attack. Windows ACLs are not
-// read.
+// have written: it, its directory or a directory above that up to the
+// system directory it lies in (managedChain) is not owned by root, or is
+// group or world writable (the CVE-2026-35603 class). A sticky bit does
+// not excuse a writable directory: in a drop-in directory such as
+// managed-settings.d, adding a new file is the attack, and whoever can
+// change /etc/claude-code can replace managed-settings.d. Windows ACLs are
+// not read.
 func (s *scanner) checkManagedFile(l loc, m fmeta, mf *managedFacts) {
-	insecure := m.kind == kindSymlink
-	if m.hasOwner && m.owner != s.adminUID {
-		insecure = true
-	}
-	if s.goos != "windows" && m.perm&0o022 != 0 {
-		insecure = true
-	}
-	if s.goos != "windows" {
-		if dm, err := s.g.stat(systemLoc(l.root)); err == nil &&
-			(dm.perm&0o022 != 0 || dm.hasOwner && dm.owner != s.adminUID) {
-			insecure = true
-		}
-	}
-	if insecure {
+	if s.managedInsecure(l, m) {
 		mf.insecure[l.String()] = true
 	}
+}
+
+// managedInsecure is checkManagedFile's test, for a file at l described by
+// m.
+func (s *scanner) managedInsecure(l loc, m fmeta) bool {
+	if m.kind == kindSymlink {
+		return true
+	}
+	if m.hasOwner && m.owner != s.adminUID {
+		return true
+	}
+	if s.goos != "windows" && m.perm&0o022 != 0 {
+		return true
+	}
+	return s.managedDirInsecure(l.root)
+}
+
+// managedDirInsecure reports whether a non-administrator can change dir or
+// a directory above it up to the system directory it lies in, and so add,
+// replace or remove the files below: one of them is not owned by root or
+// is group or world writable. A directory that does not exist is skipped
+// (its parent decides whether it can be created). Windows ACLs are not
+// read.
+func (s *scanner) managedDirInsecure(dir string) bool {
+	if s.goos == "windows" {
+		return false
+	}
+	for _, d := range managedChain(dir) {
+		if dm, err := s.g.stat(systemLoc(d)); err == nil &&
+			(dm.perm&0o022 != 0 || dm.hasOwner && dm.owner != s.adminUID) {
+			return true
+		}
+	}
+	return false
+}
+
+// managedAnchors are the system directories managed files are kept under.
+// They are trusted as they are, as hooks status trusts them
+// (internal/hookinstall managedChain).
+var managedAnchors = [][]string{
+	{"etc"},
+	{"Library", "Application Support"},
+	{"ProgramData"},
+	{"Program Files"},
+	{"Program Files (x86)"},
+}
+
+// managedChain returns dir and the directories above it up to, not
+// including, the deepest system anchor in its path, nearest first: the
+// directories hooks status checks for a managed file. A directory under no
+// anchor is returned alone.
+func managedChain(dir string) []string {
+	dir = cleanLogical(dir)
+	parts := strings.Split(dir, "/")
+	end := -1
+	for i := range parts {
+		for _, a := range managedAnchors {
+			if i+len(a) > len(parts) {
+				continue
+			}
+			match := true
+			for j, name := range a {
+				if !strings.EqualFold(parts[i+j], name) {
+					match = false
+					break
+				}
+			}
+			if match && i+len(a) > end {
+				end = i + len(a)
+			}
+		}
+	}
+	if end < 0 || end >= len(parts) {
+		return []string{dir}
+	}
+	out := make([]string, 0, len(parts)-end)
+	for n := len(parts); n > end; n-- {
+		out = append(out, strings.Join(parts[:n], "/"))
+	}
+	return out
 }
 
 // settingsFlags evaluates the user-scope probes of one product for a user.

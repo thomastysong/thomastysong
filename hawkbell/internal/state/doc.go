@@ -75,12 +75,17 @@
 // inventory events for the output stream. seen must list every asset the
 // scan observed, including unchanged ones that a differential scan did not
 // re-emit. A partial scan (deadline hit) must pass a zero finished time,
-// which records the attempt without removing anything. Snapshot returns
-// asset id to content hash for the next differential scan.
+// which records the attempt without removing anything. Snapshot returns,
+// for the next differential scan, asset id to the asset's change digest
+// (event.Asset.ChangeDigest, kept in the internal change_digest column) or,
+// for kinds without one, its sha256.
 //
 // Posture rows are failures only: a passing check deletes its row, and a
 // failure that is not re-observed in two consecutive complete scans is
-// pruned, so the scanner must re-emit failing checks on every scan.
+// pruned, so the scanner must re-emit failing checks on every scan. Open
+// removes from posture.actual the asset.sha256 of user-authored kinds that
+// builds before the change digest wrote there (scrubUserHashes); a
+// read-only store leaves the file as it is.
 //
 // # Health mapping
 //

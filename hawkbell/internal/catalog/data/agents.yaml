@@ -91,9 +91,9 @@ products:
         managed-settings.json and managed-settings.d/*.json. The default
         managedSourcesBehavior is first-wins, so a server-managed policy
         shadows a file deployed by Fleet unless it is set to merge. Managed
-        hooks survive disableAllHooks and --safe-mode; allowManagedHooksOnly
-        blocks user, project and plugin hooks. Plugins and skill/agent
-        frontmatter can also declare hooks.
+        hooks survive a user- or project-level disableAllHooks and
+        --safe-mode; allowManagedHooksOnly blocks user, project and plugin
+        hooks. Plugins and skill/agent frontmatter can also declare hooks.
     risky_flags:
       - --dangerously-skip-permissions
       - --allow-dangerously-skip-permissions

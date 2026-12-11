@@ -31,6 +31,14 @@ type scanner struct {
 	mnt   *mountView       // whose working directories mean the same here (mountview.go)
 	repos *gitremote.Cache // the repository a directory belongs to, for privacy.exclude.repos
 
+	// changeKey is the identity key, which keys the change digests the
+	// state database keeps for user-authored assets
+	// (discovery.Options.ChangeKey). Nil when it could not be loaded:
+	// discovery then keys them for this run only, and each such asset
+	// reads as changed once after a restart, and once more after the
+	// first restart with the key back.
+	changeKey []byte
+
 	repoMu     sync.Mutex
 	repoAgents map[string]repoMark // uid + agent pid -> the excluded repository that agent process started in
 	otherHost  atomic.Uint64       // record directories not looked up: they name another host
@@ -456,12 +464,14 @@ func (s *scanner) projectWorker(ctx context.Context) error {
 			continue
 		}
 		res, err := discovery.ScanProject(ctx, req.dir, u, discovery.Options{
-			Catalog:  d.cat,
-			Prev:     s.prev(),
-			Host:     &d.host,
-			Env:      d.scanEnv,
-			Deadline: projectDeadline,
-			Now:      d.env.now,
+			Catalog:   d.cat,
+			Prev:      s.prev(),
+			ChangeKey: s.changeKey,
+			Reassess:  true,
+			Host:      &d.host,
+			Env:       d.scanEnv,
+			Deadline:  projectDeadline,
+			Now:       d.env.now,
 		})
 		d.board.add("scan.project_runs", 1)
 		if err != nil {
@@ -576,7 +586,9 @@ func (s *scanner) scan(ctx context.Context, full bool) {
 		HostRoot:  d.cfg.HostRoot,
 		Projects:  config.On(d.cfg.Sources.Scan.Projects, true),
 		Prev:      prev,
+		ChangeKey: s.changeKey,
 		Full:      full,
+		Reassess:  true,
 		Host:      &d.host,
 		Env:       d.scanEnv,
 		Processes: d.procSnapshot(),
@@ -607,7 +619,7 @@ func (s *scanner) scan(ctx context.Context, full bool) {
 			d.noteStateErr(err)
 		}
 	}
-	d.board.set("scan.assets_reported", uint64(len(res.Events)))
+	d.board.set("scan.assets_reported", uint64(reported(res.Events)))
 	d.board.add("scan.denied", uint64(led.Denied))
 	d.board.add("scan.read_errors", uint64(led.Errors))
 	surf := event.SurfaceStatus{Name: "scan", Status: "ok", LastEvent: event.At(d.env.now()), Errors: uint64(led.Errors)}
@@ -616,6 +628,18 @@ func (s *scanner) scan(ctx context.Context, full bool) {
 		surf.Status, surf.Reason = "degraded", "incomplete"
 	}
 	d.board.surface(surf)
+}
+
+// reported counts the records a scan writes: those it returned only for
+// their posture checks (Asset.PostureOnly) are not.
+func reported(evs []*event.Event) int {
+	n := 0
+	for _, ev := range evs {
+		if ev.Asset == nil || !ev.Asset.PostureOnly {
+			n++
+		}
+	}
+	return n
 }
 
 // ledgerIncomplete reports discovery's own verdict that removals could not

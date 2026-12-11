@@ -20,9 +20,11 @@ package e2e
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"os/user"
@@ -42,8 +44,15 @@ import (
 	"github.com/thomastysong/thomastysong/hawkbell/internal/state"
 )
 
-// Scenarios verify.sh walks through, in order.
-var fleetScenarios = []string{"healthy", "planted", "stale", "stale25h", "removed"}
+// Scenarios verify.sh walks through, in order. "future" is a healthy
+// database whose heartbeat is dated futureBeat ahead (a clock that ran
+// ahead); "notdb" is a regular file at the database path that is not a
+// SQLite database.
+var fleetScenarios = []string{"healthy", "planted", "stale", "stale25h", "future", "notdb", "removed"}
+
+// futureBeat is how far ahead the "future" scenario dates its heartbeat:
+// well past the 5 minutes the heartbeat windows allow.
+const futureBeat = 6 * time.Hour
 
 // binaryScenarios exist only with a real hawkbell binary (verify.sh with
 // HAWKBELL_BIN): "hook" is a healthy host plus one real high detection, a
@@ -209,7 +218,7 @@ func expectations(p fleetgen.Profile, prefix, scenario string) map[string]map[st
 			if sensor {
 				r = "fail"
 			}
-		case "stale25h", "removed":
+		case "stale25h", "future", "notdb", "removed":
 			r = "fail"
 		case "hook":
 			if x.Key == detectionsPolicyKey {
@@ -225,9 +234,11 @@ func expectations(p fleetgen.Profile, prefix, scenario string) map[string]map[st
 		prefix + "hawkbell tables unavailable": "not member",
 	}
 	switch scenario {
-	case "stale", "stale25h":
+	case "stale", "stale25h", "future":
 		lab[prefix+"hawkbell sensor unhealthy"] = "member"
-	case "removed":
+	case "notdb", "removed":
+		// A file that is not a database reads as empty tables, under ATC
+		// and under the extension: like no file at all.
 		lab[prefix+"hawkbell sensor unhealthy"] = "member"
 		lab[prefix+"AI agents present"] = "not member"
 	}
@@ -275,9 +286,22 @@ func (h *harness) build(scenario string) {
 			t.Fatal(err)
 		}
 	}
-	if scenario == "removed" {
+	switch scenario {
+	case "removed":
+		return
+	case "notdb":
+		writeFile(t, h.db, []byte(strings.Repeat("hawkbell fleet harness: this file is not a SQLite database\n", 64)))
 		return
 	}
+	h.write(scenario)
+	if scenario == "future" {
+		h.setHeartbeat(h.now.Add(futureBeat))
+	}
+}
+
+// write fills a new database through state.Store, as the daemon would.
+func (h *harness) write(scenario string) {
+	t := h.t
 	s, err := state.Open(h.db)
 	if err != nil {
 		t.Fatal(err)
@@ -297,7 +321,7 @@ func (h *harness) build(scenario string) {
 	h.host = &event.Host{ID: "5e8102a2-f0ef-46ef-a315-39f770849362", Name: hostname, OS: runtime.GOOS, Arch: runtime.GOARCH}
 
 	switch scenario {
-	case "healthy":
+	case "healthy", "future":
 		h.healthy(time.Minute)
 	case "planted":
 		h.healthy(time.Minute)
@@ -308,6 +332,37 @@ func (h *harness) build(scenario string) {
 		h.healthy(25 * time.Hour)
 	default:
 		t.Fatalf("unknown scenario %q (want one of %v)", scenario, fleetScenarios)
+	}
+}
+
+// setHeartbeat dates the health row's heartbeat at beat, as a sensor whose
+// clock ran ahead would have written it. The store itself does not write
+// a time more than a few minutes ahead of its own clock, so this goes to
+// the file directly, after the store is closed.
+func (h *harness) setHeartbeat(beat time.Time) {
+	t := h.t
+	// The path is percent-encoded as state.Open does it; mode=rw keeps a
+	// missing file from being created.
+	abs, err := filepath.Abs(h.db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.ToSlash(abs)
+	if !strings.HasPrefix(p, "/") {
+		p = "/" + p
+	}
+	u := url.URL{Scheme: "file", Path: p}
+	db, err := sql.Open("sqlite", u.String()+"?mode=rw&_busy_timeout=5000")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	res, err := db.Exec(`UPDATE health SET heartbeat = ? WHERE id = 1`, state.FormatTime(beat))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		t.Fatalf("heartbeat update changed %d rows", n)
 	}
 }
 
@@ -495,6 +550,23 @@ func (h *harness) check(scenario string) {
 		}
 		return
 	}
+	if scenario == "notdb" {
+		// The file must be there and SQLite must refuse it as a database:
+		// a missing file fails to open too, and would pass for "removed".
+		fi, err := os.Lstat(h.db)
+		if err != nil || !fi.Mode().IsRegular() || fi.Size() == 0 {
+			t.Fatalf("notdb: %s is not a non-empty regular file (%v)", h.db, err)
+		}
+		s, err := state.OpenReadOnly(h.db)
+		if err == nil {
+			_, err = s.Query("health", nil)
+			s.Close()
+		}
+		if !state.Damaged(err) {
+			t.Fatalf("notdb: %s: want SQLite's not-a-database error, got %v", h.db, err)
+		}
+		return
+	}
 	s, err := state.OpenReadOnly(h.db)
 	if err != nil {
 		t.Fatal(err)
@@ -511,7 +583,7 @@ func (h *harness) check(scenario string) {
 	if len(hb) != 1 {
 		t.Fatalf("health rows %d", len(hb))
 	}
-	age := map[string]time.Duration{"healthy": time.Minute, "planted": 0, "stale": 2 * time.Hour, "stale25h": 25 * time.Hour}[scenario]
+	age := map[string]time.Duration{"healthy": time.Minute, "planted": 0, "stale": 2 * time.Hour, "stale25h": 25 * time.Hour, "future": -futureBeat}[scenario]
 	beat, err := time.Parse(state.TimeFormat, hb[0]["heartbeat"])
 	if err != nil {
 		t.Fatal(err)

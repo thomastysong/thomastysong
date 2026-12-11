@@ -3,9 +3,11 @@ package hookinstall
 import (
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/thomastysong/thomastysong/hawkbell/internal/event"
+	"github.com/thomastysong/thomastysong/hawkbell/internal/hookinstall/hookswitch"
 )
 
 // related is what the other configuration files of an agent say about the
@@ -23,12 +25,14 @@ type related struct {
 	// allow_managed_hooks_only).
 	managedOnly string
 	// hooksOff and hooksOffFile are the managed level's own switch for
-	// every hook: Claude Code disableAllHooks (the last managed file that
-	// sets it wins) and Gemini CLI hooksConfig.enabled in the system
-	// settings, which outrank the user's. hooksOff is nil when no managed
-	// file sets it.
+	// every hook: Claude Code disableAllHooks (as hookswitch decides it)
+	// and Gemini CLI hooksConfig.enabled in the system settings, which
+	// outrank the user's. hooksOff is nil when no managed file sets it.
 	hooksOff     *bool
 	hooksOffFile string
+	// claudeManaged holds the Claude Code managed settings files that were
+	// read, with their disableAllHooks, for hookswitch.
+	claudeManaged []hookswitch.File
 	// Gemini CLI only. disabled holds the hooksConfig.disabled lists of the
 	// settings files that were read (they merge, so each one counts);
 	// userOffFile names the user's file when it sets hooksConfig.enabled
@@ -70,9 +74,9 @@ func (r related) sensorList() []string {
 
 // relatedFiles lists the other files of the same agent that take part in
 // hook loading, with the layout each one uses. Managed files come first,
-// in the order the agent merges them.
-func relatedFiles(t target, o Options) []relFile {
-	var out []relFile
+// in the order the agent merges them. unread names what takes part but was
+// not listed.
+func relatedFiles(t target, o Options) (out []relFile, unread []string) {
 	add := func(path string, kind fileKind, managed bool) {
 		if path == "" || path == t.path {
 			return
@@ -93,14 +97,19 @@ func relatedFiles(t target, o Options) []relFile {
 	}
 	switch t.dialect {
 	case "claude":
-		// managed-settings.json and every managed-settings.d/*.json merge
-		// into one policy, the drop-ins on top in name order.
+		// managed-settings.json and the drop-ins of managed-settings.d (as
+		// hookswitch selects them) merge into one policy, the drop-ins on
+		// top in name order.
 		if mt, ok := managedTarget(); ok {
 			dir := filepath.Dir(mt.path)
 			if strings.EqualFold(filepath.Base(dir), "managed-settings.d") {
 				add(filepath.Join(filepath.Dir(dir), "managed-settings.json"), kindGroups, true)
-				for _, p := range jsonSiblings(dir, o.Root) {
+				drops, more := claudeDropIns(dir, o.Root)
+				for _, p := range drops {
 					add(p, kindGroups, true)
+				}
+				if more {
+					unread = append(unread, dir+" holds more than "+strconv.Itoa(hookswitch.MaxDropIns)+" drop-ins, or "+strconv.Itoa(hookswitch.MaxEntries)+" entries or more: not every drop-in was read")
 				}
 			} else {
 				add(mt.path, kindGroups, true)
@@ -128,7 +137,7 @@ func relatedFiles(t target, o Options) []relFile {
 			add(mt.path, kindGroups, true)
 		}
 	}
-	return out
+	return out, unread
 }
 
 type relFile struct {
@@ -172,7 +181,9 @@ func inspectRelated(t target, o Options) related {
 			spec, haveSpec = jsonOTel(t.dialect, ep)
 		}
 	}
-	for _, f := range relatedFiles(t, o) {
+	files, unread := relatedFiles(t, o)
+	r.unread = unread
+	for _, f := range files {
 		st := readFile(f.path, o.Root)
 		userConfig := codexUserConfig(t, f)
 		if userConfig {
@@ -226,12 +237,7 @@ func inspectRelated(t target, o Options) related {
 			if _, v := d.root.member("allowManagedHooksOnly"); v != nil && v.kind == kindBool && v.b && r.managedOnly == "" {
 				r.managedOnly = f.path
 			}
-			// Only a JSON boolean counts: Claude Code drops any other
-			// value with a warning.
-			if _, v := d.root.member("disableAllHooks"); v != nil && v.kind == kindBool {
-				b := v.b
-				r.hooksOff, r.hooksOffFile = &b, f.path
-			}
+			r.claudeManaged = append(r.claudeManaged, hookswitch.File{Path: f.path, Off: claudeHooksOff(d)})
 		}
 		if f.managed && t.dialect == "gemini" {
 			r.geminiSwitches(f.path, d, true)
@@ -242,10 +248,25 @@ func inspectRelated(t target, o Options) related {
 			}
 		}
 	}
+	if t.dialect == "claude" {
+		if off, path, set := hookswitch.ManagedOff(r.claudeManaged); set {
+			r.hooksOff, r.hooksOffFile = &off, path
+		}
+	}
 	if pinsHooksOn(t) {
 		r.geminiUser(t, o)
 	}
 	return r
+}
+
+// claudeHooksOff returns disableAllHooks when it is a boolean. Only a JSON
+// boolean counts: Claude Code drops any other value with a warning.
+func claudeHooksOff(d *jsonDoc) *bool {
+	if _, v := d.root.member("disableAllHooks"); v != nil && v.kind == kindBool {
+		b := v.b
+		return &b
+	}
+	return nil
 }
 
 // geminiHooksEnabled returns hooksConfig.enabled when it is a boolean.

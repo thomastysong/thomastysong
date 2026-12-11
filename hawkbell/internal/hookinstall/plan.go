@@ -126,7 +126,11 @@ func planTarget(t target, o Options, m mode) []Plan {
 				}
 				rel.disabledBy = rel.namedOff(map[string]bool{sensorName: true})
 			}
-			installNotes(t, o, rel, n)
+			planned := after
+			if action == ActionUnchanged {
+				planned = cur.data
+			}
+			installNotes(t, o, rel, hooksOffIn(t, planned), n)
 			p.Warnings = releaseNotes(t, o, evs, n)
 			if action == ActionMerge && t.dialect == "codex" && t.scope == event.ScopeUser && holdsHawkbell(t, cur) {
 				n.add(codexRetrustNote)

@@ -165,7 +165,8 @@ func (g *gen) hooksPolicy() Policy {
 			") has hawkbell's managed hooks in place and unmodified. User-scope hooks do not count: the "+
 			"user can remove them.",
 		"Run `hawkbell hooks status` on the host, then `hawkbell hooks install --scope managed`. For "+
-			"'shadowed', deliver the hooks through the higher-precedence policy source the agent reads.",
+			"'shadowed', deliver the hooks through the higher-precedence policy source the agent reads, or "+
+			"remove the setting that turns hooks off (hooks status names the file).",
 		"SELECT 1 FROM "+tbl("agents")+"\nWHERE change != 'removed'\n  AND "+
 			sqlIn("catalog_id", g.v.hookAgents)+"\n  AND hooks != 'managed'")
 }

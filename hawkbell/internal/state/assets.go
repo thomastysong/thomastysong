@@ -174,6 +174,13 @@ func (b *batch) applyAsset(e *event.Event, now time.Time) (table string, ok bool
 		add("sha256", clip(a.SHA256, maxID))
 		add("risk_flags", joinList(a.RiskFlags))
 	}
+	// The change digest stands for the definition where the privacy stage
+	// left sha256 keyed or empty. Only a non-empty one joins the
+	// fingerprint, so rows of kinds without one keep the value they had.
+	cd := clip(a.ChangeDigest, maxID)
+	if cd != "" {
+		desc = append(desc, "change_digest="+cd)
+	}
 	fp := fingerprint(desc...)
 
 	change := event.ChangeUnchanged
@@ -196,6 +203,7 @@ func (b *batch) applyAsset(e *event.Event, now time.Time) (table string, ok bool
 	}
 	r.set("owner_id", ownerID)
 	r.set("fp", fp)
+	r.set("change_digest", cd)
 	r.set("removed_at", "")
 	r.set("removed_scan", 0)
 	return table, true, b.upsert(t, r)

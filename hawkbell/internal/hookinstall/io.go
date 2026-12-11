@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"github.com/thomastysong/thomastysong/hawkbell/internal/hookinstall/hookswitch"
 )
 
 // maxFileSize bounds every file this package reads. Hook and settings files
@@ -172,10 +174,30 @@ func errClass(err error) string {
 	return "I/O error"
 }
 
+// claudeDropIns lists the drop-ins of a Claude Code managed-settings.d in
+// name order, as hookswitch selects them: links are listed too (Claude Code
+// follows them; readFile refuses them, so they are reported unread). more
+// is set when the directory holds more than hookswitch.MaxDropIns drop-ins,
+// or hookswitch.MaxEntries entries or more (a listing stops there): the
+// rest are not read.
+func claudeDropIns(dir, root string) (out []string, more bool) {
+	ents := listDir(dir, root)
+	for _, e := range ents {
+		if !hookswitch.DropIn(e.Name()) || !e.Type().IsRegular() && e.Type()&fs.ModeSymlink == 0 {
+			continue
+		}
+		if len(out) == hookswitch.MaxDropIns {
+			return out, true
+		}
+		out = append(out, filepath.Join(dir, e.Name()))
+	}
+	return out, len(ents) >= hookswitch.MaxEntries
+}
+
 // jsonSiblings lists the regular *.json files of a drop-in directory in
-// name order, without hidden files, the way Claude Code and Copilot CLI
-// enumerate theirs. The list is capped: a directory with thousands of
-// entries is not a policy directory.
+// name order, without hidden files, the way Copilot CLI enumerates its
+// policy.d. The list is capped: a directory with thousands of entries is
+// not a policy directory.
 func jsonSiblings(dir, root string) []string {
 	const maxSiblings = 64
 	var out []string

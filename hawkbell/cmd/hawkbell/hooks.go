@@ -738,10 +738,11 @@ func (a *app) hooksStatus(args []string) int {
 	fs := a.newFlags("hooks status", "hooks status [--scope managed|user|system] [--all-users] [--agents a,b] [--json]",
 		`Audits hook files. Status is one of managed, user (installed and exactly
 what install would write), missing, modified, foreign_only, unsupported,
-shadowed (a higher-ranked policy source makes the agent ignore the file) or
-insecure_permissions. "managed" is not proof that the agent runs the hook:
-Detail says what could not be seen from disk. Default: the managed tier, the
-system tier where a file exists (Codex), and the caller's user tier.`)
+shadowed (a policy source or switch makes the agent ignore the file or not
+run its hooks) or insecure_permissions. "managed" is not proof that the
+agent runs the hook: Detail says what could not be seen from disk. Default:
+the managed tier, the system tier where a file exists (Codex), and the
+caller's user tier.`)
 	var h hookFlags
 	h.register(fs, "managed, user or system (default: managed, system where present, and the caller's user tier)")
 	allUsers := fs.Bool("all-users", false, "audit the user tier of every account (needs privilege to see other homes)")

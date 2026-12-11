@@ -229,7 +229,9 @@ func (p *Pipeline) flushWrites() {
 // except that a detection's dedup key, which the privacy stage drops when
 // there is no tenant key, is replaced by an HMAC under a per-process random
 // key: rows still fold within this process's life, and nothing in the file
-// lets a reader test guesses about the content behind it.
+// lets a reader test guesses about the content behind it. An asset also
+// takes the change digest discovery computed (keyed with the host's
+// identity key, never shipped), which the next differential scan compares.
 func (p *Pipeline) stateAdd(out, src *event.Event) {
 	switch out.Kind {
 	case event.KindInventory, event.KindPosture, event.KindSummary:
@@ -253,6 +255,11 @@ func (p *Pipeline) stateAdd(out, src *event.Event) {
 			d.DedupKey = "l" + hex.EncodeToString(m.Sum(nil)[:12])
 		}
 		c.Detection = &d
+	}
+	if out.Asset != nil && src.Asset != nil && src.Asset.ChangeDigest != "" {
+		a := *out.Asset
+		a.ChangeDigest = src.Asset.ChangeDigest
+		c.Asset = &a
 	}
 	p.stateQ = append(p.stateQ, &c)
 }

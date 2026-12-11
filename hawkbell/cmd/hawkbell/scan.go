@@ -152,6 +152,7 @@ func (a *app) scan(ctx context.Context, cfg *config.Config, o scanOptions) (*sca
 	}
 	var st *state.Store
 	var prev map[string]string
+	var changeKey []byte
 	if o.state {
 		st, err = state.Open(cfg.StateDB())
 		if err != nil {
@@ -161,6 +162,16 @@ func (a *app) scan(ctx context.Context, cfg *config.Config, o scanOptions) (*sca
 		prev, err = st.Snapshot()
 		if err != nil {
 			return nil, fmt.Errorf("state database: %w", err)
+		}
+		// The daemon's identity key keys the change digests the database
+		// keeps for user-authored assets, so a scan of another process
+		// (the daemon's or the next scheduled scan) can compare them.
+		// Without it this run keys them with its own random key: each
+		// such asset is reported changed in this run, and again in the
+		// first run that has the key back.
+		if changeKey, err = engine.LoadOrCreateIdentityKey(engine.IdentityKeyPath(cfg)); err != nil {
+			a.warn("scan", "identity key unavailable (%v): MCP servers, hooks, rules files and other user-written items read as changed this run, and once more on the first run after the key is usable again", err)
+			changeKey = nil
 		}
 	}
 	host := platform.HostInfo()
@@ -196,7 +207,7 @@ func (a *app) scan(ctx context.Context, cfg *config.Config, o scanOptions) (*sca
 	res := &scanResult{Started: started.UTC(), Disabled: disabled, Counts: map[string]int{}, Notes: notes}
 	dres, err := discovery.Scan(ctx, discovery.Options{
 		Catalog: cat, HostRoot: cfg.HostRoot, Projects: o.projects, Deadline: o.deadline,
-		Prev: prev, Full: o.full || prev == nil, Host: &host, Now: a.now, Container: o.container,
+		Prev: prev, ChangeKey: changeKey, Full: o.full || prev == nil, Reassess: true, Host: &host, Now: a.now, Container: o.container,
 	})
 	if err != nil {
 		return nil, err

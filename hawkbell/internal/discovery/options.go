@@ -43,14 +43,29 @@ type Options struct {
 	// Container is stamped on every record when scanning a container root.
 	Container *event.Container
 
-	// Prev maps asset id to the SHA256 last reported for it (state.Snapshot).
-	// With Prev set, assets carry Change new or changed, assets missing from
-	// a complete scan are returned with Change removed, and unchanged assets
-	// are returned only when Full is set.
+	// Prev maps asset id to the value last recorded for it
+	// (state.Snapshot): the asset's ChangeDigest for a user-authored kind,
+	// its SHA256 otherwise. With Prev set, assets carry Change new or
+	// changed, assets missing from a complete scan are returned with
+	// Change removed, and unchanged assets are returned only when Full is
+	// set.
 	Prev map[string]string
+	// ChangeKey keys Asset.ChangeDigest: the host's persistent identity
+	// key (engine.LoadOrCreateIdentityKey), so that a later process
+	// computes the same digest. Nil, or shorter than 16 bytes, means a
+	// random key drawn once per process: every user-authored asset then
+	// reads as changed once against what another process recorded, and
+	// so does the first scan of a process that has the key again.
+	ChangeKey []byte
 	// Full returns unchanged assets too (Change unchanged): the daily
 	// snapshot that lets downstream rebuild state from scratch.
 	Full bool
+	// Reassess, with Prev set and Full not, returns unchanged assets as
+	// well, marked Asset.PostureOnly: the pipeline runs their inventory
+	// rules again and writes the posture failures, not the records. The
+	// state database drops a failure no complete scan re-reports, so a
+	// caller that records scans there sets it.
+	Reassess bool
 
 	// Host is stamped on every record and its ID scopes AssetID. Nil means
 	// platform.HostInfo().

@@ -251,6 +251,10 @@
 // on it, which resolves no path again and propagates nothing to existing
 // children. Status reports insecure_permissions while any of these can be
 // changed by a non-admin, and a reinstall rewrites the file to repair it.
+// In managed-settings.d this check takes in more names than Claude Code
+// merges: a hidden .json file, or on macOS and Windows one ending in ".JSON",
+// that a non-admin can change makes the status insecure_permissions, while
+// discovery skips it as Claude Code does and still reports managed hooks.
 //
 // # Status
 //
@@ -260,8 +264,10 @@
 // profile or HKLM policy under the default managedSourcesBehavior
 // "first-wins"; allowManagedHooksOnly or allow_managed_hooks_only against
 // user hooks) or a switch turns every hook off (Claude Code disableAllHooks
-// in the managed settings, the only level that reaches managed hooks, or in
-// the user's own file for user hooks; Gemini CLI hooksConfig.enabled false,
+// in the managed settings, hawkbell's drop-in included, the only level that
+// reaches managed hooks, with the files that count and the winning one
+// decided by package hookswitch, which discovery applies too; or in the
+// user's own file for user hooks; Gemini CLI hooksConfig.enabled false,
 // the system settings outranking the user's) or hawkbell's hook by name
 // (Gemini CLI hooksConfig.disabled in the system or the user's settings:
 // the lists of all files merge, so an entry in either counts for both
@@ -275,11 +281,21 @@
 // Codex cloud
 // requirements, project settings, Gemini CLI folder trust: in a folder the
 // user marked untrusted Gemini CLI runs no settings hook, managed ones
-// included). For a Codex user-scope hooks.json, which Codex runs only once
-// the user trusted it, the config.toml beside it is read for Codex's trust
-// records (hooks.state): with none at all the status stays user and Detail
-// says that Codex runs none of the hooks yet; with some, whether they
-// still match the hooks is Codex's own hash and is listed as not checked.
+// included). A Claude Code managed settings file that is not read (a file
+// larger than 4 MiB or one that does not parse; the drop-ins after the
+// first hookswitch.MaxDropIns by name; when managed-settings.d holds
+// hookswitch.MaxEntries entries or more, those its listing did not reach)
+// is listed as not checked and the status stays managed, where discovery
+// reports such a tier as modified; a link, which Claude Code follows,
+// makes it insecure_permissions. Install keeps a disableAllHooks it finds
+// in hawkbell's drop-in and says that the hooks are then off; in the user
+// scope it says so as well when the user's settings.json or the managed
+// files turn them off. For a Codex user-scope hooks.json, which Codex runs
+// only once the user trusted it, the config.toml beside it is read for
+// Codex's trust records (hooks.state): with none at all the status stays
+// user and Detail says that Codex runs none of the hooks yet; with some,
+// whether they still match the hooks is Codex's own hash and is listed as
+// not checked.
 // On macOS the Codex MDM
 // profile (com.openai.codex under /Library/Managed Preferences) is looked
 // for and its presence reported; its content is not parsed.

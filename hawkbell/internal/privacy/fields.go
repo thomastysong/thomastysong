@@ -432,25 +432,24 @@ func (r *run) account() {
 	a.ID = "a_" + keyed(r.s.key, domAccount, []byte(a.ID))[:digestHex]
 }
 
-// userAuthoredAssets have definition hashes over text a user wrote (MCP
-// launch lines with inline env values, hook commands, rules files): those
-// hashes are content-derived and must be keyed. The other kinds keep the
+// asset redacts an inventory record. A user-authored kind
+// (event.AssetKind.UserAuthored: MCP launch lines with inline env values,
+// hook commands, rules files ...) has a definition hash over text a user
+// wrote: it is content-derived and must be keyed. The other kinds keep the
 // digest discovery computed (an observation digest for products, a workflow
 // file hash for CI agents, folder or file hashes for skills and plugins);
-// none of them is a hash of a binary.
-var userAuthoredAssets = map[event.AssetKind]bool{
-	event.AssetMCPServer: true, event.AssetHook: true, event.AssetRulesFile: true,
-	event.AssetSubagent: true, event.AssetCommand: true, event.AssetProjectConfig: true,
-}
-
+// none of them is a hash of a binary. ChangeDigest is the host's own
+// comparison value (keyed with its identity key) and never leaves this
+// stage; the pipeline hands it to the state database itself.
 func (r *run) asset() {
 	a := r.out.Asset
 	if a == nil {
 		return
 	}
+	a.ChangeDigest = ""
 	mf := r.s.maxField
 	a.Path = r.textStr(a.Path, "asset.path", mf, false)
-	if userAuthoredAssets[a.Kind] && a.SHA256 != "" {
+	if a.Kind.UserAuthored() && a.SHA256 != "" {
 		if r.s.key != nil && isSHA256Hex(a.SHA256) {
 			r.keyed = true
 			a.SHA256 = contentDigest(r.s.key, domAsset, a.SHA256)

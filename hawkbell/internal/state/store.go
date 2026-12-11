@@ -13,6 +13,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/thomastysong/thomastysong/hawkbell/internal/event"
+
 	_ "modernc.org/sqlite" // registers the pure-Go "sqlite" driver (no CGO)
 )
 
@@ -259,7 +261,8 @@ func (s *Store) initialize() error {
 	if version > SchemaVersion {
 		return fmt.Errorf("%w: file is version %d, this binary writes version %d", ErrSchemaTooNew, version, SchemaVersion)
 	}
-	return s.write(ctx, func(tx *sql.Tx) error {
+	scrubbed := 0
+	err := s.write(ctx, func(tx *sql.Tx) error {
 		for v := version; v < SchemaVersion; v++ {
 			if err := migrations[v](ctx, tx); err != nil {
 				return fmt.Errorf("state: migrate from version %d: %w", v, err)
@@ -268,13 +271,25 @@ func (s *Store) initialize() error {
 		if err := addMissingColumns(ctx, tx); err != nil {
 			return err
 		}
+		var err error
+		if scrubbed, err = scrubUserHashes(ctx, tx); err != nil {
+			return err
+		}
 		// PRAGMA values cannot be bound; both are compile-time integers.
 		if _, err := tx.ExecContext(ctx, fmt.Sprintf("PRAGMA application_id = %d", applicationID)); err != nil {
 			return err
 		}
-		_, err := tx.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version = %d", SchemaVersion))
+		_, err = tx.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version = %d", SchemaVersion))
 		return err
 	})
+	if err == nil && scrubbed > 0 {
+		// The updated pages are in the write-ahead log (secure_delete
+		// zeroes what the update freed); the checkpoint copies them over
+		// the old pages in the file and truncates the log. A reader holding
+		// a snapshot defers that to the next checkpoint (Prune, Close).
+		s.maintain()
+	}
+	return err
 }
 
 // migrations[v] upgrades a database at user_version v to v+1.
@@ -327,6 +342,88 @@ func addMissingColumns(ctx context.Context, tx *sql.Tx) error {
 		}
 	}
 	return nil
+}
+
+// hashEvidence starts the posture text segment in which the rule engine
+// rendered an asset's sha256 (rules evidenceValue).
+const hashEvidence = "asset.sha256="
+
+// scrubUserHashes removes the asset.sha256 segment from posture.actual
+// where the asset is of a user-authored kind (event.AssetKind.UserAuthored):
+// the kind its asset table records, or else the asset.kind the text names.
+// Builds before the change digest rendered that definition hash,
+// unkeyed, into HB-POST-020's text, where it is a lookup key for the text a
+// user wrote; it has been left out since. No other column of the database
+// held it: the asset tables keep what the privacy stage shipped (keyed or
+// empty) and detections keep no evidence. Rows already without it are not
+// written, so this runs on every writable open and does nothing after the
+// first. It returns how many rows changed.
+func scrubUserHashes(ctx context.Context, tx *sql.Tx) (int, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT p.rowid, p.actual, COALESCE(
+	  (SELECT 'mcp_server' FROM mcp_servers m WHERE m.asset_id = p.asset_id AND p.asset_id != ''),
+	  (SELECT x.kind FROM extensions x WHERE x.asset_id = p.asset_id AND p.asset_id != ''), '')
+	FROM posture p WHERE instr(p.actual, ?) > 0`, hashEvidence)
+	if err != nil {
+		return 0, fmt.Errorf("state: scrub posture: %w", err)
+	}
+	type fix struct {
+		id     int64
+		actual string
+	}
+	var fixes []fix
+	for rows.Next() {
+		var f fix
+		var kind string
+		if err := rows.Scan(&f.id, &f.actual, &kind); err != nil {
+			rows.Close()
+			return 0, fmt.Errorf("state: scrub posture: %w", err)
+		}
+		if out, ok := stripUserHash(f.actual, event.AssetKind(kind)); ok {
+			fixes = append(fixes, fix{f.id, out})
+		}
+	}
+	if err := rows.Close(); err != nil {
+		return 0, fmt.Errorf("state: scrub posture: %w", err)
+	}
+	if err := rows.Err(); err != nil {
+		return 0, fmt.Errorf("state: scrub posture: %w", err)
+	}
+	for _, f := range fixes {
+		if _, err := tx.ExecContext(ctx, `UPDATE posture SET actual = ? WHERE rowid = ?`, f.actual, f.id); err != nil {
+			return 0, fmt.Errorf("state: scrub posture: %w", err)
+		}
+	}
+	return len(fixes), nil
+}
+
+// stripUserHash returns actual without its asset.sha256 segments when kind,
+// or the first asset.kind segment of actual where kind is empty, is a
+// user-authored kind. Segments are joined with "; " and sorted by name
+// (rules posture), so asset.kind precedes asset.path and a path cannot
+// pose as the kind.
+func stripUserHash(actual string, kind event.AssetKind) (string, bool) {
+	parts := strings.Split(actual, "; ")
+	if kind == "" {
+		for _, p := range parts {
+			if v, ok := strings.CutPrefix(p, "asset.kind="); ok {
+				kind = event.AssetKind(v)
+				break
+			}
+		}
+	}
+	if !kind.UserAuthored() {
+		return actual, false
+	}
+	keep := parts[:0:0]
+	for _, p := range parts {
+		if !strings.HasPrefix(p, hashEvidence) {
+			keep = append(keep, p)
+		}
+	}
+	if len(keep) == len(parts) {
+		return actual, false
+	}
+	return strings.Join(keep, "; "), true
 }
 
 type queryer interface {

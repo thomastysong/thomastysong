@@ -335,6 +335,13 @@ const (
 func evidenceValue(field string, fields map[string]any) string {
 	v := fields[field]
 	switch field {
+	case "asset.sha256":
+		// The definition hash of a user-authored asset is a lookup key for
+		// the text behind it; the privacy stage keys or removes it in the
+		// asset's own field, and cannot find it in rendered text.
+		if k, _ := fields["asset.kind"].(string); event.AssetKind(k).UserAuthored() {
+			return ""
+		}
 	case "target.command":
 		s, _ := v.(string)
 		return redactCommand(s, fields)

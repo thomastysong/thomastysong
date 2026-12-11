@@ -187,9 +187,13 @@ func parseTime(s string) event.Time {
 	return event.At(t)
 }
 
-// Snapshot returns asset id to content hash for every asset that is present
-// (not removed), across agents, MCP servers and extensions. The scanner
-// compares it with what it finds to emit only what changed.
+// Snapshot returns, for every asset that is present (not removed) across
+// agents, MCP servers and extensions, asset id to the value the scanner
+// compares (discovery.Options.Prev): the stored change digest when the row
+// has one, else sha256. The scanner compares it with what it finds to emit
+// only what changed. A row written before the change digest existed has
+// none, so a user-authored asset (whose sha256 the privacy stage keyed or
+// removed) reads as changed once, and then has one.
 func (s *Store) Snapshot() (snap map[string]string, err error) {
 	defer guard(&err)
 	if s.closed.Load() {
@@ -200,7 +204,19 @@ func (s *Store) Snapshot() (snap map[string]string, err error) {
 	snap = map[string]string{}
 	parts := make([]string, len(assetTables))
 	for i, table := range assetTables {
-		parts[i] = "SELECT asset_id, sha256 FROM " + quoteIdent(table) + " WHERE removed_at = ''"
+		value := "CASE WHEN change_digest != '' THEN change_digest ELSE sha256 END"
+		if s.readOnly {
+			// Open adds the column to its own file; a file opened
+			// read-only may predate it.
+			have, err := tableColumns(ctx, s.db, table)
+			if err != nil {
+				return nil, err
+			}
+			if !have["change_digest"] {
+				value = "sha256"
+			}
+		}
+		parts[i] = "SELECT asset_id, " + value + " FROM " + quoteIdent(table) + " WHERE removed_at = ''"
 	}
 	rows, err := s.db.QueryContext(ctx, strings.Join(parts, " UNION ALL "))
 	if err != nil {

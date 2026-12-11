@@ -1174,6 +1174,21 @@ func (s *scanner) addProduct(i int, e *evidence, uc *userCtx) {
 			}
 			a.Detail["hooks_shadowed_by"] = "mdm_policy"
 		}
+	} else if p.Hooks != nil && p.Hooks.Dialect != "" {
+		// A system-scope row (a machine-wide install that no account has a
+		// state directory for, or agent processes of an account whose home
+		// was not scanned): there is no user's settings to read, so the
+		// hooks status is the managed tier's alone (managed, modified,
+		// disabled by a system file, or missing). Without it the row would
+		// read as having no hooks status, and Fleet's managed-hooks policy
+		// fails on a host whose managed hooks are in place.
+		a.Telemetry = &event.Telemetry{Hooks: s.hookStatus(p, nil, false)}
+		if a.Telemetry.Hooks == hooksModified && s.managedHooksShadowed(p) {
+			if a.Detail == nil {
+				a.Detail = map[string]string{}
+			}
+			a.Detail["hooks_shadowed_by"] = "mdm_policy"
+		}
 	}
 	a.RiskFlags = flags.list()
 	s.recs = append(s.recs, &record{a: a, uc: uc})

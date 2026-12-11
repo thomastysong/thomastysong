@@ -61,7 +61,9 @@
 //     change what its path names (platform.TrustedPath), and not reported.
 //     The daemon's identity key (engine.IdentityKeyPath) also keys the
 //     monitor's process.exec ids, so a restarted sensor gives the live
-//     processes it reports again the ids they had (procmon.stable_ids).
+//     processes it reports again the ids they had (procmon.stable_ids),
+//     and the scanner's change digests, so a restart does not report
+//     unchanged MCP servers, hooks and rules files as changed.
 //     The heartbeat counts procs_total and procs_unreadable (live
 //     user-space processes, and those that refused the monitor with EACCES
 //     or EPERM), procs_hidden (of those, pids /proc mounted hidepid=1 lets

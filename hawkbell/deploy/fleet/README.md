@@ -6,9 +6,11 @@ package examples. Written for Fleet 4.94 (its vocabulary: *fleets*, not
 teams; *reports*, not queries) and osquery 5. What was checked against a
 live Fleet 4.94.1 (Free) server and one plain osquery 5.19.0 host on Ubuntu,
 and what was not, is in [VERIFIED.md](VERIFIED.md) (in the source tree;
-`hawkbell export fleet` does not write it). The last run there, after the
-rename: 240 checks, 0 failed, ATC and extension tiers. Only Linux was run:
-the macOS and Windows parts are untested.
+`hawkbell export fleet` does not write it). The last full run there (run
+D2, 2026-12-11, on the tree after the second red team's repairs, with
+package manifests of Codex CLI and Gemini CLI next to Claude Code): 336
+checks, 0 failed, ATC and extension tiers. Only Linux was run: the
+macOS and Windows parts are untested.
 
 ```
 deploy/fleet/
@@ -484,11 +486,13 @@ options restored), every `hawkbell_*` table queried live, every policy shown to
 pass on a healthy database and to fail with the database removed; every
 policy except the sensor policy shown to fail with planted findings; in the
 ATC tier only, the sensor policy alone shown to fail with a 2-hour-old
-heartbeat and every policy with a 25-hour-old one; Fleet's own policy
-results and label membership after a refetch; and the healthy, planted and
-removed scenarios (plus "hook" with `HAWKBELL_BIN`) with the hawkbell
-extension instead of ATC (`expectations` in test/e2e/fleet_test.go, the
-scenario lists in verify.sh). Objects are applied one by one under a unique prefix and deleted
+heartbeat and every policy with a 25-hour-old one; every policy shown to
+fail with a heartbeat 6 hours ahead (`future`) and with the state database
+replaced by a file that is not a database (`notdb`); Fleet's own policy
+results and label membership after a refetch; and the healthy, planted,
+future, notdb and removed scenarios (plus "hook" with `HAWKBELL_BIN`) with
+the hawkbell extension instead of ATC (`expectations` in
+test/e2e/fleet_test.go, the scenario lists in verify.sh). Objects are applied one by one under a unique prefix and deleted
 afterwards; it never runs `fleetctl gitops` without `--dry-run`. The state
 database comes from the harness in `test/e2e/fleet_test.go` unless
 `HAWKBELL_BIN` points at a hawkbell binary; then the "healthy" and "hook"
@@ -500,14 +504,19 @@ treat an unanswered or failed poll as "not ready yet" and poll again (up
 to 40 and 60 polls, 3 seconds apart by default) before they stop the run.
 The last line is `done: N failed checks`; N also counts agent options
 that differ from the saved copy after the restore. The exit status is
-nonzero when N is not 0 or the run stopped early (`TestVerifyShExitStatus`; the exit
-status of the runs recorded in VERIFIED.md, made before this change,
-reflected only early stops). See [VERIFIED.md](VERIFIED.md): the run after the rename, with
-`HAWKBELL_BIN` set, ended with 240 checks and 0 failed (10 scenarios of 24
-checks: 10 policies as live queries, 10 Fleet policy results, 4 labels).
-That run was on 2026-11-12. The upper bound on the heartbeat that every
-hawkbell policy and the "hawkbell sensor unhealthy" label gained on
-2026-12-10 has not run against Fleet; only the unit tests check it.
+nonzero when N is not 0 or the run stopped early (`TestVerifyShExitStatus`).
+See [VERIFIED.md](VERIFIED.md), "Final runs on the repaired tree": the
+last full run (run D2, 2026-12-11), with `HAWKBELL_BIN` set, ended with
+336 checks, 0 failed and exit status 0 (14 scenarios of 24 checks: 10
+policies as live queries, 10 Fleet policy results, 4 labels; 8 scenarios
+through ATC, 6 through the extension). A later ATC-only run with Claude
+Code's hooks turned off by a managed `disableAllHooks` failed exactly the
+8 checks it should and exited 1. The `future` scenario ran the upper
+bound on the heartbeat that every hawkbell policy and the "hawkbell
+sensor unhealthy" label of the stock profile gained on 2026-12-10, with a
+heartbeat 6 hours ahead; a heartbeat less than 5 minutes ahead, which
+still counts, was not run live, and the fleetd profile's bounded queries
+only in unit tests.
 Not covered there: the fleetd and builtin profiles (dry run and unit tests
 only; the host runs plain osquery), macOS and Windows hosts, Fleet
 Premium, orbit, and a running systemd.

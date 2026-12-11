@@ -4,7 +4,7 @@ In November 2026 the built release (commit 1e07b36) was attacked from 14 angles.
 
 The record also covers two passes over the repairs. An independent review read the repaired tree from 13 angles; its findings have ids that start with `review-` ([review.md](review.md)), and a verifier re-ran each one against the tree under review and against the repaired tree of that day. An audit checked every request one fixer had left for another against the settled tree; the requests the lead turned into repair items are the `audit-` findings ([audit.md](audit.md)). Defects the fixers met while repairing, and the decisions the lead took on their questions, are in [lead.md](lead.md).
 
-Fix statuses are final as of commit 8c335fe, the last code commit of the repairs. A status is taken from the fixers' reports: a finding is "partly fixed" when any repair of it left part open, and "open" when no repair addressed it. Where a repair filed under another id closed what an earlier one left open, or the final documentation pass documented a disclosed finding, the finding's page says so under "Final status at 8c335fe".
+Fix statuses are final as of commit 8c335fe, the last code commit of the repairs, except for four defects found after the repairs and fixed afterwards: lead-systemhooks, found by a dry scan while preparing the final live Fleet run, and lead-changereemit, lead-disableallhooks and lead-post020evidence, found by a review of that fix. A status is taken from the fixers' reports: a finding is "partly fixed" when any repair of it left part open, and "open" when no repair addressed it. Where a repair filed under another id closed what an earlier one left open, or the final documentation pass documented a disclosed finding, the finding's page says so under "Final status at 8c335fe".
 
 Counts per group. Verdicts: "disclosed" means the documentation already stated the defect; "lead decision" marks a defect found during repair that the lead decided to treat as a finding.
 
@@ -13,7 +13,7 @@ Counts per group. Verdicts: "disclosed" means the documentation already stated t
 | Red-team lenses | 103 | 93 | 9 | 1 | 0 | 0 | 0 | 80 | 13 | 10 | 0 | 0 | 0 |
 | Review of the repairs | 77 | 68 | 1 | 4 | 4 | 0 | 0 | 68 | 0 | 2 | 1 | 4 | 2 |
 | Cross-owner audit | 15 | 15 | 0 | 0 | 0 | 0 | 0 | 15 | 0 | 0 | 0 | 0 | 0 |
-| Found during repair | 49 | 3 | 0 | 0 | 0 | 45 | 1 | 44 | 5 | 0 | 0 | 0 | 0 |
+| Found during repair | 53 | 7 | 0 | 0 | 0 | 45 | 1 | 48 | 5 | 0 | 0 | 0 | 0 |
 
 Not run: a lens comparing PowerShell attack spellings with the analyser was started and stopped before it reported, and was not run again; how well the analyser follows PowerShell attack spellings is therefore unmeasured. The blind lens wrote 40 benign scenarios; the generation of its attack scenarios was stopped by a safety classifier, so no blind attack recall was measured.
 
@@ -37,7 +37,7 @@ Not run: a lens comparing PowerShell attack spellings with the analyser was star
 | PowerShell and cmd.exe parsing | 13 | [psparse.md](psparse.md) |
 | Review of the repairs | 77 | [review.md](review.md) |
 | Cross-owner audit | 15 | [audit.md](audit.md) |
-| Found during repair | 49 | [lead.md](lead.md) |
+| Found during repair | 53 | [lead.md](lead.md) |
 
 ## All findings
 
@@ -239,12 +239,14 @@ Not run: a lens comparing PowerShell attack spellings with the analyser was star
 | [audit-Z4-x3](audit.md#audit-z4-x3-show-hook_started_without_arguments-among-the-hook-errors-doctor-reports-with-the-hint-a-hook-command-runs-hawkbell-without-arguments-re-) | Show hook_started_without_arguments among the hook errors doctor reports, with the hint 'a hook command runs hawkbell without arguments: re- | low | confirmed | fixed |
 | [audit-Z6-x1](audit.md#audit-z6-x1-on-windows-have-hawkbell-doctor-and-the-daemons-health-report-flag-an-insecure_permissions-finding-when-the-owner-of-programdatahaw) | On Windows, have `hawkbell doctor` (and the daemon's health report) flag an insecure_permissions finding when the owner of %ProgramData%\haw | low | confirmed | fixed |
 | [evasion-notes](lead.md#evasion-notes-smaller-defects-the-evasion-verifier-met-while-checking-two-false-positives-one-doc-claim) | Smaller defects the evasion verifier met while checking (two false positives, one doc claim) | low | confirmed | fixed |
+| [lead-changereemit](lead.md#lead-changereemit-every-scan-re-reports-unchanged-hooks-mcp-servers-and-rules-files-as-changed-and-raises-hb-post-020) | Every scan re-reports unchanged hooks, MCP servers and rules files as changed and raises HB-POST-020 | medium | confirmed | fixed |
 | [lead-cmdmisc](lead.md#lead-cmdmisc-small-requests-to-the-owner-of-cmdhawkbell-and-internalevent-from-the-first-two-waves) | Small requests to the owner of cmd/hawkbell and internal/event from the first two waves | low | lead decision | fixed |
 | [lead-concurrenthooks](lead.md#lead-concurrenthooks-hook-records-missing-without-a-health-record-under-contention-testconcurrenthooks) | Hook records missing without a health record under contention (TestConcurrentHooks) | medium | lead decision | fixed |
 | [lead-crashwindow](lead.md#lead-crashwindow-a-record-read-just-before-a-kill-is-lost-from-both-the-outbox-and-the-state-database) | A record read just before a kill is lost from both the outbox and the state database | medium | lead decision | fixed |
 | [lead-daemoninstalled](lead.md#lead-daemoninstalled-the-daemon-and-doctor-build-a-different-view-of-installed-agent-releases-than-hooks-install-and-status) | The daemon and doctor build a different view of installed agent releases than hooks install and status | low | lead decision | fixed |
 | [lead-daemonlaunched](lead.md#lead-daemonlaunched-the-daemons-installed-release-view-lacks-launched-and-elsewhere) | The daemon's installed-release view lacks Launched and Elsewhere | low | lead decision | fixed |
 | [lead-describe](lead.md#lead-describe-privacy-show-must-state-what-repository-exclusion-no-longer-recognises-and-what-withdrawing-an-exclusion-does) | privacy show must state what repository exclusion no longer recognises and what withdrawing an exclusion does | low | lead decision | fixed |
+| [lead-disableallhooks](lead.md#lead-disableallhooks-claude-codes-managed-disableallhooks-is-not-read-so-the-managed-hooks-policy-passes-with-every-hook-off) | Claude Code's managed disableAllHooks is not read, so the managed-hooks policy passes with every hook off | medium | confirmed | fixed |
 | [lead-discoverygitkeys](lead.md#lead-discoverygitkeys-the-posture-scan-of-a-repository-gitconfig-keeps-an-older-list-of-keys-that-run-programs) | The posture scan of a repository .git/config keeps an older list of keys that run programs | low | lead decision | fixed |
 | [lead-doctor](lead.md#lead-doctor-hawkbell-doctor-does-not-show-the-transcript-reader-counters) | hawkbell doctor does not show the transcript reader counters | low | lead decision | fixed |
 | [lead-e2e](lead.md#lead-e2e-end-to-end-tests-the-fixers-asked-for) | End-to-end tests the fixers asked for | low | lead decision | partly fixed |
@@ -276,6 +278,7 @@ Not run: a lens comparing PowerShell attack spellings with the analyser was star
 | [lead-parsecycle](lead.md#lead-parsecycle-fluent-bit-logs-an-emitter-cycle-detected-error-at-every-start-of-the-shipped-inputs-fragment) | Fluent Bit logs an 'emitter cycle detected' error at every start of the shipped inputs fragment | low | lead decision | fixed |
 | [lead-pathnorm](lead.md#lead-pathnorm-classifypathnormgo-splits-a-windows-path-with-an-offset-taken-from-its-lower-cased-copy) | classify/pathnorm.go splits a Windows path with an offset taken from its lower-cased copy | low | lead decision | fixed |
 | [lead-post007text](lead.md#lead-post007text-hb-post-007-rule-text-lists-only-the-git-keys-the-release-judged) | HB-POST-007 rule text lists only the git keys the release judged | low | lead decision | fixed |
+| [lead-post020evidence](lead.md#lead-post020evidence-hb-post-020-puts-the-unkeyed-hash-of-an-mcp-servers-definition-into-its-posture-evidence) | HB-POST-020 puts the unkeyed hash of an MCP server's definition into its posture evidence | low | confirmed | fixed |
 | [lead-quickchecksentinel](lead.md#lead-quickchecksentinel-the-daemon-tells-a-damaged-state-database-from-a-failed-check-partly-by-error-text) | The daemon tells a damaged state database from a failed check partly by error text | low | lead decision | fixed |
 | [lead-sessioncap](lead.md#lead-sessioncap-one-account-can-push-other-accounts-live-sessions-out-of-engine-memory) | One account can push other accounts' live sessions out of engine memory | medium | lead decision | fixed |
 | [lead-sigtermhb](lead.md#lead-sigtermhb-the-heartbeat-written-at-stop-may-miss-hook-errors-recorded-just-before-the-stop) | The heartbeat written at stop may miss hook errors recorded just before the stop | low | lead decision | fixed |
@@ -283,6 +286,7 @@ Not run: a lens comparing PowerShell attack spellings with the analyser was star
 | [lead-spoolsource](lead.md#lead-spoolsource-a-user-spool-line-can-claim-a-non-hook-source-and-pass-for-a-session-log-or-otel-record) | A user spool line can claim a non-hook source and pass for a session-log or OTel record | medium | lead decision | fixed |
 | [lead-statedamage](lead.md#lead-statedamage-the-daemon-does-not-notice-a-damaged-state-database-so-the-atc-tier-can-still-pass-the-detections-policy) | The daemon does not notice a damaged state database, so the ATC tier can still pass the detections policy | medium | lead decision | fixed |
 | [lead-statusscope](lead.md#lead-statusscope-hooks-status---scope-managed-and---all-users-pass-no-home-so-a-user-level-setting-that-silences-a-managed-gemini-hook-shows-only-as-not-checked) | hooks status --scope managed and --all-users pass no home, so a user-level setting that silences a managed Gemini hook shows only as "not checked" | low | confirmed | fixed |
+| [lead-systemhooks](lead.md#lead-systemhooks-an-agent-installed-machine-wide-that-no-account-has-run-has-no-hooks-status-so-fleets-managed-hooks-policy-fails-with-the-hooks-in-place) | An agent installed machine-wide that no account has run has no hooks status, so Fleet's managed-hooks policy fails with the hooks in place | medium | confirmed | fixed |
 | [lead-toolmapargv](lead.md#lead-toolmapargv-codex-tool-calls-that-arrive-as-an-argv-lose-their-powershellcmd-wrapper-in-toolmap) | Codex tool calls that arrive as an argv lose their powershell/cmd wrapper in toolmap | medium | lead decision | fixed |
 | [lead-winaclhealth](lead.md#lead-winaclhealth-the-running-daemon-does-not-report-the-windows-permission-judgement) | The running daemon does not report the Windows permission judgement | low | lead decision | fixed |
 | [lead-workerappendby](lead.md#lead-workerappendby-records-of-a-hook-worker-killed-after-its-answer-are-lost-when-the-spool-lock-is-held) | Records of a hook worker killed after its answer are lost when the spool lock is held | medium | lead decision | fixed |

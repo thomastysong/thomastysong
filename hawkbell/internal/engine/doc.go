@@ -176,7 +176,9 @@
 // directory, created on first start by LoadOrCreateIdentityKey and read
 // back on every later one, so identities, the Dedupe values downstream
 // deduplicates on, and the baseline hold across restarts (heartbeat
-// identity.key_stored = 1). A key file that cannot be trusted (a symlink,
+// identity.key_stored = 1). The daemon and scan --state also pass it to
+// discovery (Options.ChangeKey) to key the change digests of user-written
+// assets. A key file that cannot be trusted (a symlink,
 // not a regular file, readable by group or others, not hex) is never
 // replaced: the pipeline runs with the per-process key and counts it
 // (identity.key_errors), and identities then hold for this run only. In

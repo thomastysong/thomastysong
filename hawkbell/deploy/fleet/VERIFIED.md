@@ -1,6 +1,6 @@
 # deploy/fleet: verification record
 
-Recorded before the rename from the working name spoor to hawkbell: commands, paths and names below use the old name.
+Recorded before the rename from the working name spoor to hawkbell: commands, paths and names below use the old name, except in the sections from "Rerun after the rename" on and in the first bullet under "Not verified here". The last runs are in "Final runs on the repaired tree (2026-12-11)" at the end.
 
 Captured 2026-11-12, and re-run after the adversarial review's fixes (tier-3
 examples, binary-only install policies, path and opt-in report changes,
@@ -540,17 +540,17 @@ $ osqueryd -S "<the generated Linux opt-in query, with spoor_agent_processes rep
 
 ## Not verified here
 
-- **The queries as they are now**: on 2026-12-10 (commit d424b3d), after
-  every live run recorded in this file, each hawkbell policy and the
-  "hawkbell sensor unhealthy" label of the stock and fleetd profiles
-  gained an upper bound on the heartbeat (`heartbeat <=` now plus 300
-  seconds, so a heartbeat dated more than 5 minutes ahead does not count),
-  and their descriptions changed to say so. verify.sh was not run against
-  Fleet again. The changed queries are checked only by the unit tests of
-  `internal/fleetgen`: the text of the bound in every stock policy
-  (`TestDefaultsAreTheSpecWindows`) and the generated SQL run in SQLite
-  against harness databases (`emu_test.go`, `semantics_test.go`), none of
-  which holds a heartbeat dated in the future.
+- **The heartbeat bound between 0 and 5 minutes ahead**: on 2026-12-10
+  (commit d424b3d) each hawkbell policy and the "hawkbell sensor
+  unhealthy" label of the stock and fleetd profiles gained an upper bound
+  on the heartbeat (`heartbeat <=` now plus 300 seconds, so a heartbeat
+  dated more than 5 minutes ahead does not count). The stock profile's
+  queries ran against Fleet in "Final runs on the repaired tree" below,
+  with a heartbeat 6 hours ahead; a heartbeat less than 5 minutes ahead,
+  which still counts, was not run live. The fleetd profile's bounded
+  queries were not run against Fleet, not even in a dry run (the fleetd
+  dry runs above date from 2026-11-12, before the bound); only the
+  unit-test emulator runs them, and never with a heartbeat dated ahead.
 - **fleetd profile and builtin profile**: the enrolled host runs plain
   osquery 5.19, which has no `ai_tools` table, so these were validated only
   by `fleetctl gitops --dry-run` (above) and the unit-test emulator with an
@@ -1655,3 +1655,354 @@ deploy_test.go:86: install-hawkbell.ps1: 8897 characters as shipped, 8987 with r
 `HAWKBELL_E2E_FLEET=1 go test -tags e2e ./test/e2e -run
 '^TestFleetInstallScripts$' -v -count=1` (shell scripts, unchanged since
 the section above): `--- PASS: TestFleetInstallScripts (1.43s)`.
+
+## Final runs on the repaired tree (2026-12-11)
+
+Run after the second red team (redteam/release-1e07b36/), on the same
+shared stack: Fleet 4.94.1 (Free), fleetctl 4.94.1, host `vm` with plain
+osquery 5.19.0. Paths under the build scratchpad are shortened to `$S`;
+`$V` is `$S/rt2/verify`.
+
+There were two binaries. Runs A to C used commit 182f204 plus the fix for
+a defect a dry scan found while preparing them (lead-systemhooks, below).
+A review of that fix found three more defects (lead-changereemit,
+lead-disableallhooks, lead-post020evidence), fixed in the same change.
+Runs D, D2 and E repeat the check with the final tree, the one committed
+with this section (its binary differs from a build of the committed tree
+only in one embedded README; see Setup).
+
+What it adds to the runs above:
+
+- **Regenerated content.** Every policy query and the "sensor unhealthy"
+  label now bound the heartbeat on both sides (at most 5 minutes ahead of
+  the host's clock). This is the first time Fleet rendered and ran the
+  changed SQL, which the cross-owner audit of the repairs had left to the
+  lead (item F7-x3, a lead-only item that audit.md does not list).
+- **Two new scenarios on both tiers**, which the Fleet lens asked for as
+  hand checks (fleet.md: fleet-2 and fleet-4) and verify.sh now runs: `future` (the harness database with its
+  heartbeat moved 6 hours ahead) and `notdb` (the state database replaced
+  by a file that is not SQLite). Expected and checked: every policy fails
+  in both; "sensor unhealthy" is a member in both; "AI agents present" is
+  a member with `future` and not with `notdb` (as with `removed`).
+- **Codex CLI and Gemini CLI next to Claude Code**, all three with
+  hawkbell's managed hooks (the lead's item at the end of audit-F8-x6 in
+  redteam/release-1e07b36/audit.md).
+
+### Setup
+
+```
+$ cd hawkbell && CGO_ENABLED=0 go build -trimpath -o $V/bin/hawkbell ./cmd/hawkbell
+$ $V/bin/hawkbell version
+hawkbell dev go1.26.0 linux/amd64
+```
+
+The binary of runs A to C had sha256 `095d6275…`, the final one (runs D,
+D2 and E) `80d68bde…`. The final binary was built from this tree before
+two edits that change no code: `deploy/fleet/README.md`, which the binary
+embeds, was edited to cite these runs, and the doc comment at the top of
+`internal/hookinstall/hookswitch/hookswitch.go` grew by three lines, which
+moves the line numbers the binary records for the code below it. A
+`-trimpath` build of the committed tree therefore gives different bytes
+(`59255f21…`). With those two files as they were (the README as the
+binary holds it, from `hawkbell export fleet`, and the one-line comment)
+the same build gives `80d68bde…` again.
+
+`HAWKBELL_BIN` was `$V/fleet/bin/hawkbell-ctr`, the container wrapper
+described under "Rerun after the rename" (`mirror.gcr.io/library/redis:7`,
+Debian 12, `--network none`, this host's `/etc/machine-id` and hostname,
+the binary mounted read-only at `/usr/bin/hawkbell`), with more in its
+root:
+
+- root's `~/.claude/` and `~/.claude.json` as before (one stdio MCP server
+  pinned to a version);
+- Codex CLI 0.63.0 and Gemini CLI as npm global layouts under
+  `/usr/local/lib/node_modules` (`@openai/codex`, `@google/gemini-cli`).
+  These are the packages' `package.json` (name, version, bin) only, not
+  their code: discovery reads the manifest and runs nothing it finds.
+  Gemini CLI was 0.18.0 in run A and 0.71.1 from run B on. Except in run
+  C there is no `~/.codex` or `~/.gemini`: no account has run either;
+- the managed hooks for the three agents, written by the binary in that
+  container:
+  `HAWKBELL_CTR_ETC_MODE=rw hawkbell-ctr hooks install --scope managed --agents claude-code,codex,gemini-cli`
+  wrote `/etc/claude-code/managed-settings.d/50-hawkbell.json`,
+  `/etc/codex/requirements.toml` and `/etc/gemini-cli/settings.json`.
+
+For runs D, D2 and E, the extension `$V/fleet/hawkbell.ext` and
+`$WORK/bin/hawkbell` are copies of the final binary. For runs A to C
+only the `$WORK/bin/hawkbell` copies (`095d6275…`) survive:
+`hawkbell.ext` and `$V/bin/hawkbell` were replaced before run D. For the
+extension tier,
+`OSQUERY_RESTART` restarted the enrolled osqueryd (its own flagfile only,
+as ENV.md describes) in a private mount namespace. In that namespace
+`/etc` is an overlay with a fresh upper directory, and
+`$V/fleet/etc-hawkbell` is bind-mounted on `/etc/hawkbell`, so the
+extension finds `/etc/hawkbell/hawkbell.yaml` as shipped while the host's
+`/etc` is untouched. After the last run osqueryd was restarted in the
+host's namespace (below).
+
+Command (run D2; runs A and B were the same with `WORK=$V/fleet/run` and
+`$V/fleet/runB`; runs C and E had no `EXT_*` or `OSQUERY_RESTART`, so ATC
+only). Before runs A, B and D2, `$V/fleet/etc-hawkbell/hawkbell.yaml`
+was set to `data_dir: $WORK/data` (by hand before A and B, by
+`runD2.sh` for D2); before the discarded first attempt of run D it was
+not (below):
+
+```
+FLEETCTL=$V/fleet/bin/fleetctl FLEET_HOST=vm WORK=$V/fleet/runD2 PREFIX=hawkbell-c5- \
+HAWKBELL_BIN=$V/fleet/bin/hawkbell-ctr \
+EXT_LOAD=$S/fleetstack/osq/extensions.load EXT_BIN=$V/fleet/hawkbell.ext \
+OSQUERY_RESTART=$V/fleet/bin/restart-osqueryd-ns ./deploy/fleet/verify.sh
+```
+
+Each scenario has 24 checks: 10 policies as live queries, 10 Fleet
+policy results after a refetch and 4 labels. With the binary, the ATC
+tier runs 8 scenarios (`healthy hook planted stale stale25h future notdb
+removed`) and the extension tier 6 (`healthy hook planted future notdb
+removed`): 336 checks.
+
+Runs A to C used verify.sh as it was before it logged the `notdb` file,
+so their `notdb` results alone do not tell that file from a missing one.
+From run D on it logs it, and osquery saw it too:
+
+```
+  not a database: 3776 bytes, starts "hawkbell fleet harness: this file is not"
+  osquery file table: [{"host_display_name":"vm","host_hostname":"vm","size":"3776"}]
+```
+
+### Defect found while preparing: machine-wide installs had no hooks status (lead-systemhooks)
+
+Before the first run, a dry scan in the container gave Codex CLI and
+Gemini CLI system-scope rows (no owner) with no hooks status. The
+"managed hooks effective for every AI agent" policy (`hooks !=
+'managed'`) therefore fails on a host whose managed hooks are in place.
+Discovery set the hooks status only on rows of a user. Earlier live runs
+had Claude Code alone, which is found through root's `~/.claude`, so they
+never showed this. No live run used the unfixed binary.
+
+Reproduced with the committed binary (182f204) and with the fix, using the
+same container and the same files (`hawkbell scan --state --json`, agent
+records):
+
+```
+182f204:  Gemini CLI 0.71.1  scope system  owner ''    hooks (none)
+          Codex CLI  0.63.0  scope system  owner ''    hooks (none)
+          Claude Code        scope user    owner root  hooks managed
+fixed:    Gemini CLI 0.71.1  scope system  owner ''    hooks managed
+          Codex CLI  0.63.0  scope system  owner ''    hooks managed
+          Claude Code        scope user    owner root  hooks managed
+```
+
+The policy's own SQL, run against copies of the two state databases
+(with `hawkbell_health` and `hawkbell_agents` as views on the `health`
+and `agents` tables): with 182f204 it fails, because `gemini-cli` and
+`codex` read `hooks = ''`; with the fix it passes. The fixed scan is
+complete and has three posture records: HB-COV-007 (info) twice and
+HB-COV-003 (low) once, none of high or critical severity. The final
+binary gives the same rows and the same three posture records.
+
+The fix is in internal/discovery/products.go. A system-scope row of an
+agent that has a hook dialect gets the hooks status of the managed tier
+alone: managed, modified, disabled by a system file, or missing.
+TestSystemInstallHasManagedHookStatus holds it, and fails on 182f204.
+
+### Defects found by the review of that fix
+
+- **lead-changereemit.** Every scan re-reported unchanged hooks, MCP
+  servers and rules files as changed, and every MCP server raised
+  HB-POST-020 ("MCP server or skill definition changed"). Run B's outbox,
+  over its five daemon starts with no file changed, has 160 hook and 5 MCP
+  server records with `change: changed` and 5 HB-POST-020, one set per
+  start.
+- **lead-post020evidence.** Those HB-POST-020 records carried the
+  unkeyed SHA-256 of the MCP server's definition in `check.actual`
+  (`asset.sha256=<64 hex>`, privacy profile `minimal`).
+- **lead-disableallhooks.** Discovery did not read Claude Code's managed
+  `disableAllHooks`. With `{"disableAllHooks": true}` in
+  `/etc/claude-code/managed-settings.json` in the container, 182f204
+  reports Claude Code's row `hooks: managed` and no high posture record,
+  although no hook runs; the final binary reports `hooks: disabled` and
+  HB-COV-002 ("Agent hooks disabled or hawkbell's hook entry modified",
+  high), and `hawkbell hooks status --scope managed` says `shadowed`
+  ("disableAllHooks in /etc/claude-code/managed-settings.json turns off
+  every hook, managed ones included").
+
+Upgrade, checked by running the final binary three times (`scan --state
+--json`) over a copy of the state directory 182f204 wrote in this
+container. The first run reports Codex CLI and Gemini CLI as changed
+(`hooks: managed`, the observation digest includes the hooks status), and
+the 32 hook records and the MCP server once as changed too, because the
+old rows have no change digest; its HB-POST-020 reads `asset.kind=mcp_server;
+asset.path=~/.claude.json`, with no hash. The second and third runs report
+no inventory change and re-report the three posture records. The only
+64-hex values in the output are the agents' observation digests.
+
+### Run A: Gemini CLI 0.18.0, both tiers (first fix)
+
+**336 checks, 328 passed, 8 failed** (02:11:38 to 02:31:27). All 8 failures were the same check
+in the two scenarios whose database the binary writes (`healthy`, `hook`),
+both as a live query and as Fleet's result, on both tiers:
+
+```
+  FAIL  hawkbell-c5-hawkbell - no high or critical agent configuration failure got fail, want pass
+```
+
+That policy did its job. Gemini CLI 0.18.0 is older than 0.39.1, so
+HB-POST-019 ("Agent version with a known execution or exfiltration fix
+missing", high) reports it. Every other check passed, including "managed
+hooks effective for every AI agent" with the Codex and Gemini system rows,
+and every check of `future` and `notdb` on both tiers:
+
+```
+[02:19:01] == scenario future (ATC), state database from the harness
+  ok    hawkbell-c5-hawkbell - sensor is reporting                             fail
+  ...   (all 10 policies fail, as live queries and as Fleet results)
+  ok    hawkbell-c5-AI agents present                                          member
+  ok    hawkbell-c5-hawkbell installed                                         member
+  ok    hawkbell-c5-hawkbell sensor unhealthy                                  member
+  ok    hawkbell-c5-hawkbell tables unavailable                                not member
+[02:19:57] == scenario notdb (ATC), state database from the harness, a file that is not a database
+  ...   (all 10 policies fail, as live queries and as Fleet results)
+  ok    hawkbell-c5-AI agents present                                          not member
+  ok    hawkbell-c5-hawkbell installed                                         member
+  ok    hawkbell-c5-hawkbell sensor unhealthy                                  member
+  ok    hawkbell-c5-hawkbell tables unavailable                                not member
+```
+
+The extension tier gave the same results for both scenarios (02:28:23
+and 02:29:19). verify.sh exited 1 because of the 8 failed checks.
+
+### Run B: Gemini CLI 0.71.1, both tiers (first fix)
+
+**Result: 336 checks, 336 passed, 0 failed, both tiers; verify.sh
+exited 0** (02:31:48 to 02:51:08). Same command as run A, with Gemini
+CLI 0.71.1 in the container. In `healthy` and `hook` the binary's
+database had four `hawkbell_agents` rows: Codex CLI and Gemini CLI
+(system scope, `hooks managed`) and Claude Code twice. Claude Code's
+first row (`~/.claude`) is marked removed once the running
+`/usr/local/bin/claude` joins it in a new row (the earlier runs, with
+Claude Code alone, also had two agent rows), and the policies skip
+removed rows. `future` and `notdb` gave the same results as in run A.
+
+### Run C: managed hooks turned off for one agent (ATC, first fix)
+
+A check that the policy fails when it should. Before the run, root's
+`~/.gemini/settings.json` was planted in the container with
+`{"hooksConfig":{"disabled":["hawkbell"]}}`. Gemini CLI merges that list
+across every settings file, so this one line turns hawkbell's managed
+Gemini hook off for that user. A dry scan in the container then gave
+Gemini CLI a row of root's (the state directory now exists) with
+`hooks: disabled` and the flag `hooks_disabled`, and HB-COV-002 fired.
+Codex CLI stayed a system row with `hooks: managed`.
+
+Expected: in `healthy` and `hook`, "managed hooks effective for every AI
+agent" and "no high or critical agent configuration failure" fail, both
+as live queries and as Fleet's results: 8 failed checks of 192 (8
+scenarios × 24), everything else unchanged. **Result: 192 checks, 184
+passed, 8 failed, exactly those** (02:51:28 to 03:02:43; verify.sh exited
+1 as it should). The planted file and its directory were then removed.
+
+### Run D: the final tree, both tiers
+
+**Result: 336 checks, 336 passed, 0 failed, both tiers; verify.sh
+exited 0** (run D2, `WORK=$V/fleet/runD2`, 06:25:19 to 06:44:52). In
+`healthy` and `hook` the binary's database had the same four
+`hawkbell_agents` rows as in run B, read through ATC and through the
+extension, and every check of `future` and `notdb` passed on both tiers.
+
+The first attempt (`WORK=$V/fleet/runD`, 06:04:40 to 06:24:53) passed all 192
+checks of the ATC tier and is discarded for the extension tier: the
+extension's `/etc/hawkbell/hawkbell.yaml` (in `$V/fleet/etc-hawkbell`)
+still named run B's data directory, which no longer held a state
+database (run B's `removed` scenario deletes it), so all nine tables
+answered with 0 rows. Every extension
+scenario then gave the results of `removed`: 47 failed checks (22 in
+`healthy`, 20 in `hook`, 4 in `planted`, 1 in `future`, none in `notdb`
+or `removed`) and exit status 1. The mistake was in this setup, not in
+hawkbell; `$V/fleet/runD2.sh` writes that file from `$WORK` before it
+starts verify.sh. A database the extension cannot find fails the
+`healthy` scenario, so such a run cannot pass.
+
+The fix of lead-changereemit, in the outbox. verify.sh builds each
+binary database by running `hawkbell scan --state` on a new database and
+then starting the daemon, so the daemon's start scan compares against
+the rows `scan --state` has just written. Run D2's outbox has five daemon
+starts, as run B's has, each with the 32 hook and 1 MCP server records
+written as `change: unchanged` (a full scan writes every asset), and no
+record `changed`, no HB-POST-020 and no 64-hex value in any
+`check.actual`; run B had 160 hook and 5 MCP server records `changed`,
+5 HB-POST-020 and 5 unkeyed hashes. Counted with a script over
+`$WORK/data/outbox/*.ndjson`, per `writer`.
+
+### Run E: Claude Code's managed disableAllHooks (ATC, final tree)
+
+The live check of lead-disableallhooks. Before the run,
+`/etc/claude-code/managed-settings.json` was planted in the container
+(`$V/fleet/ctr/etc-claude-code/managed-settings.json`, mode 644) with
+`{"disableAllHooks": true}`, next to hawkbell's own drop-in in
+`managed-settings.d/`. In a managed file that setting turns off every
+hook, the managed ones included (as read from the cli.js of Claude Code
+2.1.100, the last release with readable JavaScript).
+
+Expected: in `healthy` and `hook`, "managed hooks effective for every AI
+agent" and "no high or critical agent configuration failure" fail, both
+as live queries and as Fleet's results: 8 failed checks of 192 (8
+scenarios × 24), everything else unchanged. **Result: 192 checks, 184
+passed, 8 failed, exactly those** (06:45:16 to 06:56:38; verify.sh exited 1, as
+it should). The daemon's records show why: Claude Code's row has
+`hooks: disabled` and HB-COV-002 ("Agent hooks disabled or hawkbell's
+hook entry modified", high) fired for it, while Codex CLI and Gemini CLI
+stay `hooks: managed`; in run D2, without the file, the same row read
+`hooks: managed` and HB-COV-002 did not fire. With 182f204 the same
+container gives Claude Code `hooks: managed` and no high posture record
+(the dry check above), so 182f204 does not report the switch: there the
+managed-hooks policy fails only because of lead-systemhooks (Codex CLI
+and Gemini CLI without a hooks status), and the configuration-failure
+policy passes. The planted file was then
+removed; `/etc/claude-code` in the container again holds only
+`managed-settings.d/`.
+
+### Server and host state, before and after
+
+Saved at 02:11:15, before run A, with `fleetctl get config`, `get
+labels`, the global policies API, `get queries`, a live query of
+`osquery_extensions` on `vm` and `get hosts`. Captured again with the same
+commands after run C (03:03) and after run E (06:57, with a host-detail
+query added), each time after osqueryd was restarted in the host's
+namespace, and compared:
+
+| | Before | After C and after E |
+|---|---|---|
+| Agent options (`jq -S`) | 920 bytes, one `auto_table_construction` entry (`ai_agents_atc`) that was there before these runs | identical |
+| Rest of the server config | | identical |
+| Labels | built-in only (13) | identical |
+| Global policies | 0 | 0 |
+| Global reports | none (`fleetctl get queries`) | none; after E the reports API also lists 0 |
+| `extensions.load` | 0 bytes | 0 bytes |
+| `osquery_extensions` on `vm` | `core` only | `core` only |
+| Host `vm` | answered the live query; osquery 5.19.0 (read by verify.sh at the start of run A) | answered after C; after E `get hosts` shows it online, osquery 5.19.0 |
+| `/etc/hawkbell` on this machine | absent | absent |
+| osquery flagfile | unchanged since 2026-11-11 | unchanged |
+
+```
+$ readlink /proc/$(pgrep -f "osqueryd --flagfile=$S/fleetstack/osq/osquery.flags")/ns/mnt
+mnt:[4026531832]
+$ readlink /proc/self/ns/mnt
+mnt:[4026531832]
+```
+
+Every run left 0 objects named `hawkbell-c5-*` and 0 hawkbell tables
+registered on the host.
+
+### Not covered
+
+- The agents' code: Codex CLI and Gemini CLI are manifest-only layouts,
+  and Claude Code's running process is a copy of `sleep`, so no hook of
+  theirs fired. The hooks were checked as written and read back (the
+  hooks status Fleet sees), not as run by the real CLIs.
+- Run C (a user's Gemini setting turning the managed hook off) ran with
+  the first fix only. With the final binary, a dry scan of the same setup
+  gives the same rows (Gemini CLI a row of root's with `hooks: disabled`
+  and `hooks_disabled`, HB-COV-002; Codex CLI and Claude Code managed),
+  but verify.sh was not run on it again.
+- A real fleetd/orbit host, macOS and Windows hosts (as in the runs
+  above).

@@ -299,9 +299,10 @@ func newDaemon(cfg *config.Config, log *slog.Logger, env runEnv) (_ *daemon, err
 	// The identity key keys every content-derived id (engine identity.go)
 	// and the argument digest of process.exec ids, so that a restarted
 	// sensor gives the live processes it reports again the ids they had.
-	// It is loaded once here for both; when it cannot be used, procmon
-	// runs with its own per-process key and the pipeline tries again and
-	// reports the failure (identity.key_errors).
+	// The scanner keys its change digests with it too. It is loaded once
+	// here; when it cannot be used, procmon and the scanner run with their
+	// own per-process keys, and the pipeline tries again and reports the
+	// failure (identity.key_errors).
 	idKey, keyErr := engine.LoadOrCreateIdentityKey(engine.IdentityKeyPath(cfg))
 	if keyErr != nil {
 		log.Warn("identity key unavailable; ids hold for this run only", "error", keyErr)
@@ -364,6 +365,7 @@ func newDaemon(cfg *config.Config, log *slog.Logger, env runEnv) (_ *daemon, err
 		d.pipe.Ingest(early...)
 	}
 	d.scans = newScanner(d)
+	d.scans.changeKey = idKey
 	d.trans = newTranscriptRunner(d)
 	return d, nil
 }

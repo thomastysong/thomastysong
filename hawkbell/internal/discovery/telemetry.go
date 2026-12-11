@@ -1,11 +1,15 @@
 package discovery
 
 import (
+	"errors"
+	"io/fs"
 	"slices"
+	"sort"
 	"strings"
 
 	"github.com/thomastysong/thomastysong/hawkbell/internal/catalog"
 	"github.com/thomastysong/thomastysong/hawkbell/internal/event"
+	"github.com/thomastysong/thomastysong/hawkbell/internal/hookinstall/hookswitch"
 )
 
 // Telemetry.Hooks values.
@@ -29,7 +33,9 @@ type hookFile struct {
 // hookFilesOf lists the existing hook-bearing files of a product for one
 // scope. Managed drop-in directories (managed-settings.d, policy.d) are
 // read whole, and Claude Code's managed-settings.json is included because
-// it can carry hooks next to the drop-ins.
+// it can carry hooks next to the drop-ins. A file in managed-settings.d
+// that Claude Code does not merge (hookswitch.Ignored: a hidden name, or
+// an extension other than ".json" in that letter case) is left out.
 func (s *scanner) hookFilesOf(p *catalog.Product, scope event.Scope, uc *userCtx, project string) []hookFile {
 	if p.Hooks == nil {
 		return nil
@@ -62,6 +68,7 @@ func (s *scanner) hookFilesOf(p *catalog.Product, scope event.Scope, uc *userCtx
 			pats = append(pats, "./"+strings.TrimPrefix(f, "./"))
 		}
 	}
+	claudeManaged := scope == event.ScopeManaged && p.Hooks.Dialect == catalog.DialectClaude
 	var out []hookFile
 	seen := map[string]bool{}
 	for _, pat := range pats {
@@ -83,7 +90,7 @@ func (s *scanner) hookFilesOf(p *catalog.Product, scope event.Scope, uc *userCtx
 			}
 			seen[m] = true
 			syntax := hookSyntax(m)
-			if syntax == "plist" {
+			if syntax == "plist" || claudeManaged && hookswitch.Ignored(m) {
 				continue
 			}
 			if l := s.locFor(m, uc, project); s.g.isDir(l) {
@@ -174,8 +181,21 @@ func (s *scanner) hookStatus(p *catalog.Product, uc *userCtx, disabled bool) str
 	if p.Hooks == nil || p.Hooks.Dialect == "" {
 		return hooksUnsupported
 	}
-	if p.Hooks.Dialect == catalog.DialectGemini {
+	// managedOff: a managed file turns every hook off, managed ones
+	// included. unsure: a managed file that takes part in the switch was
+	// not read or is not trustworthy.
+	managedOff, unsure := false, false
+	switch p.Hooks.Dialect {
+	case catalog.DialectGemini:
 		disabled = s.geminiHooksOff(p, uc)
+	case catalog.DialectClaude:
+		// disableAllHooks set in the managed files decides; the user's
+		// own is then void.
+		sw := s.claudeHooksOff(p)
+		if sw.set {
+			disabled, managedOff = sw.off, sw.off
+		}
+		unsure = sw.unsure
 	}
 	managed, user, modified := false, false, false
 	for _, f := range s.hookFilesOf(p, event.ScopeManaged, nil, "") {
@@ -213,11 +233,18 @@ func (s *scanner) hookStatus(p *catalog.Product, uc *userCtx, disabled bool) str
 		// higher-precedence managed source wins outright.
 		modified = true
 	}
+	if managed && unsure {
+		// Whether the managed hooks run is decided in part by a file that
+		// was not read, or that a non-administrator can change; hooks
+		// status does not pass them either.
+		modified = true
+	}
 	switch {
 	case managed && !modified:
 		// Managed hooks survive the user-level kill switches of Claude Code
-		// and Copilot (disableAllHooks); for the others the switch is reported.
-		if disabled && p.Hooks.Dialect != catalog.DialectClaude && p.Hooks.Dialect != catalog.DialectCopilot {
+		// and Copilot (disableAllHooks), not Claude Code's managed one; for
+		// the others the switch is reported.
+		if managedOff || disabled && p.Hooks.Dialect != catalog.DialectClaude && p.Hooks.Dialect != catalog.DialectCopilot {
 			return hooksDisabled
 		}
 		return hooksManaged
@@ -229,6 +256,136 @@ func (s *scanner) hookStatus(p *catalog.Product, uc *userCtx, disabled bool) str
 		return hooksUser
 	}
 	return hooksMissing
+}
+
+// claudeSwitch is Claude Code's managed-level disableAllHooks as
+// hookswitch decides it, the rule hooks status applies too. set is false
+// when no managed settings file sets it. unsure is set when a file that
+// takes part is a link (Claude Code follows it, the scan does not) or can
+// be changed by a non-administrator (the test checkManagedFile applies),
+// or so can a directory one is in or would be created in, which hooks
+// status reports as insecure_permissions; or when a file is refused by
+// the scan, does not parse or is larger than hookswitch.MaxFileSize, or
+// managed-settings.d is not listed whole (claudeManagedFiles), which hooks
+// status lists as not checked. What was read still counts.
+type claudeSwitch struct {
+	off, set, unsure bool
+}
+
+// claudeHooksOff reads Claude Code's managed settings files for the
+// switch. As in hooks status, the files count even when an MDM policy is
+// present; hookStatus then reports the managed hooks as modified first.
+// The answer is kept for the rest of the scan: every user row would
+// otherwise list managed-settings.d again from the scan's entry budget.
+func (s *scanner) claudeHooksOff(p *catalog.Product) claudeSwitch {
+	if sw, ok := s.claudeSw[p.ID]; ok {
+		return sw
+	}
+	var sw claudeSwitch
+	paths, dirs, more := s.claudeManagedFiles(p)
+	sw.unsure = more
+	// A non-administrator who can change a directory a managed settings
+	// file is in, or would be created in, can add one that sets the
+	// switch; hooks status checks the same directories.
+	for _, d := range dirs {
+		if s.managedDirInsecure(d) {
+			sw.unsure = true
+		}
+	}
+	var files []hookswitch.File
+	for _, path := range paths {
+		l := systemLoc(path)
+		d := s.doc(l, "", "json")
+		if errors.Is(d.err, fs.ErrNotExist) || errors.Is(d.err, errNotDir) {
+			continue
+		}
+		if d.err != nil || d.meta.size > hookswitch.MaxFileSize || s.managedInsecure(l, d.meta) {
+			sw.unsure = true
+		}
+		if d.err != nil {
+			continue
+		}
+		hf := hookswitch.File{Path: path}
+		if v, ok := getPath(d.doc, "disableAllHooks"); ok {
+			if b, ok := v.(bool); ok {
+				hf.Off = &b
+			}
+		}
+		files = append(files, hf)
+	}
+	sw.off, _, sw.set = hookswitch.ManagedOff(files)
+	if s.claudeSw == nil {
+		s.claudeSw = map[string]claudeSwitch{}
+	}
+	s.claudeSw[p.ID] = sw
+	return sw
+}
+
+// claudeManagedFiles lists the paths of Claude Code's managed settings
+// files that take part in the switch: managed-settings.json, then the
+// drop-ins of managed-settings.d that hookswitch.DropIn accepts (regular
+// files and links), the first hookswitch.MaxDropIns by name, as hooks
+// status lists them. dirs are the directories these files are in or would
+// be created in. more is set when managed-settings.d holds more drop-ins,
+// hookswitch.MaxEntries entries or more, or cannot be listed.
+func (s *scanner) claudeManagedFiles(p *catalog.Product) (paths, dirs []string, more bool) {
+	seen, listed := map[string]bool{}, map[string]bool{}
+	add := func(path string) {
+		if !seen[path] {
+			seen[path] = true
+			paths = append(paths, path)
+		}
+	}
+	for _, st := range p.Settings {
+		if st.Format != "json" && st.Format != "jsonc" {
+			continue
+		}
+		for _, f := range st.File.For(s.goos) {
+			if classifySettingPath(f) != scopeManagedFile {
+				continue
+			}
+			if e, ok := s.expand(f, nil); ok && !hasWild(e) {
+				add(cleanLogical(e))
+				dirs = append(dirs, dirName(cleanLogical(e)))
+			}
+		}
+	}
+	for _, f := range p.Hooks.ManagedPaths.For(s.goos) {
+		e, ok := s.expand(f, nil)
+		if !ok {
+			continue
+		}
+		dir := dirName(cleanLogical(e))
+		if !strings.EqualFold(baseName(dir), "managed-settings.d") || listed[dir] {
+			continue
+		}
+		listed[dir] = true
+		dirs = append(dirs, dir)
+		ents, err := s.g.readDir(systemLoc(dir))
+		if err != nil {
+			if !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, errNotDir) {
+				more = true
+			}
+			continue
+		}
+		if len(ents) >= hookswitch.MaxEntries {
+			more = true
+		}
+		var names []string
+		for _, ent := range ents {
+			if hookswitch.DropIn(ent.name) && (ent.kind == kindRegular || ent.kind == kindSymlink) {
+				names = append(names, ent.name)
+			}
+		}
+		sort.Strings(names)
+		if len(names) > hookswitch.MaxDropIns {
+			names, more = names[:hookswitch.MaxDropIns], true
+		}
+		for _, n := range names {
+			add(joinLogical(dir, n))
+		}
+	}
+	return paths, dedupe(dirs), more
 }
 
 // geminiHooksOff reports whether Gemini CLI's own switches keep hawkbell's
